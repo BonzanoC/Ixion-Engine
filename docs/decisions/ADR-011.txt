@@ -1,0 +1,11 @@
+ADR-011 — Modelo A empaquetado: librería C++ + editor pre-compilado por plataforma
+
+Contexto: existían dos modelos posibles de "qué es un programa hecho con Ixion". Modelo A (librería/framework C++): el desarrollador escribe C++ y enlaza Ixion. Modelo B (runtime precompilado + datos, estilo Unity/Godot): el autor mantiene "export templates" precompilados por plataforma y "exportar" empaqueta runtime + datos. El Modelo B contradice el propósito declarado de Ixion ("no depender de pre-compilación para exportar") y requeriría mantener un número grande de templates por plataforma, inviable para un solo desarrollador. El Modelo A "crudo" (clonar el repo, configurar CMake a mano, compilar) tampoco entrega la experiencia deseada.
+Decisión: Ixion adopta Modelo A empaquetado. La librería del engine es C++; el desarrollador compila su lógica C++ contra ella (no existe runtime pre-compilado de exportación). La "cara" de Ixion es un editor pre-compilado distribuido por plataforma: un binario para Windows y otro para Linux (misma base C++, diferencias mínimas por plataforma). El usuario descarga el editor listo, no lo compila. El editor aprovisiona el toolchain C++ del usuario al estilo Unity Hub (Visual Studio con la carga de trabajo C++ en Windows; gcc/clang en Linux). La iteración del usuario es estilo Unreal C++ (hay un paso de compilación), no estilo Unity C# (no hay scripting interpretado). La lógica del usuario se estructura como módulos que implementan interfaces fijas del engine desde v0.1.0 (ver ADR-013).
+Consecuencias:
+
+Ventajas: el desarrollador no instala el engine como código a compilar — descarga un editor listo y empieza; el autor solo mantiene dos binarios de editor (Windows y Linux), no decenas de export templates; el modelo es coherente con Apache 2.0 y con la filosofía embedded-first; el público objetivo (ingenieros C++ del vertical industrial) no encuentra fricción al pedirle un toolchain C++.
+Trade-offs: la experiencia no es la de "descarga un ejecutable, abre, arrastra, exporta sin nada más" de Unity/Godot — existe un paso de compilación; el editor pre-compilado introduce una tarea de release explícita (empaquetar binarios Windows + Linux en el Mes 15); la documentación debe ser honesta sobre el flujo de compilación para no crear expectativas equivocadas.
+
+
+Estado: Aceptado.

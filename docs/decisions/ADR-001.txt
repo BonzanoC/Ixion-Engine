@@ -1,0 +1,11 @@
+ADR-001 - Cross-compile a embebido vía Docker hermético
+
+Contexto: Ixion exporta a targets embebidos (Jetson, CrossControl V710 y X1200, otros ARM/i.MX). Cross-compilar requiere un toolchain ARM/aarch64 y un sysroot del target. Se evaluaron cuatro opciones: (a) contenedor Docker hermético con toolchain + sysroot, (b) Yocto como pipeline de build, (c) compilación nativa en el target vía SSH, (d) toolchain ARM instalado directamente en el host.
+Decisión: se adopta Docker hermético como pipeline principal de cross-compile a embebido. Cada arquitectura objetivo tiene su Dockerfile en docker/<target>/ con toolchain y sysroot. Para validación de correctness sin medir rendimiento, se usa la emulación aarch64 que Docker buildx provee internamente (sin instalar QEMU por separado). La compilación nativa en el target vía SSH queda como herramienta de debugging puntual en Fase 2, no como pipeline principal. Yocto se descarta por exceso de complejidad para un proyecto de un solo desarrollador.
+Consecuencias:
+
+Ventajas: builds reproducibles sin contaminar el sistema host; cada target aislado en su contenedor; integración natural con el futuro botón "Exportar a [target]" del editor; coherente con el principio de Docker como única dependencia externa condicional.
+Trade-offs: iteración algo más lenta que con un toolchain nativo en host (entrar/salir de contenedores en cada cambio de Dockerfile); Docker pasa a ser requisito del usuario para exportar a embebido — formalizado en ADR-010.
+
+
+Estado: Aceptado.

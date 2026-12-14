@@ -1,0 +1,11 @@
+ADR-010 — Licencia Apache 2.0
+
+Contexto: la elección de licencia open source determina la adopción del proyecto. MIT y Apache 2.0 son ambas permisivas y compatibles con uso comercial. La diferencia clave: Apache 2.0 incluye una concesión explícita de patentes por parte de los contribuidores y una cláusula de represalia de patentes; MIT no menciona patentes. Para un motor gráfico orientado al vertical industrial (donde las empresas son sensibles a riesgo de patentes) e implementando técnicas no triviales (DDGI, culling GPU-driven, modelo de tiers), la concesión explícita de patentes de Apache 2.0 reduce fricción de adopción empresarial.
+Decisión: Ixion se distribuye bajo licencia Apache License 2.0 (reemplaza la elección inicial de MIT). El repositorio incluye LICENSE (texto íntegro de Apache 2.0) y NOTICE (avisos requeridos por la licencia). En archivos de terceros modificados se incluye la declaración de cambios significativos requerida por la licencia. Como restricción derivada, Ixion no incorpora dependencias bajo GPLv2-only (la única licencia común incompatible con Apache 2.0); el stack actual (Vulkan, VMA, EnTT, meshoptimizer, enkiTS, Jolt, miniaudio, SDL3, GLM, Dear ImGui, spdlog) es enteramente compatible (Apache 2.0 / MIT / BSD / zlib).
+Consecuencias:
+
+Ventajas: empresas industriales adoptan con menor fricción legal; el proyecto y sus contribuidores están protegidos contra represalias de patentes; compatibilidad con la práctica industrial de fundaciones como Apache y Eclipse.
+Trade-offs: disciplina obligatoria del archivo NOTICE y de declarar cambios en archivos de terceros modificados; cualquier dependencia futura debe verificarse contra licencias compatibles antes de incorporarla; GPLv2-only queda prohibido (irrelevante para el stack actual).
+
+
+Estado: Aceptado.

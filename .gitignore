@@ -1,0 +1,49 @@
+# Directorios de compilacion (CMake / MSBuild / Cross-compile)
+build/
+build-*/
+out/
+CMakeFiles/
+CMakeCache.txt
+cmake_install.cmake
+compile_commands.json
+
+# Visual Studio / MSVC
+.vs/
+*.vcxproj
+*.vcxproj.filters
+*.vcxproj.user
+*.sln
+*.suo
+*.user
+*.pdb
+*.ilk
+*.obj
+*.idb
+*.tlog
+*.log
+x64/
+Debug/
+Release/
+RelWithDebInfo/
+MinSizeRel/
+
+# Binarios y librerias compiladas
+*.exe
+*.dll
+*.lib
+*.exp
+*.a
+*.so
+*.o
+
+# Archivos temporales de Windows y Office (.docx abiertos)
+~$*
+*.tmp
+Thumbs.db
+Desktop.ini
+.DS_Store
+
+# Nota Fase 0: dejamos *.spv sin ignorar temporalmente porque experiments/01 y 02
+# compilan shaders manualmente con glslc. En Fase 1 (shaderc/CMake) se ignoraran.
+# Nota capturas: docs/captures/*.rdc quedan trackeables si son livianas; si pesan >50 MB,
+# evaluaremos ignorarlas o mantenerlas fuera del historial.

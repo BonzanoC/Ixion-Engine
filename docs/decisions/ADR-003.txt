@@ -1,0 +1,11 @@
+ADR-003 — Modelo de 3 tiers con detección de capacidades en runtime
+
+Contexto: Ixion debe correr en hardware heterogéneo: pantallas industriales de gama baja (CrossControl V710, ~52 GFLOPS, 1 GB de RAM, Vivante/GLES), embebidos de gama media (CrossControl X1200 con Intel UHD, Jetson Orin con NVIDIA) y workstations potentes. Mantener builds separados por hardware sería inviable. Asumir capacidades en tiempo de compilación produce binarios frágiles que rompen al moverse de target.
+Decisión: un mismo binario detecta sus capacidades al arrancar mediante una capa de detección que sondea, en secuencia, el sistema de ventanas (WSI), la API gráfica disponible y los features específicos de la GPU. De ese perfil se deriva automáticamente el tier: Tier 0 (instrument, V710-class, HMI/2.5D, GLES 3.1), Tier 1 (simulation, X1200/Jetson, motor completo, Vulkan), Tier 2 (workstation, desarrollo, todas las features activas). El conjunto de subsistemas activos se deriva del tier. El tier también puede forzarse por configuración para desarrollar y depurar los caminos de código degradados sin disponer del hardware correspondiente.
+Consecuencias:
+
+Ventajas: un solo binario sirve a múltiples clases de hardware; la lógica de degradación se ejercita en desarrollo (vía tier forzado) sin depender de tener el hardware conectado; el modelo es coherente con la realidad heterogénea del embebido moderno.
+Trade-offs: trabajo adicional para implementar y mantener la capa de detección y los paths degradados; el tier forzado valida lógica de código pero no reproduce el comportamiento real de la GPU (arquitectura, ancho de banda, throttling térmico) — esa validación solo la da el hardware físico.
+
+
+Estado: Aceptado.

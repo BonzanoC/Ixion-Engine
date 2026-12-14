@@ -1,0 +1,11 @@
+ADR-007 — Meta Quest 2 como dispositivo dual-rol desde el mes 0
+
+Contexto: el Quest 2 está disponible al autor desde el mes 0 sin costo adicional. Su SoC Snapdragon XR2 monta una GPU Adreno 650 sobre arquitectura ARM con rasterización TBDR y sistema operativo Android. Adreno (Qualcomm) es el vendor de GPU más extendido del mundo embebido y móvil, y ninguno de los otros cuatro dispositivos de la matriz de Ixion (workstation NVIDIA dedicada, Jetson NVIDIA, X1200 Intel, V710 Vivante) cubre Adreno. Inicialmente, el Quest 2 se consideraba solamente para validación XR tardía.
+Decisión: el Quest 2 se incorpora como dispositivo permanente desde el mes 0 con un doble rol. Rol 1: proxy Adreno/TBDR oportunista durante la Fase 1 (sanity-checks de los Meses 3 y 5, sin presión y sin bloquear el desarrollo en workstation). Rol 2: validación XR formal en el Mes 9, implementando el path Android NDK + OpenXR y single-pass stereo / multiview sobre hardware XR real. El Quest 2 valida arquitectura, correctness en Adreno y el path XR funcional — no rendimiento de gama alta (es hardware de 2020 y no rinde PBR + DDGI pesado a 90 Hz estéreo). El Quest 3 queda como deseable post-v0.1.0 para validación XR de gama alta, no bloqueante.
+Consecuencias:
+
+Ventajas: la matriz de hardware cubre Adreno, el vendor de GPU embebido más representativo; el riesgo "bug ARM/TBDR no detectado hasta Mes 7" baja porque el Quest 2 caza parte antes; el XR pasa de "diferible/simulado en desktop" a "validado en hardware real"; costo cero.
+Trade-offs: el path Android NDK / OpenXR es trabajo de toolchain adicional, distinto del path Linux/Wayland del resto del motor; se aísla en el Mes 9 para acotar el impacto. El Quest 2 no es target de rendimiento, lo que debe documentarse para no crear expectativas equivocadas en lectores del README.
+
+
+Estado: Aceptado.

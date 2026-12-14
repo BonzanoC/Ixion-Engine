@@ -1,0 +1,11 @@
+ADR-009 — Docker como única dependencia externa, condicional, exclusiva de cross-compile a embebido
+
+Contexto: los engines de propósito general (Unity, Unreal, Godot) declaran dependencias condicionales según el target de exportación: Unity pide el Android SDK solo si exportas a Android, etc. Para Ixion se buscaba un modelo equivalente: una sola dependencia, exclusivamente cuando se necesita. Inicialmente se consideró declarar WSL2 como herramienta del lado Linux del cross-compile, lo cual contradice el principio de simplicidad y se difuminó en versiones previas del roadmap — generando exactamente el tipo de ambigüedad que este ADR busca cerrar.
+Decisión: la única dependencia externa que Ixion declara al usuario es Docker, y exclusivamente para cross-compilar a targets embebidos (ARM, i.MX, CrossControl). Para todo lo demás —desarrollar con Ixion, usar el editor, exportar a Windows o Linux nativo— Ixion funciona con únicamente el toolchain C++ del desarrollador (Visual Studio en Windows; gcc/clang en Linux). Ixion no depende de WSL2 para funcionar, desarrollarse ni usarse, y WSL2 no se menciona como requisito en ningún documento del proyecto. Que Docker Desktop en Windows use WSL2 como su motor interno es un detalle de implementación de Docker, invisible al usuario y no gestionado por él, y por lo tanto no constituye una dependencia declarada de Ixion. El editor detecta el target al exportar: para desktop no requiere nada adicional; si es embebido y Docker no está instalado, Ixion solicita Docker en ese momento con un mensaje y un enlace, estilo Unity con el Android SDK.
+Consecuencias:
+
+Ventajas: el principio de "una sola dependencia condicional" es defendible y verificable; el usuario que solo exporta a desktop nunca instala Docker; el autor desarrolla con la misma experiencia que el usuario (dogfooding); ningún documento puede declarar WSL2 como requisito sin contradecir este ADR.
+Trade-offs: iterar el propio pipeline de cross-compile (modificar Dockerfiles, etc.) es algo menos fluido que con un shell Linux directo; este costo se acepta a cambio de consistencia con la experiencia del usuario y de la simplicidad de la dependencia declarada.
+
+
+Estado: Aceptado.

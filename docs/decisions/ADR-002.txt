@@ -1,0 +1,11 @@
+ADR-002 - Frontera de higiene de propiedad intelectual
+
+Contexto: Ixion es un proyecto open source (Apache 2.0) destinado a ser credencial pública del autor y potencialmente herramienta comercial. El autor posee conocimiento adquirido en proyectos previos, algunos de los cuales involucraron trabajo propietario de terceros bajo NDA o cláusulas de confidencialidad de empleadores/clientes. La línea entre conocimiento personal legítimo y artefactos derivados de trabajo propietario debe ser explícita y respetada de manera estricta.
+Decisión: ningún artefacto proveniente de trabajo propietario de terceros entra en Ixion: ni código, ni diagramas, ni nombres de clases o variables, ni estructura de archivos, ni documentación. El conocimiento de dominio empleado (SocketCAN del kernel Linux, CANopen CiA 301, IPC por UDP, Wayland/EGL/OpenGL ES, Docker con compilación estática) se reconstruye exclusivamente desde especificaciones y documentación públicas. Cada subsistema (incluido el de telemetría CAN del Mes 10) se diseña de cero sobre esas fuentes públicas, sin derivarse de implementaciones propietarias preexistentes.
+Consecuencias:
+
+Ventajas: la licencia Apache 2.0 se mantiene limpia y defendible; el autor está protegido legalmente frente a empleadores y clientes pasados; las empresas pueden adoptar Ixion con confianza de IP.
+Trade-offs: ciertos atajos basados en experiencia previa se descartan deliberadamente; se invierte tiempo reconstruyendo desde specs públicas lo que se sabe hacer "de memoria"; este costo se acepta como precio de la limpieza legal.
+
+
+Estado: Aceptado.

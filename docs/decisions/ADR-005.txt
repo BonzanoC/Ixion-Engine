@@ -1,0 +1,11 @@
+ADR-005 — RHI dual-backend: Vulkan primario, GLES 3.1 acotado
+
+Contexto: Vulkan es la API gráfica moderna primaria para Ixion en Tier 1 y Tier 2 (workstation, X1200, Jetson). Sin embargo, en Tier 0 (V710 con GPU Vivante GC7000lite), Vulkan está disponible únicamente a través de un driver propietario cerrado limitado a la especificación base, históricamente inestable, sin posibilidad de parches; el driver open source de esa familia (etnaviv) no soporta Vulkan en absoluto. OpenGL ES 3.1, en cambio, está maduro y bien soportado en esa GPU.
+Decisión: el RHI de Ixion implementa dos backends bajo la misma interfaz abstracta. Backend Vulkan: primario, construido completo durante las Fases 0–3, cubre Tier 1 y Tier 2 (Windows, Linux, Jetson). Backend GLES 3.1: acotado, exclusivo de Tier 0, restringido a HMI/2.5D (UI, dashboards, telemetría en vivo, 3D simple sin PBR pesado ni iluminación global dinámica). El backend GLES se construye tardíamente: pre-desarrollo contra Mesa en Mes 13, validación en V710 real durante el sprint del Mes 14; si el tiempo aprieta, se difiere a v0.2.0.
+Consecuencias:
+
+Ventajas: Tier 0 (V710) se valida con la API más estable de su hardware en vez de pelear contra un Vulkan propietario inestable; Tier 1/2 aprovecha Vulkan moderno; la abstracción del RHI evita duplicar el motor; el alcance acotado del backend GLES lo hace alcanzable.
+Trade-offs: dos backends a mantener en el largo plazo; el alcance del backend GLES es deliberadamente limitado y debe documentarse así para no crear expectativas equivocadas (Tier 0 no es un Tier 1 reducido — es HMI, intencionalmente).
+
+
+Estado: Aceptado.

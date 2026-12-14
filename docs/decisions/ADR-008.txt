@@ -1,0 +1,11 @@
+ADR-008 — Alcance de plataformas (dos ejes): Windows P1, Linux secundario, macOS fuera de v0.1.0
+
+Contexto: Ixion debe declarar explícitamente dos cosas distintas: en qué plataformas corre el editor/runtime de Ixion-herramienta (Eje 1) y a qué plataformas exporta los programas creados con él (Eje 2). Confundir ambos ejes lleva a planificación incorrecta. macOS añade complejidad significativa (Vulkan no es nativo, requiere MoltenVK, matriz tri-OS de CI, hardware Apple para validación); el autor no tiene acceso a hardware Mac. Particionar el disco o usar Hackintosh fueron descartados por riesgo legal y técnico.
+Decisión: Eje 1 (dónde corre Ixion-herramienta): Windows = prioridad 1 (el editor pre-compilado y la librería se desarrollan y validan primero y mejor aquí); Linux = secundario (validado vía Jetson en Fase 2; no es entorno de desarrollo del autor); macOS = fuera del alcance de v0.1.0 (no se invierte esfuerzo en validar, no se prueba; el código se mantiene razonablemente portable por disciplina, pero macOS solo se reconsidera post-v0.1.0 y únicamente con acceso a hardware Mac real). Eje 2 (a dónde exporta Ixion): Windows, Linux y targets embebidos (Jetson permanente; CrossControl en sprint del Mes 14) según el modelo de 3 tiers de ADR-004. El entorno de desarrollo del autor es Windows nativo + Visual Studio.
+Consecuencias:
+
+Ventajas: el alcance es realista y enfocado en el nicho industrial real; ningún esfuerzo se desvía a MoltenVK, CI tri-OS ni Hackintosh; el autor no necesita comprar hardware Mac ni particionar disco; el README puede declarar honestamente las plataformas soportadas sin promesas falsas.
+Trade-offs: macOS no aparece en v0.1.0 (irrelevante para el nicho industrial inicial, pero cierra esa puerta hasta v0.2+); si en el futuro un caso de uso requiere macOS, habrá trabajo de portabilidad acumulado, aunque mitigado por la disciplina del código portable.
+
+
+Estado: Aceptado.

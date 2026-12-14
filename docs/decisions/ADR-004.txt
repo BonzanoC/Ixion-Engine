@@ -1,0 +1,11 @@
+ADR-004 — Piso de diseño = Tier 1; pipeline tradicional como camino primario
+
+Contexto: los mesh shaders son la técnica moderna de geometría GPU-driven, pero su soporte en hardware es desigual. De los cinco dispositivos reales de la matriz de Ixion (workstation, Jetson Orin, X1200, V710, Quest 2), solo workstation y Jetson los exponen; X1200 (Intel Gen11), V710 (Vivante) y Quest 2 (Adreno 650) no los soportan en silicio. Diseñar el pipeline alrededor de mesh shaders y dejar el camino tradicional como simple "fallback" significaría que la mayoría del hardware real correría por un camino secundario, mal afinado.
+Decisión: el pipeline de geometría primario es vertex→fragment tradicional con culling GPU-driven vía compute shaders y draw_indirect. Los mesh shaders se tratan como aceleración oportunista: se activan únicamente si el perfil de capacidades los reporta presentes, como optimización sobre el camino primario, no como sustitución. El piso de diseño del motor es Tier 1 (X1200/Jetson, Vulkan 1.2/1.3 con compute y draw_indirect_count); Tier 0 (V710/GLES) degrada hacia abajo; Tier 2 (workstation) añade el camino oportunista de mesh shaders.
+Consecuencias:
+
+Ventajas: el camino robusto y bien afinado corre en todo el hardware real de la matriz; los mesh shaders son ganancia neta donde existen, no requisito donde no; la decisión coincide con la distribución empírica del hardware embebido del mercado, no con la moda.
+Trade-offs: el motor no presume "técnica más moderna" como bandera de marketing; el camino tradicional debe estar genuinamente bien optimizado (compute culling + Hi-Z, draw indirect bien usados) porque es el principal, no un placeholder.
+
+
+Estado: Aceptado.

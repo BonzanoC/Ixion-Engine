@@ -1,0 +1,11 @@
+ADR-006 — Host-first / deploy-last con validación en dos niveles
+
+Contexto: desarrollar un motor embebido directamente contra el hardware target (Jetson, V710, X1200) en cada iteración es lento (deploy, conexión, debugging remoto) y bloqueante si el hardware no está disponible. Pero ignorar el target hasta el final lleva al desastre clásico de "funciona en mi máquina, falla en el embebido". Las pantallas CrossControl, además, están disponibles solo en una ventana de préstamo de aproximadamente un mes.
+Decisión: se adopta el patrón "develop on host, deploy to target last" con dos niveles explícitos de validación. Nivel 1 (continuo, sin hardware target): cross-compile a aarch64 + ejecución por emulación vía Docker buildx + tier forzado por configuración + presupuesto de memoria estricto. Se ejecuta como gate al cierre de cada mes de desarrollo; atrapa correctness de portabilidad. Nivel 2 (puntual, hardware real): Quest 2 desde el mes 0 (oportunista), Jetson en Fase 2 (permanente), CrossControl V710+X1200 en el sprint del Mes 14 (préstamo). Se concentra donde aporta lo que Nivel 1 no puede: rendimiento, comportamiento térmico, drivers concretos, TBDR real.
+Consecuencias:
+
+Ventajas: el desarrollo del motor no se bloquea por disponibilidad de hardware; los bugs de portabilidad básica se cazan temprano y baratos; el hardware real se reserva para lo que solo él puede dar; la ventana de préstamo de CrossControl se aprovecha al máximo porque llega como confirmación, no como descubrimiento.
+Trade-offs: cierta clase de bugs específicos (TBDR, throttling térmico, drivers particulares) solo aparece en Nivel 2 — esperado y presupuestado en el riesgo "bug ARM/TBDR no visto por emulación hasta Mes 7", mitigado en parte por la disponibilidad del Quest 2 desde el mes 0; requiere disciplina de mantener el gate Nivel 1 verde mes a mes sin excepciones.
+
+
+Estado: Aceptado.
