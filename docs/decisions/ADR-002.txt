@@ -1,11 +1,45 @@
-ADR-002 - Frontera de higiene de propiedad intelectual
+ADR-002: Pipeline de Cross-Compile a aarch64 y Validación Nivel 1 por Emulación
 
-Contexto: Ixion es un proyecto open source (Apache 2.0) destinado a ser credencial pública del autor y potencialmente herramienta comercial. El autor posee conocimiento adquirido en proyectos previos, algunos de los cuales involucraron trabajo propietario de terceros bajo NDA o cláusulas de confidencialidad de empleadores/clientes. La línea entre conocimiento personal legítimo y artefactos derivados de trabajo propietario debe ser explícita y respetada de manera estricta.
-Decisión: ningún artefacto proveniente de trabajo propietario de terceros entra en Ixion: ni código, ni diagramas, ni nombres de clases o variables, ni estructura de archivos, ni documentación. El conocimiento de dominio empleado (SocketCAN del kernel Linux, CANopen CiA 301, IPC por UDP, Wayland/EGL/OpenGL ES, Docker con compilación estática) se reconstruye exclusivamente desde especificaciones y documentación públicas. Cada subsistema (incluido el de telemetría CAN del Mes 10) se diseña de cero sobre esas fuentes públicas, sin derivarse de implementaciones propietarias preexistentes.
+Estado:
+Aceptado (Refinado en Fase 0 — Sesión 4.1)
+
+Contexto:
+Ixion Engine se desarrolla bajo una estrategia host-first / deploy-last en Windows x86_64 con Visual Studio (Eje 1, prioridad 1), pero su propuesta de valor exige exportar binarios confiables hacia hardware embebido Linux/ARM64 (Eje 2, comenzando por NVIDIA Jetson Orin en Fase 2 y dispositivos industriales en Fase 3).
+
+Esta decisión condiciona directamente dos piezas críticas del proyecto:
+1. La velocidad y confiabilidad de la validación continua de Nivel 1 (sin hardware físico conectado) al cierre de cada mes de Fase 1.
+2. La arquitectura del botón "Exportar a [tier/arch]" del editor, que debe ofrecer un flujo reproducible para cualquier usuario sin contaminar el entorno nativo de Windows (ADR-010).
+
+Alternativas Evaluadas:
+
+Opción A — Toolchain hermético en Docker (cross-compiler x86_64 -> aarch64) + sysroot externo:
+Un contenedor Linux mínimo (ej. debian:bookworm-slim) con gcc/g++-aarch64-linux-gnu, cmake, ninja y pkg-config-aarch64. El compilador corre a velocidad nativa en la CPU x86_64 del host y produce binarios ELF aarch64. El sysroot real del target (ej. Jetson) no se incrusta en la imagen base, sino que se monta como volumen cuando se requiere enlazar librerías específicas del dispositivo.
+
+Opción B — docker buildx + emulación QEMU como entorno principal de compilación:
+Construcción de imágenes y compilación de C++ ejecutando el compilador ARM dentro de un entorno linux/arm64 emulado por QEMU. Aunque simplifica la configuración inicial al evitar un CMake toolchain file, penaliza severamente los tiempos de compilación en proyectos C++ con múltiples dependencias (EnTT, Jolt, meshoptimizer, shaders).
+
+Opción C — Compilación nativa en el dispositivo target vía SSH:
+Transferencia de código fuente al hardware físico (ej. Jetson Orin) y compilación directa en la tarjeta. Si bien elimina problemas de discrepancia de sysroot, requiere disponer físicamente del hardware encendido y en red, dificulta la reproducibilidad entre desarrolladores y es inviable como flujo estándar para el botón de exportación del editor o para CI sin runners ARM dedicados.
+
+Criterios de Evaluación:
+- Reproducibilidad: Misma cadena de compilación en Windows, Linux y CI.
+- Velocidad de iteración: Tiempos de compilación viables para ciclos mensuales y desarrollo diario.
+- Escalabilidad al editor: Capacidad de encapsularse detrás de un único comando de exportación en Fase 1 (Mes 6).
+- Complejidad de mantenimiento: Tamaño de imagen, facilidad de actualización y desacople respecto a SDKs propietarios.
+
+Decisión:
+Adoptar una arquitectura híbrida centrada en la Opción A para compilación y ejecución emulada acotada (Opción B solo en runtime) para validación Nivel 1:
+1. Compilación cruzada hermética (Opción A): Todos los binarios aarch64 se compilan de forma nativa en x86_64 dentro de una imagen Docker ligera (ixion/arm64-toolchain) mediante un CMake toolchain file explícito. La imagen se mantiene libre de sysroots pesados; los sysroots reales de hardware target se montarán como volúmenes externos en Fase 2+.
+2. Ejecución emulada puntual (Nivel 1): La emulación vía Docker (--platform linux/arm64 / QEMU user-mode) se utilizará únicamente para ejecutar el binario ya compilado y verificar correctness básico (arranque, endianness, tamaños de tipos, presupuestos de memoria y lógica sin GPU), nunca como entorno principal de compilación de C++.
+3. Descarte de Opción B y Opción C como pipeline primario: Se descarta compilar bajo QEMU por su lentitud progresiva en C++, y se descarta la compilación nativa vía SSH como pipeline oficial por romper la reproducibilidad y el modelo host-first. El acceso nativo vía SSH sobre la Jetson física queda reservado exclusivamente como herramienta puntual de depuración y perfilado en hardware real cuando llegue el dispositivo.
+
 Consecuencias:
-
-Ventajas: la licencia Apache 2.0 se mantiene limpia y defendible; el autor está protegido legalmente frente a empleadores y clientes pasados; las empresas pueden adoptar Ixion con confianza de IP.
-Trade-offs: ciertos atajos basados en experiencia previa se descartan deliberadamente; se invierte tiempo reconstruyendo desde specs públicas lo que se sabe hacer "de memoria"; este costo se acepta como precio de la limpieza legal.
-
-
-Estado: Aceptado.
+- Positivas:
+  * Compilación rápida (velocidad x86_64) y reproducible en Windows, Linux y CI.
+  * El botón de exportación del editor en Mes 6 puede invocar el mismo pipeline CLI/Docker validado desde Fase 0.
+  * Cumple estrictamente ADR-010: el desarrollo Win->Win y Linux->Linux sigue sin requerir Docker; Docker se invoca únicamente al apuntar a targets embebidos.
+  * Detecta de forma temprana errores de portabilidad (tipos dependientes de plataforma, headers de Win32 filtrados, defines accidentales) sin bloquear el desarrollo por falta de hardware.
+- Negativas / Trade-offs:
+  * Exige mantener un archivo CMake toolchain limpio y cuidar la separación entre dependencias del host (AssetBaker, compilador de shaders) y binarios del target.
+  * La emulación Nivel 1 no valida drivers de GPU reales ni comportamiento TBDR; esos riesgos se cubren en Nivel 2 mediante Quest 2 (Adreno, ADR-008), Jetson Orin (Fase 2) y CrossControl (Mes 14).
+  * Requerirá preparar y documentar el montaje del sysroot real de Jetson al llegar al Mes 7.

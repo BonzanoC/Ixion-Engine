@@ -1,0 +1,18 @@
+ADR-013: Hot-Reload Faseado y Frontera de Módulo Recargable
+
+Contexto:
+Los motores de propósito general suelen ofrecer iteración rápida sobre la lógica de usuario, pero implementar hot-reload con preservación de estado en C++ desde el inicio añade complejidad crítica en gestión de memoria, ABI y depuración, poniendo en riesgo el proyecto. Sin embargo, si la arquitectura de módulos no se diseña desde Fase 1, agregar recarga en versiones futuras exigiría un refactor profundo de todo el motor.
+
+Decisión:
+Adoptar una estrategia de hot-reload faseada y no comprometida como característica central de v0.1.0:
+- Desde Fase 1 (v0.1.0), toda lógica de usuario se implementa como módulos contra una interfaz fija cargados por ModuleHost, manteniendo el estado persistente del lado del engine y no en el módulo.
+- v0.1.0 implementará únicamente el ciclo Play/Stop (copia de escena, ejecución en ventana aparte, estado efímero e indicador visual, sin recarga de código).
+- v0.2.0 incorporará Política A (cambio de código dispara auto-stop y recompilación).
+- v0.3.0+ contempla Política B (recarga dinámica DLL/.so con preservación de estado) de forma estrictamente aspiracional y no prometida en el README inicial.
+
+Consecuencias:
+- Positivas: Mantiene acotado el riesgo de Fase 1 y evita sobreingeniería temprana, mientras deja preparada la frontera arquitectónica para iteración estilo Unreal C++ sin reestructurar proyectos existentes.
+- Negativas / Trade-offs: La iteración en v0.1.0 requiere detener y recompilar al modificar código C++ de usuario. Exige disciplina estricta desde Mes 2 para no almacenar estado persistente dentro de los módulos de gameplay/simulación.
+
+Estado:
+Aceptado
