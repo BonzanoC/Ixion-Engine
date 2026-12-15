@@ -36,6 +36,24 @@ add_executable(IxionSceneTests
 target_link_libraries(IxionSceneTests PRIVATE Ixion::Engine IxionBuildOptions)
 add_test(NAME IxionSceneTests COMMAND IxionSceneTests)
 
+add_executable(IxionAssetLoaderTests
+    Unit/AssetLoaderTests.cpp
+)
+target_link_libraries(IxionAssetLoaderTests PRIVATE Ixion::Engine IxionBuildOptions)
+add_test(NAME IxionAssetLoaderTests COMMAND IxionAssetLoaderTests)
+
+add_executable(IxionCameraTests
+    Unit/CameraTests.cpp
+)
+target_link_libraries(IxionCameraTests PRIVATE Ixion::Engine IxionBuildOptions)
+add_test(NAME IxionCameraTests COMMAND IxionCameraTests)
+
+add_executable(IxionMaterialTests
+    Unit/MaterialTests.cpp
+)
+target_link_libraries(IxionMaterialTests PRIVATE Ixion::Engine IxionBuildOptions)
+add_test(NAME IxionMaterialTests COMMAND IxionMaterialTests)
+
 add_executable(IxionPlatformSandbox
     Manual/PlatformSandbox.cpp
 )
@@ -81,6 +99,8 @@ if (IXION_ENABLE_VULKAN AND NOT IXION_HEADLESS_ONLY)
     set(IXION_TEST_FRAG_SPV "${IXION_TEST_SHADER_OUT_DIR}/rhi_test.frag.spv")
     set(IXION_DESC_VERT_SPV "${IXION_TEST_SHADER_OUT_DIR}/rhi_desc_test.vert.spv")
     set(IXION_DESC_FRAG_SPV "${IXION_TEST_SHADER_OUT_DIR}/rhi_desc_test.frag.spv")
+    set(IXION_PBR_VERT_SPV  "${IXION_TEST_SHADER_OUT_DIR}/pbr_mesh.vert.spv")
+    set(IXION_PBR_FRAG_SPV  "${IXION_TEST_SHADER_OUT_DIR}/pbr_mesh.frag.spv")
 
     add_custom_command(
         OUTPUT "${IXION_TEST_VERT_SPV}"
@@ -110,12 +130,28 @@ if (IXION_ENABLE_VULKAN AND NOT IXION_HEADLESS_ONLY)
         COMMENT "Compiling rhi_desc_test.frag to SPIR-V"
     )
 
+    add_custom_command(
+        OUTPUT "${IXION_PBR_VERT_SPV}"
+        COMMAND "${IXION_GLSLC_EXECUTABLE}" --target-env=vulkan1.3 "${CMAKE_CURRENT_SOURCE_DIR}/Shaders/pbr_mesh.vert" -o "${IXION_PBR_VERT_SPV}"
+        DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/Shaders/pbr_mesh.vert"
+        COMMENT "Compiling pbr_mesh.vert to SPIR-V 1.6 (vulkan1.3)"
+    )
+
+    add_custom_command(
+        OUTPUT "${IXION_PBR_FRAG_SPV}"
+        COMMAND "${IXION_GLSLC_EXECUTABLE}" --target-env=vulkan1.3 "${CMAKE_CURRENT_SOURCE_DIR}/Shaders/pbr_mesh.frag" -o "${IXION_PBR_FRAG_SPV}"
+        DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/Shaders/pbr_mesh.frag"
+        COMMENT "Compiling pbr_mesh.frag to SPIR-V 1.6 (vulkan1.3)"
+    )
+
     add_custom_target(IxionTestShaders
         DEPENDS
             "${IXION_TEST_VERT_SPV}"
             "${IXION_TEST_FRAG_SPV}"
             "${IXION_DESC_VERT_SPV}"
             "${IXION_DESC_FRAG_SPV}"
+            "${IXION_PBR_VERT_SPV}"
+            "${IXION_PBR_FRAG_SPV}"
     )
 
     add_executable(IxionRhiVulkanTests
@@ -123,6 +159,7 @@ if (IXION_ENABLE_VULKAN AND NOT IXION_HEADLESS_ONLY)
     )
     add_dependencies(IxionRhiVulkanTests IxionTestShaders)
     target_link_libraries(IxionRhiVulkanTests PRIVATE
+        Ixion::Engine
         Ixion::RHI
         IxionBuildOptions
     )
@@ -153,6 +190,19 @@ if (IXION_ENABLE_VULKAN AND IXION_ENABLE_SHADER_COMPILER AND NOT IXION_HEADLESS_
         IxionBuildOptions
     )
     target_compile_definitions(IxionRhiTriangleSandbox PRIVATE
+        IXION_SHADER_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}/Shaders"
+    )
+
+    add_executable(IxionRhiMesh3DSandbox
+        Manual/RhiMesh3DSandbox.cpp
+    )
+    target_link_libraries(IxionRhiMesh3DSandbox PRIVATE
+        Ixion::Engine
+        Ixion::RHI
+        Ixion::ShaderCompiler
+        IxionBuildOptions
+    )
+    target_compile_definitions(IxionRhiMesh3DSandbox PRIVATE
         IXION_SHADER_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}/Shaders"
     )
 endif()

@@ -55,6 +55,8 @@ private:
 
 class NullRhiSwapchain final : public IRhiSwapchain {
 public:
+    static constexpr u32 kMaxFramesInFlight = 2;
+
     explicit NullRhiSwapchain(const RhiSwapchainDesc& desc) noexcept;
 
     u32       GetWidth() const noexcept override { return m_width; }
@@ -63,6 +65,8 @@ public:
     RhiFormat GetDepthFormat() const noexcept override { return m_depthFormat; }
     bool      HasDepthBuffer() const noexcept override { return m_hasDepth; }
     u32       GetImageCount() const noexcept override { return m_imageCount; }
+    u32       GetCurrentFrameIndex() const noexcept override { return m_currentFrame; }
+    u32       GetMaxFramesInFlight() const noexcept override { return kMaxFramesInFlight; }
 
     RhiResult AcquireNextImage(u32& outImageIndex) noexcept override;
     RhiResult Present(u32 imageIndex) noexcept override;
@@ -76,6 +80,7 @@ private:
     RhiFormat m_depthFormat  = RhiFormat::Unknown;
     u32       m_imageCount   = 3;
     u32       m_currentImage = 0;
+    u32       m_currentFrame = 0;
 };
 
 class NullRhiDevice final : public IRhiDevice {

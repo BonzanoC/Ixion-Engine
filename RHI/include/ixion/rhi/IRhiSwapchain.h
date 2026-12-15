@@ -14,6 +14,8 @@ public:
     virtual RhiFormat GetDepthFormat() const noexcept = 0;
     virtual bool      HasDepthBuffer() const noexcept = 0;
     virtual u32       GetImageCount() const noexcept = 0;
+    virtual u32       GetCurrentFrameIndex() const noexcept = 0;
+    virtual u32       GetMaxFramesInFlight() const noexcept = 0;
 
     virtual RhiResult AcquireNextImage(u32& outImageIndex) noexcept = 0;
     virtual RhiResult Present(u32 imageIndex) noexcept = 0;

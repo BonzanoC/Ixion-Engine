@@ -1,7 +1,7 @@
 # Ixion Engine — Developer & Architecture Context
 
 > **Propósito:** Documento de referencia rápida del estado actual, contratos de arquitectura, grafo de compilación y reglas de ingeniería de Ixion Engine.  
-> **Último hito cerrado:** Mes 3 — RHI Vulkan Parte 1 (`v0.0.2-month3-rhi-vulkan-part1`).  
+> **Último hito cerrado:** Mes 4 — RHI Vulkan Parte 2 y Base 3D (`v0.0.3-month4-rhi-part2-3d-base`).  
 > **Licencia:** Apache 2.0 (`LICENSE`, `NOTICE.txt`).
 
 ---
@@ -37,7 +37,7 @@ Para soportar procesadores embebidos con recursos acotados y compilación cruzad
   * En `Release` se aplican `/Gy`, `/OPT:REF`, `/OPT:ICF` (MSVC) y `-ffunction-sections -fdata-sections -Wl,--gc-sections` (GCC/Clang).
 * **Higiene hacia Post-v0.1.0 (`docs/roadmap_post_v0.1.0.md`):**
   * Mantener las cabeceras deterministas de `Core` (`Types`, `Allocator`, `Linear/Stack/PoolAllocator`, `MemoryBudget`, `SpscRingBuffer`, `MathTypes`) libres de APIs pesadas del SO para facilitar la futura extracción de `Ixion::EdgeMicro` (RTOS/MCU).
-  * Mantener `Ixion::RHI` agnóstico a 2D/3D para que `Ixion::Render2D` / `Ixion::HMI` (v0.2.0) y `Render3D` convivan como clientes hermanos sobre el mismo RHI.
+  * Mantener `Ixion::RHI` agnóstico a 2D/3D y `Ixion::Engine` desacoplado de `Platform` y `RHI` para que `Ixion::Render2D` / `Ixion::HMI` (v0.2.0) y `Render3D` convivan como clientes hermanos sobre el mismo RHI.
 
 ---
 
@@ -54,6 +54,8 @@ ixion/
 │   ├── glm/                 # Ixion::GLM (SYSTEM INTERFACE, v1.0.3, MIT)
 │   ├── entt/                # Ixion::EnTT (SYSTEM INTERFACE, single-header, MIT)
 │   ├── vma/                 # Ixion::VMA (SYSTEM INTERFACE, vk_mem_alloc.h, MIT)
+│   ├── stb/                 # Ixion::STB (SYSTEM INTERFACE, stb_image.h, MIT/PD)
+│   ├── cgltf/               # Ixion::CGLTF (SYSTEM INTERFACE, cgltf.h, MIT)
 │   └── sdl3/                # SDL3::SDL3-static (v3.5.0, zlib, subsistemas recortados, omitido si HEADLESS_ONLY)
 ├── Core/                    # Ixion::Core (PUBLIC: Ixion::GLM)
 │   └── include/ixion/core/  # Types, Log, Assert, Allocator, MemoryBudget, Linear/Stack/PoolAllocator,
@@ -61,17 +63,21 @@ ixion/
 ├── Platform/                # Ixion::Platform (PUBLIC: Ixion::Core; PRIVATE: SDL3 si !HEADLESS_ONLY)
 │   └── include/ixion/platform/ # PlatformTypes (WSI-HAL + NativeWindowHandle), Input, Window (CreatePlatformWindow)
 ├── RHI/                     # Ixion::RHI (PUBLIC: Ixion::Core, Ixion::Platform; PRIVATE: Vulkan::Vulkan, Ixion::VMA si Vulkan ON)
-│   ├── include/ixion/rhi/   # RhiTypes (handles generacionales 8 B, Load/StoreOp), IRhiDevice, IRhiSwapchain, IRhiCommandList
+│   ├── include/ixion/rhi/   # RhiTypes (handles 8 B, samplers, descriptors UBO/SSBO/CIS, push constants <=128 B, depth TBDR),
+│   │                        # IRhiDevice, IRhiSwapchain (depth + frames-in-flight), IRhiCommandList
 │   └── src/                 # HandlePool, RhiFactory, Null/NullRhiDevice, Vulkan/{VulkanMemory,VulkanHelpers,VulkanDevice,VulkanSwapchain,VulkanCommandList}
-├── Engine/                  # Ixion::Engine (PUBLIC: Ixion::Core, Ixion::EnTT)
-│   └── include/ixion/engine/   # Scene (TagComponent, TransformComponent, RelationshipComponent)
+├── Engine/                  # Ixion::Engine (PUBLIC: Ixion::Core, Ixion::EnTT; PRIVATE: Ixion::STB, Ixion::CGLTF)
+│   ├── include/ixion/engine/ # Scene, MeshData (Vertex3D/ImageData/CreateUnitCubeMesh), MeshComponent,
+│   │                         # AssetLoader (STB + glTF 2.0), Camera (Frustum Vulkan + CameraController), Material (std140 + fallbacks)
+│   └── src/                  # Scene, ThirdPartyAssets (STB+cgltf aislados), AssetLoader, Camera, Material
 ├── ModuleHost/              # Ixion::ModuleHost (PUBLIC: Ixion::Engine, Ixion::Platform, Ixion::RHI)
 │   └── include/ixion/modulehost/ # EngineContext (incluye IRhiDevice*), IUserModule (API v1), ModuleHost
 ├── Runtime/                 # IxionRuntime (PRIVATE: Ixion::ModuleHost, Ixion::SampleModule)
 ├── Tools/
 │   └── ShaderCompiler/      # Ixion::ShaderCompiler + IxionShaderTool (opcional, PRIVATE: Vulkan::shaderc_combined)
-├── Testing/                 # 10 suites CTest en Win / 8 en ARM64 Headless + Samples/IxionSampleModule
-│                            # + Shaders/rhi_test.{vert,frag} + Manual/{Platform,RhiVulkan,RhiTriangle}Sandbox
+├── Testing/                 # 13 suites CTest en Win / 11 en ARM64 Headless + Samples/IxionSampleModule
+│                            # + Shaders/{rhi_test,rhi_desc_test,pbr_mesh}.{vert,frag}
+│                            # + Manual/{Platform,RhiVulkan,RhiTriangle,RhiMesh3D}Sandbox
 │                            # + validate-windows.bat, validate-arm64.bat, build-and-validate.bat
 ├── docker/arm64/            # Dockerfile (debian:bookworm-slim + GCC 12.2 aarch64 + CMake + Ninja + file)
 ├── docs/                    # dev-log.md, Dev_Context.md, roadmap_post_v0.1.0.md, captures/, decisions/ADR-001..013.txt

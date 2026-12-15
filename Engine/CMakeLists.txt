@@ -1,5 +1,9 @@
 add_library(IxionEngine STATIC
     src/Scene.cpp
+    src/ThirdPartyAssets.cpp
+    src/AssetLoader.cpp
+    src/Camera.cpp
+    src/Material.cpp
 )
 
 add_library(Ixion::Engine ALIAS IxionEngine)
@@ -10,5 +14,5 @@ target_include_directories(IxionEngine PUBLIC
 
 target_link_libraries(IxionEngine
     PUBLIC  Ixion::Core Ixion::EnTT
-    PRIVATE IxionBuildOptions
+    PRIVATE Ixion::STB Ixion::CGLTF IxionBuildOptions
 )

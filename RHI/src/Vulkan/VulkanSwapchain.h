@@ -29,6 +29,8 @@ public:
     RhiFormat GetDepthFormat() const noexcept override { return m_rhiDepthFormat; }
     bool      HasDepthBuffer() const noexcept override { return m_enableDepth && m_depthImageView != VK_NULL_HANDLE; }
     u32       GetImageCount() const noexcept override { return static_cast<u32>(m_images.size()); }
+    u32       GetCurrentFrameIndex() const noexcept override { return m_currentFrame; }
+    u32       GetMaxFramesInFlight() const noexcept override { return kMaxFramesInFlight; }
 
     RhiResult AcquireNextImage(u32& outImageIndex) noexcept override;
     RhiResult Present(u32 imageIndex) noexcept override;
@@ -45,7 +47,6 @@ public:
     VkSemaphore    GetCurrentImageAvailableSemaphore() const noexcept { return m_imageAvailableSemaphores[m_currentFrame]; }
     VkSemaphore    GetRenderFinishedSemaphore(u32 imageIndex) const noexcept { return m_renderFinishedSemaphores[imageIndex]; }
     VkFence        GetCurrentInFlightFence() const noexcept { return m_inFlightFences[m_currentFrame]; }
-    u32            GetCurrentFrameIndex() const noexcept { return m_currentFrame; }
     void           MarkExternalSubmit() noexcept { m_frameSubmitted = true; }
 
 private:

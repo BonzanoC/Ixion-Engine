@@ -185,6 +185,7 @@ RhiResult NullRhiSwapchain::Present(u32 imageIndex) noexcept {
     if (imageIndex >= m_imageCount) {
         return RhiResult::Error;
     }
+    m_currentFrame = (m_currentFrame + 1U) % kMaxFramesInFlight;
     return RhiResult::Success;
 }
 

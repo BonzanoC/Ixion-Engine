@@ -682,8 +682,30 @@ bool VulkanDevice::CreateLogicalDevice() noexcept {
     VkPhysicalDeviceFeatures enabledFeatures{};
     enabledFeatures.samplerAnisotropy = m_supportsSamplerAnisotropy ? VK_TRUE : VK_FALSE;
 
+    VkPhysicalDeviceProperties props{};
+    vkGetPhysicalDeviceProperties(m_physicalDevice, &props);
+
+    VkPhysicalDeviceVulkan13Features enabledVulkan13{};
+    bool enableVulkan13Features = false;
+    if (props.apiVersion >= VK_API_VERSION_1_3) {
+        VkPhysicalDeviceVulkan13Features supportedVulkan13{};
+        supportedVulkan13.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES;
+
+        VkPhysicalDeviceFeatures2 features2{};
+        features2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+        features2.pNext = &supportedVulkan13;
+        vkGetPhysicalDeviceFeatures2(m_physicalDevice, &features2);
+
+        if (supportedVulkan13.shaderDemoteToHelperInvocation == VK_TRUE) {
+            enabledVulkan13.sType                          = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES;
+            enabledVulkan13.shaderDemoteToHelperInvocation = VK_TRUE;
+            enableVulkan13Features                         = true;
+        }
+    }
+
     VkDeviceCreateInfo createInfo{};
     createInfo.sType                   = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
+    createInfo.pNext                   = enableVulkan13Features ? &enabledVulkan13 : nullptr;
     createInfo.queueCreateInfoCount    = 1;
     createInfo.pQueueCreateInfos       = &queueInfo;
     createInfo.pEnabledFeatures        = &enabledFeatures;

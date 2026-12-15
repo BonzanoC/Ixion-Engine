@@ -14,22 +14,30 @@ limitations under the License.
 
 Third-Party Components (vendored in third_party/):
 
-- OpenGL Mathematics (GLM) v1.0.3
+- OpenGL Mathematics (GLM) v1.0.3 (vendored in third_party/glm/)
   License: MIT License (The Happy Bunny License / MIT)
   Source: https://github.com/g-truc/glm
 
-- Simple DirectMedia Layer (SDL3) v3.5.0
+- Simple DirectMedia Layer (SDL3) v3.5.0 (vendored in third_party/sdl3/)
   License: zlib License
   Source: https://github.com/libsdl-org/SDL
 
-- EnTT (Entity Component System) v4.0.0
+- EnTT (Entity Component System) (vendored in third_party/entt/)
   License: MIT License
   Source: https://github.com/skypjack/entt
 
-- Vulkan Memory Allocator (VMA)
+- Vulkan Memory Allocator (VMA) (vendored in third_party/vma/)
   License: MIT License
   Source: https://github.com/GPUOpen-LibrariesAndSDKs/VulkanMemoryAllocator
 
-- shaderc (LunarG Vulkan SDK — optional host shader compiler tool)
+- shaderc (LunarG Vulkan SDK — optional host shader compiler tool in Tools/ShaderCompiler/)
   License: Apache License 2.0
   Source: https://github.com/google/shaderc
+
+- stb_image (vendored in third_party/stb/)
+  License: MIT License / Public Domain (dual-licensed)
+  Source: https://github.com/nothings/stb
+
+- cgltf (vendored in third_party/cgltf/)
+  License: MIT License
+  Source: https://github.com/jkuhlmann/cgltf

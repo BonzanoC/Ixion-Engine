@@ -654,6 +654,19 @@ void TestSwapchainDepthAndRenderPassGuard(IRhiDevice& device) {
     IX_TEST_CHECK(fallbackSc != nullptr);
     IX_TEST_CHECK(fallbackSc->HasDepthBuffer());
     IX_TEST_CHECK(fallbackSc->GetDepthFormat() == RhiFormat::D32_FLOAT);
+
+    // 4. Frames-in-flight contract on NullRhiSwapchain (0 -> 1 -> 0)
+    IX_TEST_CHECK(fallbackSc->GetMaxFramesInFlight() == 2);
+    IX_TEST_CHECK(fallbackSc->GetCurrentFrameIndex() == 0);
+
+    u32 imgIdx = 0;
+    IX_TEST_CHECK(fallbackSc->AcquireNextImage(imgIdx) == RhiResult::Success);
+    IX_TEST_CHECK(fallbackSc->Present(imgIdx) == RhiResult::Success);
+    IX_TEST_CHECK(fallbackSc->GetCurrentFrameIndex() == 1);
+
+    IX_TEST_CHECK(fallbackSc->AcquireNextImage(imgIdx) == RhiResult::Success);
+    IX_TEST_CHECK(fallbackSc->Present(imgIdx) == RhiResult::Success);
+    IX_TEST_CHECK(fallbackSc->GetCurrentFrameIndex() == 0);
 }
 
 } // namespace

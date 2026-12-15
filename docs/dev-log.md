@@ -366,3 +366,72 @@
   * Build temporal `IXION_HEADLESS_ONLY=ON`: `8/8` suites CTest en `PASS` (`0 warnings`) y `0` inclusiones prohibidas en `*/include/`.
   * `Testing\validate-windows.bat`: `PASS`.
   * Regresión manual en ventana: `IxionRhiTriangleSandbox.exe` (`27,492` frames, `liveLeaks=NO`) e `IxionRhiVulkanSandbox.exe --depth` (resizes, minimizado/restauración y cierre limpio con `0` errores de validación y `gpuBytes=0`).
+
+  ### 4.3 Bloque M4-3: Frames-in-Flight, Vendoring (`stb_image` + `cgltf`), Loader glTF 2.0 y `MeshComponent`
+
+#### 4.3.1 Frames-in-Flight en `IRhiSwapchain` (`RHI/`)
+* **Archivos modificados:** `RHI/include/ixion/rhi/IRhiSwapchain.h`, `RHI/src/Null/NullRhiDevice.{h,cpp}` y `RHI/src/Vulkan/VulkanSwapchain.h`.
+* **Implementación:** Se expusieron `GetCurrentFrameIndex()` y `GetMaxFramesInFlight()` (`kMaxFramesInFlight = 2`), permitiendo rotar buffers uniformes (`CpuToGpu`) y `DescriptorSet` por frame sin carreras CPU/GPU. `NullRhiSwapchain` replica el ciclo `0 → 1 → 0` tras cada `Present` exitoso.
+
+#### 4.3.2 Vendoring *offline* (`third_party/stb`, `third_party/cgltf`) y Datos 3D en `Engine/`
+* **Dependencias vendoreadas (Apache 2.0 compatibles — ADR-011):** `third_party/stb/include/stb_image.h` (MIT/Dominio Público, `Ixion::STB`) y `third_party/cgltf/include/cgltf.h` (MIT, `Ixion::CGLTF`) enlazados estrictamente como `PRIVATE` dentro de `Ixion::Engine` y compilados en la unidad aislada `Engine/src/ThirdPartyAssets.cpp` con supresión local de warnings.
+* **Archivos creados en `Engine/`:** `MeshData.h` (`Vertex3D` 48 B con `static_assert` ABI, `MeshData`, `ImageData`, `CreateUnitCubeMesh()`), `MeshComponent.h` (`MeshComponent` 36 B desacoplado de RHI/Vulkan), `AssetLoader.h`, `ThirdPartyAssets.cpp` y `AssetLoader.cpp`.
+* **Comportamiento:** `CreateUnitCubeMesh()` genera 24 vértices / 36 índices en orden CCW (`[-0.5, 0.5]^3`) con UVs glTF y tangentes ortogonales. `LoadImageFrom*` decodifica RGBA8 con `stbi_set_flip_vertically_on_load(0)` y guardas RAII; `LoadGltfMeshFrom*` valida glTF 2.0, carga buffers, desempaqueta atributos/índices, calcula normales CCW cuando faltan, calcula `localBounds` y resuelve `baseColorTexturePath`.
+
+#### 4.3.3 Validación automatizada (`Testing/`)
+* **Pruebas añadidas/ampliadas:** `Testing/Unit/AssetLoaderTests.cpp` (`IxionAssetLoaderTests`, habilitado incluso en `IXION_HEADLESS_ONLY=ON`), pruebas de ciclo `frames-in-flight` en `RhiNullTests.cpp` y `TestPerFrameUboDescriptorPattern` en `RhiVulkanTests.cpp`.
+* **Resultados:**
+  * Windows `Debug` y `Release`: `11/11` suites CTest en `PASS` (`0 warnings` bajo `/W4 /permissive-`, `0.80 s` en Release) y `0` errores propios de Validation Layers en `IxionRhiVulkanTests -V` (`HasLeaks() == false`, `allocatedGpuBytes == 0`).
+  * Build temporal `IXION_HEADLESS_ONLY=ON`: `9/9` suites CTest en `PASS` (`0 warnings`, `0.09 s`), incluyendo `IxionAssetLoaderTests`.
+  * `Testing\validate-windows.bat`: `PASS`, con `0` inclusiones prohibidas en cabeceras públicas (`*/include/`).
+  ### 4.4 Bloque M4-4: Cámara 3D, Frustum Vulkan y Material Básico
+
+#### 4.4.1 Cámara 3D, Controlador Agnóstico y Frustum (`Engine/`)
+* **Archivos creados:** `Engine/include/ixion/engine/Camera.h` y `Engine/src/Camera.cpp`.
+* **Implementación:** `Camera` con proyecciones `Perspective` y `Orthographic` sobre `math::PerspectiveVulkan` / `math::OrthographicVulkan` / `math::LookAt` (mano derecha glTF 2.0, `yaw = 0` mirando a `-Z`, *pitch* acotado a `±89°`), `CameraComponent` para `Scene`, y `Frustum::FromViewProjVulkan` (extracción Gribb-Hartmann para profundidad Vulkan `[0, 1]` con `Near = row2` y `Far = row3 - row2`) con pruebas `ContainsPoint` e `IntersectsAABB`.
+* **Controlador desacoplado:** `CameraController` (`FreeFly` y `Orbit`) consume `CameraControlInput` sin enlazar `Ixion::Platform`, manteniendo inmunidad a `dt <= 0` y valores no finitos.
+
+#### 4.4.2 Material Básico, Bloques GPU `std140` y Extracción glTF 2.0 (`Engine/`)
+* **Archivos creados/modificados:** `Engine/include/ixion/engine/Material.h`, `Engine/src/Material.cpp`, `Engine/include/ixion/engine/AssetLoader.h`, `Engine/src/AssetLoader.cpp` y `Engine/CMakeLists.txt`.
+* **Datos y empaquetado:** `MaterialData` con `Sanitize()` (acotando `roughness >= 0.04f` contra singularidad GGX), bitmask `MaterialFlags` (incluyendo `DebugLambert`), bloques `std140` con `alignas(16)` y `static_assert` ABI (`SceneUniformData` `240 B`, `MaterialUniformData` `48 B`, `ObjectPushConstants` `128 B`), `BuildObjectPushConstants` con guarda de matriz singular y generadores CPU RGBA8 (*white*, *flat normal*, *metallic-roughness*, *checkerboard*).
+* **AssetLoader:** Parámetro opcional retrocompatible `MaterialData* outMaterial = nullptr` extrayendo factores PBR, emisivo, modo alfa, `doubleSided` y rutas relativas resueltas de texturas desde glTF 2.0.
+
+#### 4.4.3 Validación automatizada (`Testing/`)
+* **Pruebas añadidas/ampliadas:** `Testing/Unit/CameraTests.cpp` (`IxionCameraTests`), `Testing/Unit/MaterialTests.cpp` (`IxionMaterialTests`) y prueba de extracción de material glTF 2.0 en `AssetLoaderTests.cpp`.
+* **Resultados:**
+  * Windows `Debug` y `Release`: `13/13` suites CTest en `PASS` (`0 warnings` bajo `/W4 /permissive-`).
+  * Build temporal `IXION_HEADLESS_ONLY=ON`: `11/11` suites CTest en `PASS` (`0 warnings`, `0.11 s`), confirmando `Engine` desacoplado de `Platform` y `RHI`.
+  * `Testing\validate-windows.bat`: `PASS` (`0.83 s`) y `0` inclusiones prohibidas en `*/include/`.
+  ### 4.5 Bloque M4-5: Shaders PBR Microfacet + Debug Lambert, Escena 3D por `Ixion::RHI` y Captura RenderDoc (Parte A)
+
+#### 4.5.1 Shaders PBR y Cobertura de Regresión SPIR-V 1.6 (`Testing/Shaders/` y `RHI/src/Vulkan/`)
+* **Archivos creados/modificados:** `Testing/Shaders/pbr_mesh.vert`, `Testing/Shaders/pbr_mesh.frag`, `Testing/CMakeLists.txt`, `Testing/Unit/RhiVulkanTests.cpp` y `RHI/src/Vulkan/VulkanDevice.cpp`.
+* **Sombreado:** Pipeline `Vertex3D` (`48 B`), Set 0 (`SceneUniformData` `240 B` por *frame-in-flight*), Set 1 (`MaterialUniformData` `48 B` + 4 mapas: `baseColor`/`emissive` en `RGBA8_SRGB`, `normal`/`metallicRoughness` en `RGBA8_UNORM`) y `ObjectPushConstants` (`128 B`, etapa `Vertex`). Implementa BRDF microfacet Cook-Torrance (GGX / Smith Schlick-GGX / Fresnel-Schlick + ambiente hemisférico), conmutación en vivo a modo **Debug Lambert** (`MaterialFlags::DebugLambert`), TBN con Gram-Schmidt, `AlphaMask`, `DoubleSided` y *tone mapping* ACES lineal sobre swapchain `BGRA8_SRGB` sin doble gamma.
+* **Hallazgo de validación (`VUID-VkShaderModuleCreateInfo-pCode-08740`):** Al compilar `pbr_mesh.frag` (`discard;`) a SPIR-V 1.6 vía `Ixion::ShaderCompiler`, `shaderc` emitió `OpCapability DemoteToHelperInvocation`. Se añadió habilitación condicional de `VkPhysicalDeviceVulkan13Features::shaderDemoteToHelperInvocation` en `VulkanDevice::CreateLogicalDevice` (preservando compatibilidad con Vulkan 1.2) y validación explícita de SPIR-V 1.6 (`--target-env=vulkan1.3`, `word[1] == 0x00010600U`) en `TestPbrPipelineAndMaterialBindings`.
+
+#### 4.5.2 Sandbox 3D Interactivo (`Testing/Manual/RhiMesh3DSandbox.cpp`)
+* **Aislamiento:** Cero inclusiones de `<vulkan/vulkan.h>` y cero llamadas `vk*`; toda la gestión gráfica pasa por `IRhiDevice`, `IRhiSwapchain`, `IRhiCommandList` e `Ixion::ShaderCompiler`.
+* **Escena y controles:** Escena jerárquica en `Scene` (malla glTF 2.0 o cubo procedural *checkerboard* + satélite metálico hijo con escala no uniforme validando `normalMatrix`), *frustum culling* en CPU, swapchain `BGRA8_SRGB` + depth `D32_FLOAT` (`Clear`/`DontCare`), CLI `--model=`, `--texture=`, `--lambert`, `--freefly`, `--max-frames=`, y conmutación en vivo (`Enter` PBR↔Lambert, `Left`/`Right` Orbit↔FreeFly, `WASD`/ratón).
+
+#### 4.5.3 Resultados de Validación
+* **Windows `Debug` y `Release`:** `13/13` suites CTest en `PASS` (`0 warnings` bajo `/W4 /permissive-`, `0` errores propios de Validation Layers en `IxionRhiVulkanTests -V`).
+* **Build temporal `IXION_HEADLESS_ONLY=ON`:** `11/11` suites CTest en `PASS` (`0 warnings` C++).
+* **`Testing\validate-windows.bat`:** `PASS` (`13/13` Release).
+* **Ejecución manual en ventana (`Debug`):** `IxionRhiMesh3DSandbox.exe` validado con *resizes*, cambio Orbit/FreeFly, conmutación PBR/Lambert y corrida de `120` frames cerrando con `liveLeaks=NO | gpuBytes=0` y `0` errores propios de validación; captura de referencia archivada en `docs/captures/rhi-mesh3d-pbr-baseline.rdc`.
+### 4.6 Bloque M4-6: Gate Nivel 1 (Windows + ARM64), Gobernanza y Cierre (Parte B)
+
+#### 4.6.1 Actualización del Harness Nivel 1 (`Testing/validate-arm64.bat`)
+* **Cambios:** Se amplió el paso `[4/5]` de `Testing/validate-arm64.bat` de `8` a **`11` suites unitarias**, incorporando `IxionAssetLoaderTests`, `IxionCameraTests` e `IxionMaterialTests` bajo emulación `--platform linux/arm64` con `-DIXION_HEADLESS_ONLY=ON -DIXION_ENABLE_VULKAN=OFF -DIXION_ENABLE_SHADER_COMPILER=OFF`.
+
+#### 4.6.2 Resultados del Gate Nivel 1 (`Testing/build-and-validate.bat`)
+* **Windows x86_64 (`MSVC 19.44`, Release):** Compilación limpia (`0 warnings`) incluyendo `IxionRhiMesh3DSandbox`, `pbr_mesh.{vert,frag}` (SPIR-V 1.6), `IxionEngine` (`stb_image` + `cgltf` + `Camera` + `Material`) y **`13/13` suites CTest en `PASS`** (`0.91 s`).
+* **Linux ARM64 (`GCC 12.2.0`, Release, Headless + NullRHI):** Cross-compile completo (`28/28` pasos con Ninja) con `0 warnings` bajo `-Wall -Wextra -Wpedantic`, confirmando aislamiento de warnings de terceros en `ThirdPartyAssets.cpp` y validez de todos los `static_assert` ABI (`Vertex3D`, `MeshComponent`, `SceneUniformData`, `MaterialUniformData`, `ObjectPushConstants`) en `aarch64`.
+* **Binario generado:** `build-arm64/Runtime/IxionRuntime` verificado como `ELF 64-bit LSB pie executable, ARM aarch64` con un tamaño de **`194 KB`** (*not stripped*, apenas `+2 KB` sobre los `192 KB` del Mes 3).
+* **Emulación `--platform linux/arm64`:**
+  * Las **`11/11` suites unitarias** (`Memory`, `Math`, `Platform`, `Capabilities`, `Concurrency`, `Scene`, `ModuleHost`, `RhiNull`, `AssetLoader`, `Camera`, `Material`) pasaron sin errores.
+  * `IxionRuntime --headless --max-frames=5` validado en `--tier=0`, `--tier=1` y `--tier=2`, reportando `NullRhiDevice initialized`, `arch=aarch64`, `OS=Linux`, `IxionSampleModule` cargado, `entities=2`, `telemetrySamples=5` y `memPeak=262144 bytes`.
+
+#### 4.6.3 Gobernanza documental y cierre de hito
+* **Apache 2.0 (ADR-011):** `NOTICE.txt` consolidado con las 7 dependencias de terceros (`GLM`, `SDL3`, `EnTT`, `VMA`, `shaderc`, `stb_image` y `cgltf`); cero dependencias GPLv2-only.
+* **Higiene de repositorio:** `GEMINI.md` excluido vía `.gitignore` como configuración local de flujo. `docs/Dev_Context.md` actualizado con el grafo del Mes 4 y métricas reales del Gate Nivel 1.
+* **Hito sellado:** Mes 4 completado y etiquetado como `v0.0.3-month4-rhi-part2-3d-base`.

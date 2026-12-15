@@ -1,4 +1,7 @@
 #include "ixion/core/Log.h"
+#include "ixion/engine/Camera.h"
+#include "ixion/engine/Material.h"
+#include "ixion/engine/MeshData.h"
 #include "ixion/rhi/IRhiDevice.h"
 
 #include <array>
@@ -507,6 +510,319 @@ void TestSamplersTextureUploadDescriptorsAndPushConstants(IRhiDevice& device) {
     IX_TEST_CHECK(stats.allocatedGpuBytes == 0);
 }
 
+void TestPerFrameUboDescriptorPattern(IRhiDevice& device) {
+    constexpr u32 kFramesInFlight = 2;
+
+    RhiDescriptorSetLayoutDesc layoutDesc{};
+    layoutDesc.bindingCount = 1;
+    layoutDesc.bindings[0]  = RhiDescriptorBinding{0, RhiDescriptorType::UniformBuffer, 1, RhiShaderStageFlags::Vertex};
+    layoutDesc.debugName    = "PerFrameUboLayout";
+    const RhiDescriptorSetLayoutHandle uboLayout = device.CreateDescriptorSetLayout(layoutDesc);
+    IX_TEST_CHECK(uboLayout.IsValid());
+
+    std::vector<u32> vertSpirv{};
+    std::vector<u32> fragSpirv{};
+    const std::string shaderDir = IXION_TEST_SHADER_DIR;
+    IX_TEST_CHECK(LoadSpirvFile(shaderDir + "/rhi_test.vert.spv", vertSpirv));
+    IX_TEST_CHECK(LoadSpirvFile(shaderDir + "/rhi_test.frag.spv", fragSpirv));
+
+    const RhiShaderHandle vs = device.CreateShader(RhiShaderDesc{RhiShaderStage::Vertex, vertSpirv, "main", "FrameVS"});
+    const RhiShaderHandle fs = device.CreateShader(RhiShaderDesc{RhiShaderStage::Fragment, fragSpirv, "main", "FrameFS"});
+    IX_TEST_CHECK(vs.IsValid() && fs.IsValid());
+
+    const std::array<RhiVertexBinding, 1> vBindings{{
+        {0, static_cast<u32>(sizeof(TestVertex)), false}
+    }};
+    const std::array<RhiVertexAttribute, 2> vAttrs{{
+        {0, 0, RhiFormat::R32G32_FLOAT, 0},
+        {1, 0, RhiFormat::R32G32B32_FLOAT, static_cast<u32>(offsetof(TestVertex, color))}
+    }};
+    const std::array<RhiDescriptorSetLayoutHandle, 1> layouts{uboLayout};
+    RhiGraphicsPipelineDesc pipeDesc{};
+    pipeDesc.vertexShader         = vs;
+    pipeDesc.fragmentShader       = fs;
+    pipeDesc.vertexBindings       = vBindings;
+    pipeDesc.vertexAttributes     = vAttrs;
+    pipeDesc.descriptorSetLayouts = layouts;
+    pipeDesc.colorFormat          = RhiFormat::BGRA8_SRGB;
+    const RhiPipelineHandle pipe  = device.CreateGraphicsPipeline(pipeDesc);
+    IX_TEST_CHECK(pipe.IsValid());
+
+    std::array<RhiBufferHandle, kFramesInFlight>        frameUbos{};
+    std::array<RhiDescriptorSetHandle, kFramesInFlight> frameSets{};
+
+    for (u32 f = 0; f < kFramesInFlight; ++f) {
+        frameUbos[f] = device.CreateBuffer(RhiBufferDesc{
+            sizeof(f32) * 16U,
+            RhiBufferUsage::Uniform,
+            RhiMemoryUsage::CpuToGpu,
+            "FrameUBO"
+        });
+        frameSets[f] = device.CreateDescriptorSet(uboLayout);
+        IX_TEST_CHECK(frameUbos[f].IsValid());
+        IX_TEST_CHECK(frameSets[f].IsValid());
+
+        RhiDescriptorWrite write{};
+        write.set          = frameSets[f];
+        write.binding      = 0;
+        write.type         = RhiDescriptorType::UniformBuffer;
+        write.buffer       = frameUbos[f];
+        write.bufferOffset = 0;
+        write.bufferRange  = sizeof(f32) * 16U;
+        IX_TEST_CHECK(device.UpdateDescriptorSet(write));
+    }
+
+    // Simulate 4 consecutive frames rotating through frame-in-flight slots (0, 1, 0, 1)
+    for (u32 tick = 0; tick < 4U; ++tick) {
+        const u32 frameIndex = tick % kFramesInFlight;
+        const std::array<f32, 16> mat{
+            1.0f, 0.0f, 0.0f, 0.0f,
+            0.0f, 1.0f, 0.0f, 0.0f,
+            0.0f, 0.0f, 1.0f, 0.0f,
+            static_cast<f32>(tick), 0.0f, 0.0f, 1.0f
+        };
+        IX_TEST_CHECK(device.UploadBufferData(frameUbos[frameIndex], mat.data(), sizeof(mat), 0));
+
+        IRhiCommandList* cmd = device.BeginCommandList();
+        IX_TEST_CHECK(cmd != nullptr);
+        cmd->BindPipeline(pipe);
+        IX_TEST_CHECK(cmd->BindDescriptorSet(0, pipe, frameSets[frameIndex]));
+        IX_TEST_CHECK(cmd->End());
+        IX_TEST_CHECK(device.SubmitCommandList(cmd, nullptr, 0));
+    }
+
+    device.WaitIdle();
+    for (u32 f = 0; f < kFramesInFlight; ++f) {
+        device.DestroyDescriptorSet(frameSets[f]);
+        device.DestroyBuffer(frameUbos[f]);
+    }
+    device.DestroyPipeline(pipe);
+    device.DestroyShader(fs);
+    device.DestroyShader(vs);
+    device.DestroyDescriptorSetLayout(uboLayout);
+
+    const RhiResourceStats finalStats = device.GetResourceStats();
+    IX_TEST_CHECK(!finalStats.HasLeaks());
+    IX_TEST_CHECK(finalStats.allocatedGpuBytes == 0);
+}
+
+void TestPbrPipelineAndMaterialBindings(IRhiDevice& device) {
+    constexpr u32 kFramesInFlight = 2;
+
+    // 1. Descriptor Set Layouts: Set 0 (SceneUBO) & Set 1 (MaterialUBO + 4 maps)
+    RhiDescriptorSetLayoutDesc set0Desc{};
+    set0Desc.bindingCount = 1;
+    set0Desc.bindings[0]  = RhiDescriptorBinding{
+        0, RhiDescriptorType::UniformBuffer, 1,
+        RhiShaderStageFlags::Vertex | RhiShaderStageFlags::Fragment
+    };
+    set0Desc.debugName = "PbrSceneLayout";
+    const RhiDescriptorSetLayoutHandle set0Layout = device.CreateDescriptorSetLayout(set0Desc);
+    IX_TEST_CHECK(set0Layout.IsValid());
+
+    RhiDescriptorSetLayoutDesc set1Desc{};
+    set1Desc.bindingCount = 5;
+    set1Desc.bindings[0]  = RhiDescriptorBinding{0, RhiDescriptorType::UniformBuffer, 1, RhiShaderStageFlags::Fragment};
+    set1Desc.bindings[1]  = RhiDescriptorBinding{1, RhiDescriptorType::CombinedImageSampler, 1, RhiShaderStageFlags::Fragment};
+    set1Desc.bindings[2]  = RhiDescriptorBinding{2, RhiDescriptorType::CombinedImageSampler, 1, RhiShaderStageFlags::Fragment};
+    set1Desc.bindings[3]  = RhiDescriptorBinding{3, RhiDescriptorType::CombinedImageSampler, 1, RhiShaderStageFlags::Fragment};
+    set1Desc.bindings[4]  = RhiDescriptorBinding{4, RhiDescriptorType::CombinedImageSampler, 1, RhiShaderStageFlags::Fragment};
+    set1Desc.debugName    = "PbrMaterialLayout";
+    const RhiDescriptorSetLayoutHandle set1Layout = device.CreateDescriptorSetLayout(set1Desc);
+    IX_TEST_CHECK(set1Layout.IsValid());
+
+    // 2. Scene UBOs (2 frames-in-flight) & Material UBO
+    std::array<RhiBufferHandle, kFramesInFlight>        sceneUbos{};
+    std::array<RhiDescriptorSetHandle, kFramesInFlight> sceneSets{};
+
+    Camera cam{};
+    const SceneUniformData sceneData = BuildSceneUniform(
+        cam, Vec3{0.4f, 0.8f, 0.4f}, Vec3{1.0f, 0.98f, 0.95f}, 3.0f, 0.2f, 0.0f);
+
+    for (u32 f = 0; f < kFramesInFlight; ++f) {
+        sceneUbos[f] = device.CreateBuffer(RhiBufferDesc{
+            sizeof(SceneUniformData), RhiBufferUsage::Uniform, RhiMemoryUsage::CpuToGpu, "PbrSceneUBO"
+        });
+        sceneSets[f] = device.CreateDescriptorSet(set0Layout);
+        IX_TEST_CHECK(sceneUbos[f].IsValid());
+        IX_TEST_CHECK(sceneSets[f].IsValid());
+        IX_TEST_CHECK(device.UploadBufferData(sceneUbos[f], &sceneData, sizeof(sceneData), 0));
+
+        RhiDescriptorWrite write{};
+        write.set          = sceneSets[f];
+        write.binding      = 0;
+        write.type         = RhiDescriptorType::UniformBuffer;
+        write.buffer       = sceneUbos[f];
+        write.bufferOffset = 0;
+        write.bufferRange  = sizeof(SceneUniformData);
+        IX_TEST_CHECK(device.UpdateDescriptorSet(write));
+    }
+
+    MaterialData matData{};
+    matData.metallicFactor  = 0.8f;
+    matData.roughnessFactor = 0.25f;
+    const MaterialUniformData matGpu = PackMaterialUniform(
+        matData,
+        MaterialFlags::HasBaseColorMap | MaterialFlags::HasNormalMap | MaterialFlags::HasMetallicRoughnessMap);
+
+    const RhiBufferHandle matUbo = device.CreateBuffer(RhiBufferDesc{
+        sizeof(MaterialUniformData), RhiBufferUsage::Uniform, RhiMemoryUsage::CpuToGpu, "PbrMaterialUBO"
+    });
+    IX_TEST_CHECK(matUbo.IsValid());
+    IX_TEST_CHECK(device.UploadBufferData(matUbo, &matGpu, sizeof(matGpu), 0));
+
+    // 3. Fallback 1x1 textures (RGBA8_SRGB for color/emissive, RGBA8_UNORM for normal/MR) + anisotropic sampler
+    const ImageData whiteImg = CreateDefaultWhiteImage();
+    const ImageData normImg  = CreateDefaultFlatNormalImage();
+    const ImageData mrImg    = CreateDefaultMetallicRoughnessImage();
+
+    const auto createAndUploadTex = [&](const ImageData& img, RhiFormat fmt, const char* name) -> RhiTextureHandle {
+        const RhiTextureHandle h = device.CreateTexture(RhiTextureDesc{
+            img.width, img.height, 1, fmt,
+            RhiTextureUsage::Sampled | RhiTextureUsage::TransferDst,
+            name
+        });
+        IX_TEST_CHECK(h.IsValid());
+        IX_TEST_CHECK(device.UploadTextureData(h, img.pixels.data(), img.pixels.size(), img.width, img.height, fmt));
+        return h;
+    };
+
+    const RhiTextureHandle whiteSrgbTex = createAndUploadTex(whiteImg, RhiFormat::RGBA8_SRGB, "FallbackWhiteSRGB");
+    const RhiTextureHandle normalTex    = createAndUploadTex(normImg, RhiFormat::RGBA8_UNORM, "FallbackNormalUNORM");
+    const RhiTextureHandle mrTex        = createAndUploadTex(mrImg, RhiFormat::RGBA8_UNORM, "FallbackMrUNORM");
+
+    RhiSamplerDesc samplerDesc{};
+    samplerDesc.minFilter     = RhiFilterMode::Linear;
+    samplerDesc.magFilter     = RhiFilterMode::Linear;
+    samplerDesc.addressU      = RhiAddressMode::Repeat;
+    samplerDesc.addressV      = RhiAddressMode::Repeat;
+    samplerDesc.addressW      = RhiAddressMode::Repeat;
+    samplerDesc.maxAnisotropy = 8.0f;
+    const RhiSamplerHandle sampler = device.CreateSampler(samplerDesc);
+    IX_TEST_CHECK(sampler.IsValid());
+
+    const RhiDescriptorSetHandle matSet = device.CreateDescriptorSet(set1Layout);
+    IX_TEST_CHECK(matSet.IsValid());
+
+    {
+        RhiDescriptorWrite wMat{};
+        wMat.set          = matSet;
+        wMat.binding      = 0;
+        wMat.type         = RhiDescriptorType::UniformBuffer;
+        wMat.buffer       = matUbo;
+        wMat.bufferOffset = 0;
+        wMat.bufferRange  = sizeof(MaterialUniformData);
+        IX_TEST_CHECK(device.UpdateDescriptorSet(wMat));
+
+        const std::array<RhiTextureHandle, 4> slotTextures{whiteSrgbTex, normalTex, mrTex, whiteSrgbTex};
+        for (u32 b = 0; b < 4U; ++b) {
+            RhiDescriptorWrite wTex{};
+            wTex.set     = matSet;
+            wTex.binding = b + 1U;
+            wTex.type    = RhiDescriptorType::CombinedImageSampler;
+            wTex.texture = slotTextures[b];
+            wTex.sampler = sampler;
+            IX_TEST_CHECK(device.UpdateDescriptorSet(wTex));
+        }
+    }
+
+    // 4. PBR Pipeline (Vertex3D stride 48, Set 0 + Set 1, PushConstants 128 B Vertex, D32_FLOAT)
+    std::vector<u32> pbrVertSpirv{};
+    std::vector<u32> pbrFragSpirv{};
+    const std::string shaderDir = IXION_TEST_SHADER_DIR;
+    IX_TEST_CHECK(LoadSpirvFile(shaderDir + "/pbr_mesh.vert.spv", pbrVertSpirv));
+    IX_TEST_CHECK(LoadSpirvFile(shaderDir + "/pbr_mesh.frag.spv", pbrFragSpirv));
+    constexpr u32 kSpirvVersion16 = 0x00010600U;
+    IX_TEST_CHECK(pbrVertSpirv.size() >= 2U && pbrVertSpirv[1] == kSpirvVersion16);
+    IX_TEST_CHECK(pbrFragSpirv.size() >= 2U && pbrFragSpirv[1] == kSpirvVersion16);
+
+    const RhiShaderHandle vs = device.CreateShader(RhiShaderDesc{RhiShaderStage::Vertex, pbrVertSpirv, "main", "PbrVS"});
+    const RhiShaderHandle fs = device.CreateShader(RhiShaderDesc{RhiShaderStage::Fragment, pbrFragSpirv, "main", "PbrFS"});
+    IX_TEST_CHECK(vs.IsValid() && fs.IsValid());
+
+    const std::array<RhiVertexBinding, 1> vBindings{{{0, static_cast<u32>(sizeof(Vertex3D)), false}}};
+    const std::array<RhiVertexAttribute, 4> vAttrs{{
+        {0, 0, RhiFormat::R32G32B32_FLOAT, static_cast<u32>(offsetof(Vertex3D, position))},
+        {1, 0, RhiFormat::R32G32B32_FLOAT, static_cast<u32>(offsetof(Vertex3D, normal))},
+        {2, 0, RhiFormat::R32G32_FLOAT, static_cast<u32>(offsetof(Vertex3D, uv))},
+        {3, 0, RhiFormat::R32G32B32A32_FLOAT, static_cast<u32>(offsetof(Vertex3D, tangent))}
+    }};
+    const std::array<RhiDescriptorSetLayoutHandle, 2> pipeLayouts{set0Layout, set1Layout};
+    const std::array<RhiPushConstantRange, 1> pushRanges{{
+        {RhiShaderStageFlags::Vertex, 0, static_cast<u32>(sizeof(ObjectPushConstants))}
+    }};
+
+    RhiGraphicsPipelineDesc pipeDesc{};
+    pipeDesc.vertexShader         = vs;
+    pipeDesc.fragmentShader       = fs;
+    pipeDesc.vertexBindings       = vBindings;
+    pipeDesc.vertexAttributes     = vAttrs;
+    pipeDesc.descriptorSetLayouts = pipeLayouts;
+    pipeDesc.pushConstantRanges   = pushRanges;
+    pipeDesc.topology             = RhiPrimitiveTopology::TriangleList;
+    pipeDesc.cullMode             = RhiCullMode::Back;
+    pipeDesc.frontFace            = RhiFrontFace::CounterClockwise;
+    pipeDesc.colorFormat          = RhiFormat::BGRA8_SRGB;
+    pipeDesc.depthFormat          = RhiFormat::D32_FLOAT;
+    pipeDesc.depthTestEnable      = true;
+    pipeDesc.depthWriteEnable     = true;
+    pipeDesc.debugName            = "PbrTestPipeline";
+
+    const RhiPipelineHandle pipeline = device.CreateGraphicsPipeline(pipeDesc);
+    IX_TEST_CHECK(pipeline.IsValid());
+
+    // 5. Upload Unit Cube VB + IB (GpuOnly) and validate offscreen command recording & submit
+    const MeshData cube = CreateUnitCubeMesh();
+    const usize vbBytes = cube.vertices.size() * sizeof(Vertex3D);
+    const usize ibBytes = cube.indices.size() * sizeof(u32);
+
+    const RhiBufferHandle vb = device.CreateBuffer(RhiBufferDesc{
+        vbBytes, RhiBufferUsage::Vertex | RhiBufferUsage::TransferDst, RhiMemoryUsage::GpuOnly, "CubeVB"
+    });
+    const RhiBufferHandle ib = device.CreateBuffer(RhiBufferDesc{
+        ibBytes, RhiBufferUsage::Index | RhiBufferUsage::TransferDst, RhiMemoryUsage::GpuOnly, "CubeIB"
+    });
+    IX_TEST_CHECK(vb.IsValid() && ib.IsValid());
+    IX_TEST_CHECK(device.UploadBufferData(vb, cube.vertices.data(), vbBytes, 0));
+    IX_TEST_CHECK(device.UploadBufferData(ib, cube.indices.data(), ibBytes, 0));
+
+    const ObjectPushConstants push = BuildObjectPushConstants(Mat4(1.0f));
+    IRhiCommandList* cmd = device.BeginCommandList();
+    IX_TEST_CHECK(cmd != nullptr);
+    cmd->BindPipeline(pipeline);
+    IX_TEST_CHECK(cmd->BindDescriptorSet(0, pipeline, sceneSets[0]));
+    IX_TEST_CHECK(cmd->BindDescriptorSet(1, pipeline, matSet));
+    IX_TEST_CHECK(cmd->PushConstants(pipeline, RhiShaderStageFlags::Vertex, 0, sizeof(ObjectPushConstants), &push));
+    cmd->BindVertexBuffer(0, vb, 0);
+    cmd->BindIndexBuffer(ib, 0, false);
+    IX_TEST_CHECK(cmd->End());
+    IX_TEST_CHECK(device.SubmitCommandList(cmd, nullptr, 0));
+
+    // 6. Strict teardown & leak verification
+    device.WaitIdle();
+    device.DestroyBuffer(ib);
+    device.DestroyBuffer(vb);
+    device.DestroyPipeline(pipeline);
+    device.DestroyShader(fs);
+    device.DestroyShader(vs);
+    device.DestroyDescriptorSet(matSet);
+    device.DestroySampler(sampler);
+    device.DestroyTexture(mrTex);
+    device.DestroyTexture(normalTex);
+    device.DestroyTexture(whiteSrgbTex);
+    device.DestroyBuffer(matUbo);
+    for (u32 f = 0; f < kFramesInFlight; ++f) {
+        device.DestroyDescriptorSet(sceneSets[f]);
+        device.DestroyBuffer(sceneUbos[f]);
+    }
+    device.DestroyDescriptorSetLayout(set1Layout);
+    device.DestroyDescriptorSetLayout(set0Layout);
+
+    const RhiResourceStats stats = device.GetResourceStats();
+    IX_TEST_CHECK(!stats.HasLeaks());
+    IX_TEST_CHECK(stats.allocatedGpuBytes == 0);
+}
+
 } // namespace
 
 int main() {
@@ -530,6 +846,8 @@ int main() {
         TestBuffersVmaAndUploads(*device);
         TestTexturesShadersAndPipeline(*device);
         TestSamplersTextureUploadDescriptorsAndPushConstants(*device);
+        TestPerFrameUboDescriptorPattern(*device);
+        TestPbrPipelineAndMaterialBindings(*device);
     }
 
     if (g_failedChecks == 0) {
