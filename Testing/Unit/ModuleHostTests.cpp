@@ -8,6 +8,7 @@
 #include "ixion/platform/Input.h"
 #include "ixion/platform/PlatformTypes.h"
 #include "SampleModule.h"
+#include "ixion/rhi/IRhiDevice.h"
 
 #include <cstdio>
 #include <cstring>
@@ -44,6 +45,11 @@ void TestModuleApiMismatchAndLifecycle() {
     const TierPolicy           policy   = BuildTierPolicy(TierLevel::Tier1, hw);
     const PlatformInfo         platform = DetectPlatformInfo(true);
 
+    RhiDeviceDesc rhiDesc{};
+    rhiDesc.preferredBackend = RhiBackend::Null;
+    auto rhiDevice           = CreateRhiDevice(rhiDesc);
+    IX_TEST_CHECK(rhiDevice != nullptr);
+
     MemoryBudget    budget{};
     ApplyTierPolicyToMemoryBudget(policy, budget);
     LinearAllocator frameArena(Kilobytes(64), &budget);
@@ -60,6 +66,7 @@ void TestModuleApiMismatchAndLifecycle() {
     ctx.frameAllocator = &frameArena;
     ctx.input          = &input;
     ctx.telemetryQueue = &telemetry;
+    ctx.rhiDevice = rhiDevice.get();
 
     ModuleHost host{};
 

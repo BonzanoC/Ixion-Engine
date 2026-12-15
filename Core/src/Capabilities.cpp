@@ -287,6 +287,19 @@ void LogCapabilitiesSummary(const HardwareCapabilities& hw, const TierPolicy& po
                 static_cast<unsigned long long>(totalRamMB),
                 hw.gpu.probed ? "yes" : "no");
 
+    if (hw.gpu.probed) {
+        const u64 vramMB = hw.gpu.vramBytes / (1024ULL * 1024ULL);
+        IX_LOG_INFO("Capabilities",
+                    "GPU: Vulkan=%s | VRAM=%llu MB | arch=%s | mem=%s | BDA=%s | IndirectCount=%s | MeshShaders=%s",
+                    hw.gpu.supportsVulkan ? "yes" : "no",
+                    static_cast<unsigned long long>(vramMB),
+                    hw.gpu.isTbdr ? "TBDR" : "IMR",
+                    hw.gpu.isUma ? "UMA" : "Discrete",
+                    hw.gpu.supportsBufferDeviceAddr ? "yes" : "no",
+                    hw.gpu.supportsDrawIndirectCount ? "yes" : "no",
+                    hw.gpu.supportsMeshShaders ? "yes" : "no");
+    }
+
     IX_LOG_INFO("Capabilities", "Policy: %s | backend=%s | cpuBudget=%llu MB (strict=%s) | meshShaders=%s",
                 ToString(policy.tier),
                 ToString(policy.renderBackend),

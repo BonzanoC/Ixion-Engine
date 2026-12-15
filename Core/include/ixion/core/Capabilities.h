@@ -30,6 +30,7 @@ struct GpuCapabilities {
     bool supportsDrawIndirectCount = false;
     bool supportsMeshShaders       = false;
     bool isTbdr                    = false;
+    bool isUma                     = false;
     u64  vramBytes                 = 0;
 };
 

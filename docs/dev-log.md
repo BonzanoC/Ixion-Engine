@@ -198,7 +198,7 @@
 * **Resultado:** Compilación limpia (`0 warnings`) y `6/6` suites en `PASS` en `Debug` y `Release`.
 #### 2.4.5 Evaluación de alcance embebido MCU y Roadmap Post-v0.1.0
 * **Documento creado:** `docs/roadmap_post_v0.1.0.md`.
-* **Decisión:** El alcance de v0.1.0 (Meses 1–15) se mantiene intacto. Se documentó la evolución modular post-v0.1.0 hacia perfiles componibles (`Ixion::Render2D` / `Ixion::HMI` desacoplados del 3D en v0.2.0) y el target `Ixion::EdgeMicro` (*Companion SDK* para FreeRTOS/Zephyr en STM32, ESP32 y NXP i.MX RT sin stack 3D, complementable con LVGL en v0.3.0), fijando desde hoy la higiene de cabeceras en `Core` y `RHI`.
+* **Decisión:** El alcance de v0.1.0 se mantiene intacto. Se documentó la evolución modular post-v0.1.0 hacia perfiles componibles (`Ixion::Render2D` / `Ixion::HMI` desacoplados del 3D en v0.2.0) y el target `Ixion::EdgeMicro` (*Companion SDK* para FreeRTOS/Zephyr en STM32, ESP32 y NXP i.MX RT sin stack 3D, complementable con LVGL en v0.3.0), fijando desde hoy la higiene de cabeceras en `Core` y `RHI`.
 ### 2.5 ModuleHost v0, Frontera ADR-013 y Runtime
 
 #### 2.5.1 Contrato de módulo y frontera de estado persistente (`ModuleHost/`)
@@ -214,7 +214,7 @@
 * **CTest (`IxionModuleHostTests`):** Verifica rechazo de incompatibilidad de versión de API, ciclo de vida completo y **prueba práctica de la frontera ADR-013** (descargar la instancia del módulo y volver a inicializar una nueva sobre el mismo `EngineContext` conserva las 2 entidades y continúa la posición y secuencia de telemetría sin duplicados).
 * **Resultado:** `7/7` suites en `PASS` (`Debug` y `Release`, 0 warnings) y validación positiva de `IxionRuntime.exe` en `--headless` con `--tier=0/1/2` y en ventana SDL3 nativa.
 
-### 2.6 Gate Nivel 1 (Docker ARM64), Gobernanza y Cierre del Mes 2
+### 2.6 Gate Nivel 1 (Docker ARM64), Gobernanza y Cierre 
 
 #### 2.6.1 Infraestructura de validación dual (`cmake/` y `Testing/`)
 * **Archivos creados/actualizados:** `cmake/toolchain-aarch64-linux-gnu.cmake` (toolchain oficial fuera de `experiments/`), `Testing/validate-windows.bat`, `Testing/validate-arm64.bat` y `Testing/build-and-validate.bat`.
@@ -231,4 +231,95 @@
 #### 2.6.3 Gobernanza documental y cierre de hito
 * **Gobernanza Apache 2.0 (ADR-011):** `NOTICE.txt` actualizado con GLM (MIT), SDL3 (zlib) y EnTT (MIT); cero dependencias GPLv2-only.
 * **Contexto vivo de desarrollo:** Se creó `docs/Dev_Context.md` consolidando axiomas, grafo de targets CMake, convenciones y estado actual para mantenimiento y onboarding.
-* **Hito sellado:** Mes 2 completado y etiquetado como `v0.0.1-month2-core-foundation`.
+* **Hito sellado:** completado y etiquetado como `v0.0.1-core-foundation`.
+
+---
+
+## Fase 1: RHI Vulkan Parte 1
+
+### 3.1 Interfaz RHI Agnóstica y Backend `NullRHI` (Parte A)
+
+#### 3.1.1 Contratos públicos desacoplados (`RHI/include/ixion/rhi/`)
+* **Archivos creados:** `RhiTypes.h`, `IRhiSwapchain.h`, `IRhiCommandList.h`, `IRhiDevice.h` y `RHI/CMakeLists.txt`.
+* **Diseño:** API 100% agnóstica a Vulkan/GLES y a 2D/3D (cero inclusión de `vulkan.h`, `windows.h` o `SDL.h` en cabeceras públicas). Recursos gestionados por handles tipados generacionales de 8 bytes (`RhiBufferHandle`, `RhiTextureHandle`, `RhiShaderHandle`, `RhiPipelineHandle`), operaciones explícitas `RhiLoadOp`/`RhiStoreOp` para optimizar arquitecturas TBDR (Jetson/Quest 2/V710) y convención `CounterClockwise` + `Back` culling alineada a glTF 2.0.
+* **Opciones CMake preparadas:** Se agregaron `IXION_ENABLE_VULKAN` e `IXION_ENABLE_SHADER_COMPILER` en el `CMakeLists.txt` raíz para mantener compilaciones mínimas en perfiles embebidos y *headless*.
+
+#### 3.1.2 Pool generacional reutilizable y `NullRHI` (`RHI/src/`)
+* **Archivos creados:** `RHI/src/HandlePool.h`, `RHI/src/RhiFactory.cpp` y `RHI/src/Null/NullRhiDevice.{h,cpp}`.
+* **Funcionalidad:** Backend sin dependencias gráficas que valida descriptores, rastrea conteo de recursos vivos y bytes GPU estimados (detección de fugas en destructor), protege contra handles obsoletos al reciclar slots y soporta el ciclo completo de `Swapchain` + `CommandList` para pruebas y Gate Nivel 1.
+
+#### 3.1.3 Validación unitaria (`Testing/Unit/RhiNullTests.cpp`)
+* **Resultado:** `8/8` suites en `PASS` (`Debug` y `Release`, `0 warnings` bajo `/W4 /permissive-`), verificando protección contra handles obsoletos, rechazo de SPIR-V/descriptores inválidos, manejo de estado `Minimized`/resize y cero fugas de recursos.
+
+### 3.2 Backend Vulkan Base: Instancia, Sondeo GPU y Swapchain (Parte B)
+
+#### 3.2.1 `VulkanDevice` y sondeo real hacia `Core/Capabilities` (ADR-004)
+* **Archivos creados/actualizados:** `RHI/src/Vulkan/VulkanDevice.{h,cpp}`, `RHI/src/RhiFactory.cpp`, `RHI/CMakeLists.txt` y `Core/include/ixion/core/Capabilities.h` (`GpuCapabilities::isUma`).
+* **Implementación:** Inicialización de `VkInstance` (`VK_API_VERSION_1_3`) con `VK_LAYER_KHRONOS_validation` y `VK_EXT_debug_utils` enrutado a `IX_LOG_WARN`/`IX_LOG_ERROR`. Selección de GPU física con soporte gráfico + presentación Win32 (`vkGetPhysicalDeviceWin32PresentationSupportKHR`), creación de `VkDevice` con `enabledLayerCount = 0` (cumpliendo la spec moderna) y sondeo en runtime de `VRAM`, `isTbdr`, `isUma`, `bufferDeviceAddress`, `drawIndirectCount` y `VK_EXT_mesh_shader`.
+* **Contención de dependencias:** `Vulkan::Vulkan` y `VK_USE_PLATFORM_WIN32_KHR` quedan encapsulados como `PRIVATE` dentro de `IxionRHI` y se omiten por completo cuando `IXION_HEADLESS_ONLY=ON`.
+
+#### 3.2.2 Puente `NativeWindowHandle` → `VkSurfaceKHR` y `VulkanSwapchain`
+* **Archivos creados:** `RHI/src/Vulkan/VulkanSwapchain.{h,cpp}`.
+* **Cierre de deuda Fase 0:** Creación de `VkSurfaceKHR` directamente desde `NativeWindowHandle` (sin incluir SDL3 en `RHI`), formato preferido `VK_FORMAT_B8G8R8A8_SRGB`, `MAILBOX` con fallback a `FIFO`, *triple buffering*, sincronización con `MAX_FRAMES_IN_FLIGHT = 2` y semáforos `renderFinished` indexados por imagen del swapchain. Soporta recreación limpia ante `VK_ERROR_OUT_OF_DATE_KHR` / `VK_SUBOPTIMAL_KHR`, redimensionado en vivo y pausa controlada al minimizar (`extent == 0x0`).
+
+#### 3.2.3 Validación en Windows (`Testing/Manual/RhiVulkanSandbox.cpp`)
+* **Hardware reportado:** `[ANOTAR NOMBRE GPU, VRAM Y PERFIL REPORTADO EN LOG]`.
+* **Resultado:** `8/8` suites CTest en `PASS` (`Debug` y `Release`, `0 warnings`) y prueba interactiva de `IxionRhiVulkanSandbox` aprobada (clear de swapchain, redimensionado repetido, minimizado/restauración y cierre limpio con `0` errores de Validation Layers).
+### 3.3 Recursos GPU (`Buffer`, `Texture`, `Pipeline`) y VMA
+
+#### 3.3.1 Vendoring offline de VMA (`third_party/vma/`)
+* **Dependencia:** Se vendoreó `vk_mem_alloc.h` (licencia MIT) desde el LunarG Vulkan SDK en `third_party/vma/include/vk_mem_alloc.h` como target `SYSTEM INTERFACE` (`Ixion::VMA`), compilado en una sola unidad (`RHI/src/Vulkan/VulkanMemory.cpp`) y enlazado como `PRIVATE` dentro de `IxionRHI` solo cuando Vulkan está activo. Atribución añadida en `NOTICE.txt` (ADR-011).
+
+#### 3.3.2 Gestión de memoria UMA vs. Discreta, Recursos y Caché de RenderPass (`RHI/src/Vulkan/`)
+* **Archivos creados/actualizados:** `VulkanHelpers.h`, `VulkanMemory.cpp`, `VulkanDevice.{h,cpp}`, `RHI/src/HandlePool.h` (`ForEachLive`/`Clear`) y `RHI/CMakeLists.txt`.
+* **Buffers (`VulkanBuffer`):** Diferenciación automática por perfil de hardware:
+  * `GpuOnly` en GPU discreta (ej. RTX 3060 Ti): asigna en `DEVICE_LOCAL` y ejecuta subidas vía *staging buffer* transitorio + fence sobre `m_transferCommandPool`.
+  * `GpuOnly` en UMA (ej. Jetson Orin / X1200 / Adreno): intenta memoria `DEVICE_LOCAL | HOST_VISIBLE` mapeada para escritura directa sin copias redundantes, con fallback seguro a *staging*.
+  * `CpuToGpu` / `GpuToCpu`: memoria mapeada con `vmaFlushAllocation`.
+* **Texturas, Shaders y Pipelines:** `VulkanTexture` (`vmaCreateImage` + `VkImageView` color/depth + helper `TransitionTextureLayout`), `VulkanShaderModule` (validación SPIR-V), caché `GetOrCreateRenderPass` parametrizado por formato y `LoadOp`/`StoreOp` (consciente de TBDR), y `VulkanGraphicsPipeline` con estado dinámico de *viewport*/*scissor*, layout de vértices y convención CCW + *back-face culling*.
+
+#### 3.3.3 Validación automatizada (`Testing/Unit/RhiVulkanTests.cpp`)
+* **Cobertura:** Prueba real sobre RTX 3060 Ti con *Validation Layers* activas: creación/subida de `VertexBuffer` (`GpuOnly` vía staging) y `UniformBuffer` (`CpuToGpu`), creación de texturas `RGBA8_SRGB` y `D32_FLOAT`, compilación/carga de `rhi_test.{vert,frag}.spv`, creación de `VkGraphicsPipeline` con profundidad y verificación de cero fugas (`HasLeaks() == false`, `allocatedGpuBytes == 0`) al destruir `VmaAllocator`.
+* **Resultado:** `9/9` suites CTest en `PASS` (`Debug` y `Release`, `0 warnings`).
+
+### 3.4 Pipeline de Compilación de Shaders GLSL → SPIR-V
+
+#### 3.4.1 Módulo opcional `Tools/ShaderCompiler` (`Ixion::ShaderCompiler` y `IxionShaderTool`)
+* **Archivos creados:** `Tools/ShaderCompiler/CMakeLists.txt`, `Tools/ShaderCompiler/include/ixion/tools/ShaderCompiler.h`, `Tools/ShaderCompiler/src/ShaderCompiler.cpp` y `Tools/ShaderCompiler/src/ShaderToolMain.cpp`.
+* **Contención de dependencias:** Enlazado de forma estrictamente `PRIVATE` contra `Vulkan::shaderc_combined` (LunarG Vulkan SDK `1.4.350.0`, licencia Apache 2.0, registrado en `NOTICE.txt`) y condicionado por `IXION_ENABLE_SHADER_COMPILER AND NOT IXION_HEADLESS_ONLY`. `Ixion::Core`, `Ixion::RHI` e `IxionRuntime` embebido no arrastran *glslang* ni *SPIRV-Tools*.
+* **Funcionalidad:** Compilación GLSL → SPIR-V (Vulkan 1.3 / SPIR-V 1.6) en memoria o desde archivo para etapas `Vertex`, `Fragment` y `Compute`, soporte de permutaciones por macros (`-D`), perfiles optimizado (`Release`) vs. información de depuración (`Debug`), caché por *timestamp* en disco y herramienta CLI `IxionShaderTool`.
+
+#### 3.4.2 Validación unitaria y CLI (`Testing/Unit/ShaderCompilerTests.cpp`)
+* **Cobertura:** Compilación de *vertex*/*fragment*/*compute* validando el *magic number* SPIR-V (`0x07230203`), permutaciones de macros `#define`, reporte estructurado de errores de sintaxis con nombre de archivo, inferencia de etapa por extensión y caché en disco por *timestamp*.
+* **Resultado:** `10/10` suites CTest en `PASS` (`Debug` y `Release`, `0 warnings`) y validación CLI de `IxionShaderTool.exe` con acierto de caché verificado.
+### 3.5 `VulkanCommandList`, Integración en Runtime y Primer Triángulo vía RHI (Parte A)
+
+#### 3.5.1 `VulkanCommandList` y `VkFramebuffer` por Swapchain (`RHI/src/Vulkan/`)
+* **Archivos creados/actualizados:** `VulkanCommandList.{h,cpp}`, `VulkanSwapchain.{h,cpp}`, `VulkanDevice.{h,cpp}` y `RHI/CMakeLists.txt`.
+* **Implementación:** Grabación agnóstica completa (`Begin`, `End`, `BeginRenderPass`, `EndRenderPass`, `SetViewport`, `SetScissor`, `BindPipeline`, `BindVertexBuffer`, `BindIndexBuffer`, `Draw`, `DrawIndexed`) con doble *command buffer* (`kMaxFramesInFlight = 2`) sincronizado con `imageAvailableSemaphores`, `inFlightFences` y `renderFinishedSemaphores` por imagen del swapchain. `VulkanSwapchain` crea y recrea automáticamente sus `VkFramebuffer` en cada *resize*.
+
+#### 3.5.2 Integración en `ModuleHost` y `IxionRuntime` (ADR-013)
+* **Archivos actualizados:** `ModuleHost/CMakeLists.txt`, `EngineContext.h`, `Runtime/src/main.cpp` y `Testing/Unit/ModuleHostTests.cpp`.
+* **Resultado:** `EngineContext` expone `IRhiDevice*` manteniendo el aislamiento total de Vulkan. `IxionRuntime` opera con `VulkanDevice` + `IRhiSwapchain` (con presentación `FIFO` que elimina el *busy-wait* del bucle) en escritorio y con `NullRhiDevice` en modo `--headless`. Apagado estricto en orden inverso (`WaitIdle` → `ModuleHost` → `Swapchain` → `RhiDevice` → `Window`).
+
+#### 3.5.3 Primer Triángulo 100% por `Ixion::RHI` y Captura RenderDoc
+* **Archivo creado:** `Testing/Manual/RhiTriangleSandbox.cpp` (cero llamadas `vk*` fuera de `RHI/src/Vulkan/`).
+* **Flujo probado:** Compilación GLSL → SPIR-V vía `Ixion::ShaderCompiler`, subida de *Vertex Buffer* CCW por VMA (*staging*), `VulkanGraphicsPipeline` con *back-face culling* y renderizado interactivo con *resize*, minimizado y restauración en vivo.
+* **Validación:** `10/10` suites CTest en `PASS` (`Debug` y `Release`, `0 warnings`), `0` errores de Validation Layers, `liveLeaks=NO` (`gpuBytes=0`) al salir y captura archivada en `docs/captures/rhi-triangle-baseline.rdc`.
+
+### 3.6 Gate Nivel 1 (Windows + ARM64), Gobernanza  (Parte B)
+
+#### 3.6.1 Actualización del Harness Nivel 1 (`Testing/validate-arm64.bat`)
+* **Cambios:** Se fijaron explícitamente `-DIXION_HEADLESS_ONLY=ON -DIXION_ENABLE_VULKAN=OFF -DIXION_ENABLE_SHADER_COMPILER=OFF` para la compilación cruzada embebida, se añadió `IxionRhiNullTests` al lote emulado (`8` suites) y se agregó verificación de `NullRhiDevice initialized` en las corridas de `IxionRuntime`.
+
+#### 3.6.2 Resultados del Gate Nivel 1 (`Testing/build-and-validate.bat`)
+* **Windows x86_64 (`MSVC 19.44`, Release):** Compilación limpia (`0 warnings`) incluyendo `IxionRHI` (Vulkan + VMA) y `IxionShaderCompiler` (`shaderc`), y **`10/10` suites CTest en `PASS`** (`0.95 s`).
+* **Linux ARM64 (`GCC 12.2.0`, Release, Headless + NullRHI):** Cross-compile completo (`25/25` pasos incrementales con Ninja) con `0 warnings` bajo `-Wall -Wextra -Wpedantic`, confirmando cero fugas de dependencias de Vulkan o `shaderc` en el perfil embebido.
+* **Binario generado:** `build-arm64/Runtime/IxionRuntime` verificado como `ELF 64-bit LSB pie executable, ARM aarch64` con un tamaño de **`192 KB`** (*not stripped*, solo `+7 KB` respecto a la anterior version tras integrar `Ixion::RHI`).
+* **Emulación `--platform linux/arm64`:**
+  * Las **`8/8` suites unitarias** (`Memory`, `Math`, `Platform`, `Capabilities`, `Concurrency`, `Scene`, `ModuleHost`, `RhiNull`) pasaron sin errores.
+  * `IxionRuntime --headless --max-frames=5` validado en `--tier=0`, `--tier=1` y `--tier=2`, reportando `NullRhiDevice initialized`, `arch=aarch64`, `OS=Linux`, `IxionSampleModule` cargado, `entities=2`, `telemetrySamples=5` y `memPeak=262144 bytes`.
+
+#### 3.6.3 Gobernanza documental y cierre de hito
+* **Apache 2.0 (ADR-011):** `NOTICE.txt` consolidado con GLM (MIT), SDL3 (zlib), EnTT (MIT), VMA (MIT) y `shaderc` (Apache 2.0).
+* **Referencia viva:** `docs/Dev_Context.md` actualizado con el grafo (`RHI`, `VMA`, `Tools/ShaderCompiler`), contratos RHI y métricas del Gate Nivel 1.

@@ -50,3 +50,87 @@ target_link_libraries(IxionModuleHostTests PRIVATE
     IxionBuildOptions
 )
 add_test(NAME IxionModuleHostTests COMMAND IxionModuleHostTests)
+
+add_executable(IxionRhiNullTests
+    Unit/RhiNullTests.cpp
+)
+target_link_libraries(IxionRhiNullTests PRIVATE
+    Ixion::RHI
+    IxionBuildOptions
+)
+add_test(NAME IxionRhiNullTests COMMAND IxionRhiNullTests)
+
+add_executable(IxionRhiVulkanSandbox
+    Manual/RhiVulkanSandbox.cpp
+)
+target_link_libraries(IxionRhiVulkanSandbox PRIVATE
+    Ixion::RHI
+    IxionBuildOptions
+)
+
+if (IXION_ENABLE_VULKAN AND NOT IXION_HEADLESS_ONLY)
+    find_program(IXION_GLSLC_EXECUTABLE glslc HINTS "$ENV{VULKAN_SDK}/Bin")
+    if (NOT IXION_GLSLC_EXECUTABLE)
+        message(FATAL_ERROR "glslc not found. Ensure LunarG Vulkan SDK is installed and VULKAN_SDK is set.")
+    endif()
+
+    set(IXION_TEST_SHADER_OUT_DIR "${CMAKE_CURRENT_BINARY_DIR}/Shaders")
+    file(MAKE_DIRECTORY "${IXION_TEST_SHADER_OUT_DIR}")
+
+    set(IXION_TEST_VERT_SPV "${IXION_TEST_SHADER_OUT_DIR}/rhi_test.vert.spv")
+    set(IXION_TEST_FRAG_SPV "${IXION_TEST_SHADER_OUT_DIR}/rhi_test.frag.spv")
+
+    add_custom_command(
+        OUTPUT "${IXION_TEST_VERT_SPV}"
+        COMMAND "${IXION_GLSLC_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/Shaders/rhi_test.vert" -o "${IXION_TEST_VERT_SPV}"
+        DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/Shaders/rhi_test.vert"
+        COMMENT "Compiling rhi_test.vert to SPIR-V"
+    )
+
+    add_custom_command(
+        OUTPUT "${IXION_TEST_FRAG_SPV}"
+        COMMAND "${IXION_GLSLC_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/Shaders/rhi_test.frag" -o "${IXION_TEST_FRAG_SPV}"
+        DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/Shaders/rhi_test.frag"
+        COMMENT "Compiling rhi_test.frag to SPIR-V"
+    )
+
+    add_custom_target(IxionTestShaders DEPENDS "${IXION_TEST_VERT_SPV}" "${IXION_TEST_FRAG_SPV}")
+
+    add_executable(IxionRhiVulkanTests
+        Unit/RhiVulkanTests.cpp
+    )
+    add_dependencies(IxionRhiVulkanTests IxionTestShaders)
+    target_link_libraries(IxionRhiVulkanTests PRIVATE
+        Ixion::RHI
+        IxionBuildOptions
+    )
+    target_compile_definitions(IxionRhiVulkanTests PRIVATE
+        IXION_TEST_SHADER_DIR="${IXION_TEST_SHADER_OUT_DIR}"
+    )
+    add_test(NAME IxionRhiVulkanTests COMMAND IxionRhiVulkanTests)
+endif()
+
+if (IXION_ENABLE_SHADER_COMPILER AND NOT IXION_HEADLESS_ONLY)
+    add_executable(IxionShaderCompilerTests
+        Unit/ShaderCompilerTests.cpp
+    )
+    target_link_libraries(IxionShaderCompilerTests PRIVATE
+        Ixion::ShaderCompiler
+        IxionBuildOptions
+    )
+    add_test(NAME IxionShaderCompilerTests COMMAND IxionShaderCompilerTests)
+endif()
+
+if (IXION_ENABLE_VULKAN AND IXION_ENABLE_SHADER_COMPILER AND NOT IXION_HEADLESS_ONLY)
+    add_executable(IxionRhiTriangleSandbox
+        Manual/RhiTriangleSandbox.cpp
+    )
+    target_link_libraries(IxionRhiTriangleSandbox PRIVATE
+        Ixion::RHI
+        Ixion::ShaderCompiler
+        IxionBuildOptions
+    )
+    target_compile_definitions(IxionRhiTriangleSandbox PRIVATE
+        IXION_SHADER_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}/Shaders"
+    )
+endif()

@@ -9,6 +9,6 @@ target_include_directories(IxionModuleHost PUBLIC
 )
 
 target_link_libraries(IxionModuleHost
-    PUBLIC  Ixion::Engine Ixion::Platform
+    PUBLIC  Ixion::Engine Ixion::Platform Ixion::RHI
     PRIVATE IxionBuildOptions
 )

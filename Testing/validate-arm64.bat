@@ -24,8 +24,8 @@ if errorlevel 1 (
     echo [1/5] Imagen %IMAGE_NAME% encontrada.
 )
 
-echo [2/5] Cross-compiling Ixion Engine (Release, Headless, aarch64)...
-docker run --rm -v "%REPO_ROOT%:/work" -w /work %IMAGE_NAME% sh -ec "cmake -G Ninja -B build-arm64 -DCMAKE_BUILD_TYPE=Release -DIXION_HEADLESS_ONLY=ON -DIXION_BUILD_TESTS=ON -DCMAKE_TOOLCHAIN_FILE=cmake/toolchain-aarch64-linux-gnu.cmake && cmake --build build-arm64"
+echo [2/5] Cross-compiling Ixion Engine (Release, Headless, NullRHI, aarch64)...
+docker run --rm -v "%REPO_ROOT%:/work" -w /work %IMAGE_NAME% sh -ec "cmake -G Ninja -B build-arm64 -DCMAKE_BUILD_TYPE=Release -DIXION_HEADLESS_ONLY=ON -DIXION_ENABLE_VULKAN=OFF -DIXION_ENABLE_SHADER_COMPILER=OFF -DIXION_BUILD_TESTS=ON -DCMAKE_TOOLCHAIN_FILE=cmake/toolchain-aarch64-linux-gnu.cmake && cmake --build build-arm64"
 if errorlevel 1 goto :fail
 
 echo [3/5] Verificando arquitectura ELF aarch64 y tamano de IxionRuntime...
@@ -39,8 +39,8 @@ if errorlevel 1 (
 )
 del /q "%TEMP%\ixion_arm64_file.log" >nul 2>&1
 
-echo [4/5] Ejecutando las 7 suites unitarias bajo emulacion linux/arm64...
-docker run --rm --platform linux/arm64 -v "%REPO_ROOT%:/work" -w /work/build-arm64 debian:bookworm-slim sh -ec "for t in IxionMemoryTests IxionMathTests IxionPlatformTests IxionCapabilitiesTests IxionConcurrencyTests IxionSceneTests IxionModuleHostTests; do echo '=== ARM64 UNIT:' $t '==='; ./Testing/$t; done"
+echo [4/5] Ejecutando las 8 suites unitarias bajo emulacion linux/arm64...
+docker run --rm --platform linux/arm64 -v "%REPO_ROOT%:/work" -w /work/build-arm64 debian:bookworm-slim sh -ec "for t in IxionMemoryTests IxionMathTests IxionPlatformTests IxionCapabilitiesTests IxionConcurrencyTests IxionSceneTests IxionModuleHostTests IxionRhiNullTests; do echo '=== ARM64 UNIT:' $t '==='; ./Testing/$t; done"
 if errorlevel 1 goto :fail
 
 echo [5/5] Ejecutando IxionRuntime (aarch64) en Tiers 0, 1 y 2...
@@ -66,6 +66,13 @@ if errorlevel 1 (
     exit /b 1
 )
 type "%LOGFILE%"
+
+findstr /c:"NullRhiDevice initialized" "%LOGFILE%" >nul
+if errorlevel 1 (
+    echo ERROR: No se inicializo NullRhiDevice en Tier %TIER%.
+    del /q "%LOGFILE%" >nul 2>&1
+    exit /b 1
+)
 
 findstr /c:"arch=aarch64" "%LOGFILE%" >nul
 if errorlevel 1 (

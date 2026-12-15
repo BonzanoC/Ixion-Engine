@@ -8,6 +8,7 @@
 #include "ixion/engine/Scene.h"
 #include "ixion/platform/Input.h"
 #include "ixion/platform/PlatformTypes.h"
+#include "ixion/rhi/IRhiDevice.h"
 
 namespace ixion {
 
@@ -24,6 +25,7 @@ using TelemetryQueue = SpscRingBuffer<TelemetrySample, 256>;
 // User modules must store persistent simulation state here (e.g., in Scene),
 // never inside module globals or persistent class members.
 struct EngineContext {
+    IRhiDevice* rhiDevice = nullptr;
     Scene*                      scene            = nullptr;
     const HardwareCapabilities* hardware         = nullptr;
     const TierPolicy*           tierPolicy       = nullptr;
@@ -39,6 +41,7 @@ struct EngineContext {
 
     bool IsValid() const noexcept {
         return scene != nullptr &&
+               rhiDevice != nullptr &&
                hardware != nullptr &&
                tierPolicy != nullptr &&
                platform != nullptr &&

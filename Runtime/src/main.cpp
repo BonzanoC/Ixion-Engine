@@ -5,11 +5,13 @@
 #include "ixion/engine/Scene.h"
 #include "ixion/modulehost/ModuleHost.h"
 #include "ixion/platform/Window.h"
+#include "ixion/rhi/IRhiDevice.h"
 #include "SampleModule.h"
 
 #include <chrono>
 #include <cstdlib>
 #include <cstring>
+#include <thread>
 
 using namespace ixion;
 
@@ -55,8 +57,10 @@ int main(int argc, char** argv) {
 
     IX_LOG_INFO("Runtime", "Ixion Runtime starting...");
 
-    // 1. Capabilities & Tier Policy (ADR-004): config file first, CLI overrides file
-    const HardwareCapabilities hw = ProbeHardwareCapabilities();
+    // 1. Platform & Hardware probe
+    const PlatformInfo platformInfo = DetectPlatformInfo(runtimeArgs.headless);
+    HardwareCapabilities hw         = ProbeHardwareCapabilities();
+
     TierConfigOverride tierOverride{};
     if (runtimeArgs.configPath != nullptr) {
         if (!LoadTierOverrideFromFile(runtimeArgs.configPath, tierOverride)) {
@@ -66,10 +70,31 @@ int main(int argc, char** argv) {
     }
     (void)ParseTierOverrideFromArgs(argc, argv, tierOverride);
 
+    const bool useHeadless = runtimeArgs.headless || !platformInfo.hasDisplay;
+
+    // 2. RHI Device (Null in headless/ARM64 Level-1; Vulkan on desktop display)
+    RhiDeviceDesc rhiDesc{};
+    rhiDesc.preferredBackend  = useHeadless ? RhiBackend::Null : RhiBackend::Vulkan;
+    rhiDesc.appName           = "Ixion Engine Runtime";
+#if defined(NDEBUG)
+    rhiDesc.enableValidation  = false;
+#else
+    rhiDesc.enableValidation  = true;
+#endif
+    rhiDesc.preferDiscreteGpu = true;
+
+    auto rhiDevice = CreateRhiDevice(rhiDesc);
+    if (!rhiDevice) {
+        IX_LOG_ERROR("Runtime", "Failed to initialize RHI device.");
+        return 1;
+    }
+
+    // Feed GPU capabilities into Core/Capabilities before resolving TierPolicy (ADR-004)
+    hw.gpu = rhiDevice->GetGpuCapabilities();
     const TierPolicy tierPolicy = ResolveTierPolicy(hw, tierOverride);
     LogCapabilitiesSummary(hw, tierPolicy);
 
-    // 2. MemoryBudget & Frame Scratch Allocator
+    // 3. MemoryBudget & Frame Scratch Allocator
     MemoryBudget memoryBudget{};
     ApplyTierPolicyToMemoryBudget(tierPolicy, memoryBudget);
 
@@ -79,8 +104,7 @@ int main(int argc, char** argv) {
         return 1;
     }
 
-    // 3. Platform Layer (WSI/HAL)
-    const PlatformInfo platformInfo = DetectPlatformInfo(runtimeArgs.headless);
+    // 4. Platform Window & Optional Swapchain
     IX_LOG_INFO("Runtime", "Platform: OS=%s | Detected WSI=%s | Active WSI=%s",
                 ToString(platformInfo.os),
                 ToString(platformInfo.detectedWsi),
@@ -91,7 +115,7 @@ int main(int argc, char** argv) {
     windowDesc.width     = 1280;
     windowDesc.height    = 720;
     windowDesc.resizable = true;
-    windowDesc.headless  = runtimeArgs.headless || !platformInfo.hasDisplay;
+    windowDesc.headless  = useHeadless;
 
     auto window = CreatePlatformWindow(windowDesc);
     if (!window) {
@@ -99,7 +123,23 @@ int main(int argc, char** argv) {
         return 1;
     }
 
-    // 4. Engine State & Context (Persistent owner — ADR-013)
+    std::unique_ptr<IRhiSwapchain> swapchain{};
+    if (!useHeadless) {
+        RhiSwapchainDesc scDesc{};
+        scDesc.windowHandle    = window->GetNativeHandle();
+        scDesc.width           = window->GetWidth();
+        scDesc.height          = window->GetHeight();
+        scDesc.presentMode     = RhiPresentMode::Fifo;
+        scDesc.preferredFormat = RhiFormat::BGRA8_SRGB;
+
+        swapchain = rhiDevice->CreateSwapchain(scDesc);
+        if (!swapchain) {
+            IX_LOG_ERROR("Runtime", "Failed to initialize RHI swapchain.");
+            return 1;
+        }
+    }
+
+    // 5. Engine State & Context (Persistent owner - ADR-013)
     Scene          scene{};
     InputState     input{};
     TelemetryQueue telemetryQueue{};
@@ -113,26 +153,28 @@ int main(int argc, char** argv) {
     ctx.frameAllocator = &frameAllocator;
     ctx.input          = &input;
     ctx.telemetryQueue = &telemetryQueue;
+    ctx.rhiDevice      = rhiDevice.get();
 
-    // 5. ModuleHost v0
+    // 6. ModuleHost v0
     ModuleHost moduleHost{};
     if (!moduleHost.LoadAndInit(samples::GetSampleModuleDescriptor(), ctx)) {
         IX_LOG_ERROR("Runtime", "Failed to load user module.");
         return 1;
     }
 
-    // 6. Main loop with decoupled fixed_update (60 Hz)
+    // 7. Main loop with decoupled fixed_update (60 Hz)
     constexpr f64 kFixedDt = 1.0 / 60.0;
     f64 accumulator        = 0.0;
     auto prevTime          = std::chrono::steady_clock::now();
     u64 drainedTelemetry   = 0;
+    bool needsResize       = false;
 
     while (window->IsOpen() && !ctx.requestExit) {
         frameAllocator.Reset();
         window->PollEvents(input);
 
         f64 dt = kFixedDt;
-        if (!windowDesc.headless) {
+        if (!useHeadless) {
             const auto now = std::chrono::steady_clock::now();
             dt             = std::chrono::duration<f64>(now - prevTime).count();
             prevTime       = now;
@@ -155,6 +197,54 @@ int main(int argc, char** argv) {
             ++drainedTelemetry;
         }
 
+        // Render frame through agnostic RHI when presenting to a display
+        if (swapchain != nullptr && !ctx.requestExit) {
+            if (window->ConsumeResizedFlag()) {
+                needsResize = true;
+            }
+
+            if (window->IsMinimized() || window->GetWidth() == 0 || window->GetHeight() == 0) {
+                (void)swapchain->Resize(0, 0);
+                std::this_thread::sleep_for(std::chrono::milliseconds(16));
+            } else {
+                if (needsResize) {
+                    const RhiResult r = swapchain->Resize(window->GetWidth(), window->GetHeight());
+                    if (r == RhiResult::Success) {
+                        needsResize = false;
+                    }
+                }
+
+                if (!needsResize) {
+                    u32 imageIndex = 0;
+                    const RhiResult acq = swapchain->AcquireNextImage(imageIndex);
+                    if (acq == RhiResult::OutOfDate) {
+                        needsResize = true;
+                    } else if (acq == RhiResult::Success || acq == RhiResult::Suboptimal) {
+                        IRhiCommandList* cmd = rhiDevice->BeginCommandList();
+                        if (cmd != nullptr) {
+                            RhiRenderPassBeginDesc rp{};
+                            rp.swapchain           = swapchain.get();
+                            rp.swapchainImageIndex = imageIndex;
+                            rp.colorLoadOp         = RhiLoadOp::Clear;
+                            rp.colorStoreOp        = RhiStoreOp::Store;
+                            rp.clearColor          = RhiClearColor{0.07f, 0.09f, 0.12f, 1.0f};
+                            cmd->BeginRenderPass(rp);
+                            cmd->EndRenderPass();
+                            if (cmd->End()) {
+                                (void)rhiDevice->SubmitCommandList(cmd, swapchain.get(), imageIndex);
+                            }
+                        }
+
+                        const RhiResult pres = swapchain->Present(imageIndex);
+                        if (pres == RhiResult::OutOfDate || pres == RhiResult::Suboptimal ||
+                            acq == RhiResult::Suboptimal) {
+                            needsResize = true;
+                        }
+                    }
+                }
+            }
+        }
+
         ctx.totalTimeSeconds += dt;
         ++ctx.frameIndex;
 
@@ -170,8 +260,11 @@ int main(int argc, char** argv) {
                 static_cast<unsigned long long>(drainedTelemetry),
                 memStats.peakBytes);
 
-    // 7. Reverse-order shutdown
+    // 8. Reverse-order shutdown (GPU idle -> Module -> Swapchain -> Device -> Window)
+    rhiDevice->WaitIdle();
     moduleHost.ShutdownAndUnload(ctx);
+    swapchain.reset();
+    rhiDevice.reset();
     window.reset();
 
     IX_LOG_INFO("Runtime", "Ixion Runtime exited cleanly.");

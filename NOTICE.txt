@@ -25,3 +25,11 @@ Third-Party Components (vendored in third_party/):
 - EnTT (Entity Component System) v4.0.0
   License: MIT License
   Source: https://github.com/skypjack/entt
+
+- Vulkan Memory Allocator (VMA)
+  License: MIT License
+  Source: https://github.com/GPUOpen-LibrariesAndSDKs/VulkanMemoryAllocator
+
+- shaderc (LunarG Vulkan SDK — optional host shader compiler tool)
+  License: Apache License 2.0
+  Source: https://github.com/google/shaderc
