@@ -93,7 +93,7 @@
    * *Acción:* Se eliminó la textura de prueba con marca de terceros y el respaldo `main2222.cpp` antes de publicar el repositorio en GitHub.
 
 ---
-### 1.4 Despliegue, Emulación y Validación de Canal (Semana 4)
+### 1.4 Despliegue, Emulación y Validación de Canal
 
 #### 1.4.1 Decisión arquitectónica de Cross-Compile (ADR-002 refinado)
 * **Procedimiento:** Se evaluaron formalmente las tres alternativas de compilación cruzada (*toolchain hermético en Docker + sysroot externo*, `docker buildx` + QEMU y compilación nativa vía SSH) bajo criterios de reproducibilidad, velocidad de iteración, escalabilidad hacia el editor y mantenimiento.
@@ -120,3 +120,115 @@
 * **Script:** `Testing/build-and-validate.bat` automatiza verificación/construcción de imagen Docker, cross-compile con Ninja/CMake, validación ELF `aarch64`, ejecución emulada y reporte `PASS`/`FAIL`.
 * **Validación:** Ejecución sin argumentos desde `x64 Native Tools Command Prompt` en `PASS` y verificación de no-regresión positiva sobre `experiments/02-textured-cube` (`TexturedCube.exe`) en x86_64 nativo.
 * **Hito desbloqueado:** Material base listo para *Writeup #1* ("Setting up a hermetic Docker cross-compile pipeline for Vulkan on embedded ARM").
+
+---
+
+## Fase 1: Core Engine Foundation
+
+### 2.1 Estrategia de Dependencias, Build Base, Logging y Memoria (Semana 5)
+
+#### 2.1.1 Política de dependencias ultra-livianas y herméticas
+* **Decisión:** Se adoptó una estrategia de **vendoring selectivo en `third_party/`** + **cero dependencias externas en `Core/Log`** + **compilación condicional y *dead-code stripping*** en el linker (`/Gy`, `/OPT:REF`, `/OPT:ICF` en MSVC; `-ffunction-sections -fdata-sections -Wl,--gc-sections` en GCC/Clang).
+* **Justificación:** Mantiene el ejecutable final mínimo para hardware embebido básico, evita sobrecarga de plantillas de `spdlog`/`fmt` en Tier 0, elimina la necesidad de red o `git` dentro del contenedor hermético `ixion/arm64-toolchain:0.1` (ADR-002) y facilita la trazabilidad de licencias bajo Apache 2.0 (ADR-011).
+
+#### 2.1.2 Super-estructura CMake y núcleo base (`Core`)
+* **Archivos creados:** `CMakeLists.txt` raíz (C++20, `/W4 /permissive-`, `-Wall -Wextra -Wpedantic`, opciones `IXION_BUILD_TESTS` e `IXION_HEADLESS_ONLY`), `Core/CMakeLists.txt`, `Core/include/ixion/core/Types.h`, `Assert.h`, `Log.h` y `Core/src/Log.cpp`.
+* **Logger cero-dependencias:** Implementado con buffer en *stack* (sin asignaciones en *heap*), marcas de tiempo monotónicas (`steady_clock`), seguridad multihilo y descarte en tiempo de compilación vía `IX_MIN_LOG_LEVEL` (0 bytes en Release para logs `DEBUG`).
+
+#### 2.1.3 Allocators y presupuesto estricto "as-if-Tier-0"
+* **Archivos creados:** `Allocator.h`, `MemoryBudget.{h,cpp}`, `LinearAllocator.{h,cpp}`, `StackAllocator.{h,cpp}` y `PoolAllocator.{h,cpp}`.
+* **Diseño:**
+  * `MemoryBudget`: control atómico *lock-free* (CAS) con techo configurable y modo estricto `ConfigureAsIfTier0()` que rechaza asignaciones de forma determinista al superar el límite.
+  * `LinearAllocator`: arena O(1) con alineación explícita y liberación en bloque (`Reset`).
+  * `StackAllocator`: asignación LIFO con marcadores (`GetMarker` / `FreeToMarker`) y cero sobrecarga de cabeceras por bloque.
+  * `PoolAllocator`: bloques de tamaño fijo con lista libre intrusiva (*intrusive free-list*) y validación de límites/alineación en `Deallocate`.
+  * Memoria de respaldo portable mediante `::operator new(size, std::align_val_t, std::nothrow)` sin `#ifdef` de plataforma.
+
+#### 2.1.4 Validación unitaria (`Testing/Unit/MemoryTests.cpp`)
+* **Cobertura:** Pruebas automatizadas vía CTest (`IxionMemoryTests`) verificando alineaciones de 8/16/64 bytes, agotamiento y reinicio de `LinearAllocator`, reversión por marcadores en `StackAllocator`, ciclo completo y rechazo de tamaños/alineaciones inválidas en `PoolAllocator`, y cumplimiento exacto del techo *as-if-Tier-0* en `MemoryBudget`.
+* **Resultado:** Compilación limpia (0 warnings) y `1/1` suite en `PASS` en Windows x86_64 (`Debug` y `Release`).
+
+### 2.2 Capa Matemática con GLM y Portabilidad 
+
+#### 2.2.1 Vendoring offline de GLM y gobernanza Apache 2.0
+* **Procedimiento:** Se vendorearon las cabeceras de GLM (versión `1.0.3 (GLM_VERSION_MAJOR 1, MINOR 0, PATCH 3).`, licencia MIT) en `third_party/glm/glm` junto a `third_party/glm/CMakeLists.txt` (`Ixion::GLM`), manteniendo el árbol compilable 100% sin red tanto en Windows como en el futuro Gate ARM64 de Docker.
+* **Higiene de compilación y licencia:** El directorio de GLM se expone como `SYSTEM INTERFACE` con `GLM_FORCE_RADIANS`, `GLM_FORCE_DEPTH_ZERO_TO_ONE` y `GLM_FORCE_SILENT_WARNINGS`; atribución registrada en `NOTICE.txt` (ADR-011).
+
+#### 2.2.2 Convenciones matemáticas, ABI y política SIMD diferida (`Core/Math`)
+* **Archivos creados:** `Core/include/ixion/core/MathTypes.h`, `MathUtils.h`, `Transform.h`, `AABB.h` y `Core/src/Math.cpp`.
+* **Convenciones fijadas:** Sistema de mano derecha alineado a glTF 2.0 (`+X` derecha, `+Y` arriba, `-Z` frente), profundidad Vulkan `[0, 1]` y flip de eje Y encapsulado en `math::PerspectiveVulkan` / `math::OrthographicVulkan`.
+* **Portabilidad:** Se añadieron `static_assert` de `sizeof`/`alignof` sobre `Vec2/3/4`, `Quat`, `Mat4`, `Transform` (40 bytes) y `AABB` (24 bytes) para detectar divergencias de ABI entre `x86_64` y `aarch64`. Las optimizaciones SIMD (SSE/NEON) quedan diferidas a *hotpaths* perfilados con Tracy.
+
+#### 2.2.3 Validación unitaria (`Testing/Unit/MathTests.cpp`)
+* **Cobertura:** Composición `T * R * S` y ortonormalidad en `Transform`, conversión cuaternión↔Euler, mapeo `[0, 1]` de planos near/far y flip Y en `PerspectiveVulkan`, `LookAt` de mano derecha y expansión/intersección/transformación de `AABB`.
+* **Resultado:** Compilación con 0 warnings y `2/2` suites en `PASS` (`IxionMemoryTests` + `IxionMathTests`) en `Debug` y `Release`.
+
+### 2.3 Platform Layer, WSI/HAL y SDL3 
+
+#### 2.3.1 Vendoring recortado de SDL3 y modo Headless
+* **Dependencia:** Se vendoreó SDL3 (versión `[VERSIÓN_SDL3]`, licencia zlib) en `third_party/sdl3/` y se registró su atribución en `NOTICE.txt` (ADR-011).
+* **Recorte de binario:** En `Platform/CMakeLists.txt` se enlaza estáticamente `SDL3::SDL3-static` desactivando todos los subsistemas innecesarios (audio, cámara, joystick, haptic, hidapi, sensor, power, tray, dialog, gpu, render 2D y tests). Bajo `IXION_HEADLESS_ONLY=ON`, SDL3 queda completamente excluido del grafo de compilación.
+
+#### 2.3.2 Frontera WSI/HAL, Input y Ventana (`Platform/`)
+* **Archivos creados:** `PlatformTypes.h`, `Input.h`, `Window.h`, `PlatformDetection.cpp`, `Input.cpp`, `NullWindow.{h,cpp}`, `SdlWindow.{h,cpp}` y `WindowFactory.cpp`.
+* **Aislamiento de plataforma:** Las cabeceras públicas no exponen `windows.h` ni cabeceras de SDL3. `NativeWindowHandle` extrae `HWND`/`HINSTANCE` en Win32 vía `SDL_GetWindowProperties` (y deja preparados los hooks de Wayland/X11 para Linux en Fase 2), desacoplando al futuro RHI Vulkan del sistema de ventanas.
+* **Input sin asignaciones:** `InputState` gestiona estados `Down`/`Pressed`/`Released` y deltas de ratón en arreglos fijos de stack sin *heap*.
+
+#### 2.3.3 Validación unitaria e interactiva
+* **CTest (`IxionPlatformTests`):** Validación de detección OS/WSI, transiciones de `InputState` y ciclo de vida de `NullWindow` en modo *headless*. Resultado: `3/3` suites en `PASS` (`Debug` y `Release`, 0 warnings).
+* **Sandbox (`IxionPlatformSandbox`):** Verificado arranque `--headless` (5 frames sin GUI) y ventana SDL3 en Windows (`WSI=Win32`, `nativeHandle=VALID`, eventos de teclado, ratón, resize y cierre limpio con `ESC`).
+
+### 2.4 Capability Detection, ECS (EnTT) y Concurrencia Lock-Free (Semana 8 — Parte A)
+
+#### 2.4.1 Capa de Detección de Capacidades y Tier Policy (ADR-004)
+* **Archivos creados:** `Core/include/ixion/core/Capabilities.h` y `Core/src/Capabilities.cpp`.
+* **Funcionalidad:** Sondeo portable de arquitectura CPU (`x86_64` / `aarch64`), núcleos lógicos y RAM física/disponible (`GlobalMemoryStatusEx` aislado en `.cpp` para Win32; `sysconf` para Linux), estructura `GpuCapabilities` reservada para el RHI del Mes 3, resolución automática a `Tier0`/`Tier1`/`Tier2`, soporte de *override* por CLI (`--tier=0|1|2`) y archivo (`ixion.cfg`), y enlace directo con `MemoryBudget` (forzar `Tier0` activa automáticamente `ConfigureAsIfTier0()`).
+
+#### 2.4.2 Ring Buffer SPSC Lock-Free (`Core/Concurrency`)
+* **Archivo creado:** `Core/include/ixion/core/SpscRingBuffer.h`.
+* **Diseño:** Cola circular *single-producer / single-consumer* de capacidad potencia de dos para elementos *trivially copyable*, con índices monotónicos atómicos (`memory_order_acquire` / `memory_order_release`) separados en líneas de caché de 64 bytes (`alignas(64)`) para evitar *false sharing*, preparada para telemetría SocketCAN/UDP y audio.
+
+#### 2.4.3 ECS con EnTT y Jerarquía de Escena (`Engine/`)
+* **Dependencia:** Se vendoreó **EnTT** single-header (versión `[VERSIÓN_ENTT]`, licencia MIT) en `third_party/entt/include/entt/entt.hpp` como target `SYSTEM INTERFACE` (`Ixion::EnTT`), con atribución en `NOTICE.txt` (ADR-011).
+* **Archivos creados:** `Engine/CMakeLists.txt`, `Engine/include/ixion/engine/Scene.h` y `Engine/src/Scene.cpp`.
+* **Diseño:** `Scene` envuelve `entt::registry` con `TagComponent` (buffer fijo de 64 bytes sin *heap*), `TransformComponent` (local + matriz mundo + *dirty flag*) y `RelationshipComponent` (lista intrusiva `parent`/`firstChild`/`prevSibling`/`nextSibling`), incluyendo protección contra ciclos en `SetParent`, destrucción completa de subárboles y propagación jerárquica de transformaciones.
+
+#### 2.4.4 Validación unitaria (`6/6` suites en CTest)
+* **Suites añadidas:** `IxionCapabilitiesTests`, `IxionConcurrencyTests` (estrés multihilo con 250,000 tramas CAN simuladas sin pérdidas ni desorden) e `IxionSceneTests` (jerarquías, reparentado, prevención de ciclos y destrucción de subárboles).
+* **Resultado:** Compilación limpia (`0 warnings`) y `6/6` suites en `PASS` en `Debug` y `Release`.
+#### 2.4.5 Evaluación de alcance embebido MCU y Roadmap Post-v0.1.0
+* **Documento creado:** `docs/roadmap_post_v0.1.0.md`.
+* **Decisión:** El alcance de v0.1.0 (Meses 1–15) se mantiene intacto. Se documentó la evolución modular post-v0.1.0 hacia perfiles componibles (`Ixion::Render2D` / `Ixion::HMI` desacoplados del 3D en v0.2.0) y el target `Ixion::EdgeMicro` (*Companion SDK* para FreeRTOS/Zephyr en STM32, ESP32 y NXP i.MX RT sin stack 3D, complementable con LVGL en v0.3.0), fijando desde hoy la higiene de cabeceras en `Core` y `RHI`.
+### 2.5 ModuleHost v0, Frontera ADR-013 y Runtime
+
+#### 2.5.1 Contrato de módulo y frontera de estado persistente (`ModuleHost/`)
+* **Archivos creados:** `ModuleHost/CMakeLists.txt`, `EngineContext.h`, `IUserModule.h`, `ModuleHost.h` y `ModuleHost.cpp`.
+* **Diseño (ADR-013):** `EngineContext` expone punteros no propietarios hacia la escena ECS (`Scene`), capacidades/política de tier, `MemoryBudget`, arena por frame (`IAllocator`), `InputState` y `TelemetryQueue` (`SpscRingBuffer<TelemetrySample, 256>`). `IUserModule` fija el ciclo `OnInit` / `OnFixedUpdate` / `OnUpdate` / `OnShutdown` con verificación de `kModuleApiVersion` y fábrica `create`/`destroy` (`ModuleDescriptor`) lista para evolucionar a carga dinámica DLL/`.so` en v0.2+/v0.3+.
+
+#### 2.5.2 Módulo de validación y ejecutable limpio (`Testing/Samples` y `Runtime/`)
+* **Archivos creados:** `Testing/Samples/SampleModule.{h,cpp}`, `Testing/Samples/CMakeLists.txt`, `Runtime/src/main.cpp` y `Runtime/CMakeLists.txt`.
+* **Ejecutable `IxionRuntime`:** Orquesta la inicialización ordenada `Capabilities → MemoryBudget → Platform → Engine → ModuleHost`, soporta `--tier=0|1|2`, `--config=<archivo>`, `--headless` y `--max-frames=<N>`, ejecuta `fixed_update` desacoplado a 60 Hz y realiza el apagado en orden inverso.
+* **Comportamiento sin estado en `IxionSampleModule`:** Almacena la jerarquía (`CAT797F_Chassis` → `CAT797F_Cabin`) y el progreso de simulación íntegramente en `EngineContext::scene`, usa la arena por frame y publica telemetría en `TelemetryQueue` sin destruir el estado persistente del motor en `OnShutdown`.
+
+#### 2.5.3 Validación unitaria y de integración en Windows (`7/7` suites)
+* **CTest (`IxionModuleHostTests`):** Verifica rechazo de incompatibilidad de versión de API, ciclo de vida completo y **prueba práctica de la frontera ADR-013** (descargar la instancia del módulo y volver a inicializar una nueva sobre el mismo `EngineContext` conserva las 2 entidades y continúa la posición y secuencia de telemetría sin duplicados).
+* **Resultado:** `7/7` suites en `PASS` (`Debug` y `Release`, 0 warnings) y validación positiva de `IxionRuntime.exe` en `--headless` con `--tier=0/1/2` y en ventana SDL3 nativa.
+
+### 2.6 Gate Nivel 1 (Docker ARM64), Gobernanza y Cierre del Mes 2
+
+#### 2.6.1 Infraestructura de validación dual (`cmake/` y `Testing/`)
+* **Archivos creados/actualizados:** `cmake/toolchain-aarch64-linux-gnu.cmake` (toolchain oficial fuera de `experiments/`), `Testing/validate-windows.bat`, `Testing/validate-arm64.bat` y `Testing/build-and-validate.bat`.
+* **Separación ADR-010:** `validate-windows.bat` valida el ciclo diario sin requerir Docker; `validate-arm64.bat` encapsula el Gate Nivel 1 en Docker (`ixion/arm64-toolchain:0.1`, `-DIXION_HEADLESS_ONLY=ON -DCMAKE_BUILD_TYPE=Release`).
+
+#### 2.6.2 Resultados del Gate Nivel 1 (`build-and-validate.bat`)
+* **Windows x86_64 (`MSVC 19.44`, Release):** Compilación con `0 warnings` (SDL3 v3.5.0 estático con subsistemas recortados) y `7/7` suites en `PASS` (`0.08 s`).
+* **Linux ARM64 (`GCC 12.2.0`, Release, Headless):** Cross-compile completo (`37/37` targets con Ninja) con `0 warnings` bajo `-Wall -Wextra -Wpedantic`.
+* **Binario generado:** `build-arm64/Runtime/IxionRuntime` confirmado como `ELF 64-bit LSB pie executable, ARM aarch64` con un tamaño de **`185 KB`** (*not stripped*).
+* **Emulación `--platform linux/arm64`:**
+  * Las `7/7` suites unitarias (`Memory`, `Math`, `Platform`, `Capabilities`, `Concurrency`, `Scene`, `ModuleHost`) pasaron sin errores.
+  * `IxionRuntime --headless --max-frames=5` validado en `--tier=0` (`GLES 3.1`, `64 MB`, `strict=ON`), `--tier=1` (`Vulkan 1.2/1.3`, `512 MB`, `strict=ON`) y `--tier=2` (`Vulkan 1.2/1.3`, `2048 MB`, `strict=OFF`), reportando en los tres casos `arch=aarch64`, `OS=Linux`, carga correcta de `IxionSampleModule`, `entities=2`, `telemetrySamples=5` y `memPeak=262144 bytes`.
+
+#### 2.6.3 Gobernanza documental y cierre de hito
+* **Gobernanza Apache 2.0 (ADR-011):** `NOTICE.txt` actualizado con GLM (MIT), SDL3 (zlib) y EnTT (MIT); cero dependencias GPLv2-only.
+* **Contexto vivo de desarrollo:** Se creó `docs/Dev_Context.md` consolidando axiomas, grafo de targets CMake, convenciones y estado actual para mantenimiento y onboarding.
+* **Hito sellado:** Mes 2 completado y etiquetado como `v0.0.1-month2-core-foundation`.
