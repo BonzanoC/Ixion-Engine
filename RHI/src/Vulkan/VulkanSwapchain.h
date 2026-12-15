@@ -2,6 +2,7 @@
 
 #include "ixion/rhi/IRhiSwapchain.h"
 #include <vulkan/vulkan.h>
+#include <vk_mem_alloc.h>
 
 #include <array>
 #include <vector>
@@ -25,6 +26,8 @@ public:
     u32       GetWidth() const noexcept override { return m_extent.width; }
     u32       GetHeight() const noexcept override { return m_extent.height; }
     RhiFormat GetFormat() const noexcept override { return m_rhiFormat; }
+    RhiFormat GetDepthFormat() const noexcept override { return m_rhiDepthFormat; }
+    bool      HasDepthBuffer() const noexcept override { return m_enableDepth && m_depthImageView != VK_NULL_HANDLE; }
     u32       GetImageCount() const noexcept override { return static_cast<u32>(m_images.size()); }
 
     RhiResult AcquireNextImage(u32& outImageIndex) noexcept override;
@@ -33,6 +36,7 @@ public:
 
     // Internal accessors for Phase 3/5 (RenderPass, Framebuffers, CommandList)
     VkFormat       GetVkFormat() const noexcept { return m_vkFormat; }
+    VkFormat       GetVkDepthFormat() const noexcept { return m_vkDepthFormat; }
     VkExtent2D     GetVkExtent() const noexcept { return m_extent; }
     VkImageView    GetImageView(u32 index) const noexcept { return m_imageViews[index]; }
     VkFramebuffer  GetFramebuffer(u32 index) const noexcept {
@@ -55,18 +59,25 @@ private:
     VulkanDevice&            m_device;
     RhiPresentMode           m_preferredPresentMode = RhiPresentMode::Mailbox;
     RhiFormat                m_preferredFormat      = RhiFormat::BGRA8_SRGB;
+    bool                     m_enableDepth          = false;
+    RhiFormat                m_preferredDepthFormat = RhiFormat::D32_FLOAT;
 
     VkSurfaceKHR             m_surface              = VK_NULL_HANDLE;
     VkSwapchainKHR           m_swapchain            = VK_NULL_HANDLE;
     VkFormat                 m_vkFormat             = VK_FORMAT_UNDEFINED;
     RhiFormat                m_rhiFormat            = RhiFormat::Unknown;
+    VkFormat                 m_vkDepthFormat        = VK_FORMAT_UNDEFINED;
+    RhiFormat                m_rhiDepthFormat       = RhiFormat::Unknown;
     VkExtent2D               m_extent{0, 0};
     bool                     m_minimized            = false;
     bool                     m_supportsTransferDst  = false;
 
     std::vector<VkImage>     m_images{};
     std::vector<VkImageView> m_imageViews{};
-    VkRenderPass               m_compatibleRenderPass = VK_NULL_HANDLE;
+    VkImage                  m_depthImage           = VK_NULL_HANDLE;
+    VmaAllocation            m_depthAllocation      = VK_NULL_HANDLE;
+    VkImageView              m_depthImageView       = VK_NULL_HANDLE;
+    VkRenderPass             m_compatibleRenderPass = VK_NULL_HANDLE;
     std::vector<VkFramebuffer> m_framebuffers{};
     std::vector<VkSemaphore> m_renderFinishedSemaphores{};
 

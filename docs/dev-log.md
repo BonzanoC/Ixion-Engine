@@ -323,3 +323,46 @@
 #### 3.6.3 Gobernanza documental y cierre de hito
 * **Apache 2.0 (ADR-011):** `NOTICE.txt` consolidado con GLM (MIT), SDL3 (zlib), EnTT (MIT), VMA (MIT) y `shaderc` (Apache 2.0).
 * **Referencia viva:** `docs/Dev_Context.md` actualizado con el grafo (`RHI`, `VMA`, `Tools/ShaderCompiler`), contratos RHI y métricas del Gate Nivel 1.
+
+---
+
+## Fase 1: RHI Vulkan Parte 2 y Base 3D 
+
+### 4.1 Bloque M4-1: Extensión Agnóstica del RHI y `NullRhiDevice` ( Parte A)
+
+#### 4.1.1 Flujo híbrido de desarrollo (`GEMINI.md` + Antigravity CLI)
+* **Configuración:** Se adoptó un flujo híbrido manteniendo decisiones de arquitectura, specs, auditoría de diffs y control de Git bajo supervisión manual, delegando ediciones multi-archivo y ciclos `cmake`/`ctest` a Antigravity CLI en modo `plan`/`default` (sin modo `auto` ni permisos de red/push). Se creó `GEMINI.md` en la raíz remitiendo a `docs/Dev_Context.md` y a los ADRs 001–013.
+
+#### 4.1.2 Contratos públicos ampliados (`RHI/include/ixion/rhi/`)
+* **Archivos modificados:** `RhiTypes.h`, `IRhiDevice.h` e `IRhiCommandList.h` (`IRhiSwapchain.h` reservado sin cambios para M4-2).
+* **Nuevas primitivas agnósticas (sin *heap* y sin headers de Vulkan/SO):**
+  * Handles generacionales de 8 bytes (`sizeof == 8`, `alignof == 4` protegidos por `static_assert`): `RhiSamplerHandle`, `RhiDescriptorSetLayoutHandle` y `RhiDescriptorSetHandle`.
+  * Configuración de `RhiSamplerDesc` (filtros `Nearest`/`Linear`, direccionamiento `Repeat`/`ClampToEdge`, `maxAnisotropy`), `RhiDescriptorType` (`UniformBuffer`, `StorageBuffer`, `CombinedImageSampler`), `RhiShaderStageFlags`, `RhiDescriptorSetLayoutDesc` (arreglo fijo sin *heap*, límite `16` bindings), `RhiDescriptorWrite`, `RhiPushConstantRange` (límite `128` bytes, múltiplos de `4`) y `RhiDepthAttachmentDesc` (solo tipos, con `Clear` + `DontCare` por defecto para TBDR).
+  * Métodos añadidos: `UploadTextureData` (mip 0), `Create/DestroySampler`, `Create/DestroyDescriptorSetLayout`, `Create/DestroyDescriptorSet`, `UpdateDescriptorSet` en `IRhiDevice`, y `BindDescriptorSet` / `PushConstants` (retornando `bool`) en `IRhiCommandList`.
+  * Contadores de fugas ampliados en `RhiResourceStats` (`liveSamplers`, `liveDescriptorLayouts`, `liveDescriptorSets`).
+
+#### 4.1.3 Validación en `NullRhiDevice`, Stubs Vulkan y Pruebas (`RHI/src/` y `Testing/`)
+* **Implementación:** `NullRhiDevice.{h,cpp}` reutiliza `HandlePool.h` para los tres nuevos recursos y valida explícitamente rechazos (dimensiones/formato/tamaño en `UploadTextureData`, `maxAnisotropy` inválido, bindings duplicados o incompatibles en layouts/writes, límites de `128 B` / alineación `4 B` / máscara de etapas en `PushConstants`, y protección contra handles obsoletos). Se añadieron *stubs* mínimos de compilación en `VulkanDevice.{h,cpp}` y `VulkanCommandList.{h,cpp}` para M4-2.
+* **Resultado (`10` archivos modificados, `+1133 / -58`):**
+  * Windows `Debug` y `Release`: `10/10` suites CTest en `PASS` (`0 warnings` bajo `/W4 /permissive-`, `0.82 s` en Release) incluyendo la ampliación de `IxionRhiNullTests` (`+480` líneas).
+  * Build temporal `IXION_HEADLESS_ONLY=ON` (`-DIXION_ENABLE_VULKAN=OFF -DIXION_ENABLE_SHADER_COMPILER=OFF`): `8/8` suites CTest en `PASS` (`0 warnings`, `0.08 s`).
+  * `Testing\validate-windows.bat`: `PASS`.
+  ### 4.2 Bloque M4-2: Backend Vulkan para Descriptores, Texturas, Push Constants y Depth Buffer (Semana 13 — Parte B)
+
+#### 4.2.1 Extensión de Swapchain para Depth (`RHI/include/` y `RHI/src/Null/`)
+* **Archivos modificados:** `RhiTypes.h` (`RhiSwapchainDesc::enableDepth` y `preferredDepthFormat`), `IRhiSwapchain.h` (`GetDepthFormat()`, `HasDepthBuffer()`) y `NullRhiDevice.{h,cpp}`.
+* **Comportamiento:** `enableDepth` queda en `false` por defecto para preservar compatibilidad con perfiles 2D/HMI y pruebas existentes; al activarse en `NullRhiSwapchain` expone formato de profundidad y `NullRhiCommandList::BeginRenderPass` rechaza pases con profundidad sobre swapchains sin depth.
+
+#### 4.2.2 Implementación Vulkan real (`RHI/src/Vulkan/`)
+* **Archivos modificados:** `VulkanHelpers.h`, `VulkanDevice.{h,cpp}`, `VulkanSwapchain.{h,cpp}` y `VulkanCommandList.{h,cpp}`.
+* **Samplers, Texturas y Descriptores:** Feature gating condicional de `samplerAnisotropy` acotado al límite real del dispositivo (`maxAniso=16.0` en RTX 3060 Ti), `UploadTextureData` (mip 0) vía *staging buffer* VMA + `ExecuteImmediateCommands` (`UNDEFINED → TRANSFER_DST_OPTIMAL → SHADER_READ_ONLY_OPTIMAL`), pools generacionales para `VkSampler`, `VkDescriptorSetLayout` y `VkDescriptorSet` sobre `VkDescriptorPool` administrado, y construcción real de `VkPipelineLayout` con descriptores y *push constants*.
+* **Depth Buffer TBDR en `VulkanSwapchain`:** Selección de formato con soporte `DEPTH_STENCIL_ATTACHMENT_BIT` (`D32_FLOAT` preferido), imagen de profundidad gestionada por VMA, framebuffers de 2 attachments (`[color, depth]`) recreados limpiamente en cada *resize* y caché `GetOrCreateRenderPass` con `Clear` + `DontCare` por defecto en profundidad.
+* **Hallazgo de validación (`VUID-vkCmdPushConstants-offset-01796`):** Al validar `IxionRhiVulkanTests -V` bajo Validation Layers, se detectó que Vulkan exige en `vkCmdPushConstants` incluir todos los bits de etapa de los rangos solapados; se alineó la guarda en `VulkanCommandList.cpp` y `NullRhiDevice.cpp` manteniendo paridad 1:1 entre ambos backends.
+
+#### 4.2.3 Validación automatizada e interactiva (`Testing/`)
+* **Pruebas ampliadas:** `Testing/Shaders/rhi_desc_test.{vert,frag}`, `Testing/CMakeLists.txt`, `RhiNullTests.cpp`, `RhiVulkanTests.cpp` y flag `--depth` en `RhiVulkanSandbox.cpp`.
+* **Resultados:**
+  * Windows `Debug` y `Release`: `10/10` suites CTest en `PASS` (`0 warnings` bajo `/W4 /permissive-`, `0` errores propios de Validation Layers en `IxionRhiVulkanTests -V`).
+  * Build temporal `IXION_HEADLESS_ONLY=ON`: `8/8` suites CTest en `PASS` (`0 warnings`) y `0` inclusiones prohibidas en `*/include/`.
+  * `Testing\validate-windows.bat`: `PASS`.
+  * Regresión manual en ventana: `IxionRhiTriangleSandbox.exe` (`27,492` frames, `liveLeaks=NO`) e `IxionRhiVulkanSandbox.exe --depth` (resizes, minimizado/restauración y cierre limpio con `0` errores de validación y `gpuBytes=0`).

@@ -10,10 +10,13 @@
 using namespace ixion;
 
 int main(int argc, char** argv) {
-    bool headless = false;
+    bool headless    = false;
+    bool enableDepth = false;
     for (int i = 1; i < argc; ++i) {
         if (std::strcmp(argv[i], "--headless") == 0) {
             headless = true;
+        } else if (std::strcmp(argv[i], "--depth") == 0) {
+            enableDepth = true;
         }
     }
 
@@ -52,17 +55,23 @@ int main(int argc, char** argv) {
     LogCapabilitiesSummary(hw, policy);
 
     RhiSwapchainDesc scDesc{};
-    scDesc.windowHandle    = window->GetNativeHandle();
-    scDesc.width           = window->GetWidth();
-    scDesc.height          = window->GetHeight();
-    scDesc.presentMode     = RhiPresentMode::Mailbox;
-    scDesc.preferredFormat = RhiFormat::BGRA8_SRGB;
+    scDesc.windowHandle         = window->GetNativeHandle();
+    scDesc.width                = window->GetWidth();
+    scDesc.height               = window->GetHeight();
+    scDesc.presentMode          = RhiPresentMode::Mailbox;
+    scDesc.preferredFormat      = RhiFormat::BGRA8_SRGB;
+    scDesc.enableDepth          = enableDepth;
+    scDesc.preferredDepthFormat = RhiFormat::D32_FLOAT;
 
     auto swapchain = device->CreateSwapchain(scDesc);
     if (!swapchain) {
         IX_LOG_ERROR("RhiSandbox", "Failed to create RHI swapchain.");
         return 1;
     }
+
+    IX_LOG_INFO("RhiSandbox", "Swapchain depth=%s (format=%s).",
+                swapchain->HasDepthBuffer() ? "ON" : "OFF",
+                ToString(swapchain->GetDepthFormat()));
 
     InputState input{};
     bool needsResize   = false;
@@ -114,6 +123,32 @@ int main(int argc, char** argv) {
             return 1;
         }
 
+        if (enableDepth) {
+            IRhiCommandList* cmd = device->BeginCommandList();
+            if (cmd == nullptr) {
+                IX_LOG_ERROR("RhiSandbox", "BeginCommandList failed.");
+                return 1;
+            }
+
+            RhiRenderPassBeginDesc rp{};
+            rp.swapchain           = swapchain.get();
+            rp.swapchainImageIndex = imageIndex;
+            rp.colorLoadOp         = RhiLoadOp::Clear;
+            rp.colorStoreOp        = RhiStoreOp::Store;
+            rp.clearColor          = RhiClearColor{0.08f, 0.12f, 0.18f, 1.0f};
+            rp.depth.enableDepth   = true;
+            rp.depth.depthLoadOp   = RhiLoadOp::Clear;
+            rp.depth.depthStoreOp  = RhiStoreOp::DontCare;
+            rp.depth.clearDepth    = 1.0f;
+
+            cmd->BeginRenderPass(rp);
+            cmd->EndRenderPass();
+            if (!cmd->End() || !device->SubmitCommandList(cmd, swapchain.get(), imageIndex)) {
+                IX_LOG_ERROR("RhiSandbox", "Failed to submit depth render pass command list.");
+                return 1;
+            }
+        }
+
         const RhiResult presentRes = swapchain->Present(imageIndex);
         if (presentRes == RhiResult::OutOfDate || presentRes == RhiResult::Suboptimal ||
             acquireRes == RhiResult::Suboptimal) {
@@ -130,8 +165,13 @@ int main(int argc, char** argv) {
     }
 
     device->WaitIdle();
-    IX_LOG_INFO("RhiSandbox", "Closed cleanly after %llu presented frames (backend=%s).",
+    swapchain.reset();
+    const RhiResourceStats finalStats = device->GetResourceStats();
+    IX_LOG_INFO("RhiSandbox",
+                "Closed cleanly after %llu presented frames (backend=%s, liveLeaks=%s, gpuBytes=%zu).",
                 static_cast<unsigned long long>(presentedFrames),
-                ToString(device->GetBackend()));
+                ToString(device->GetBackend()),
+                finalStats.HasLeaks() ? "YES" : "NO",
+                finalStats.allocatedGpuBytes);
     return 0;
 }

@@ -11,6 +11,8 @@ public:
     virtual u32       GetWidth() const noexcept = 0;
     virtual u32       GetHeight() const noexcept = 0;
     virtual RhiFormat GetFormat() const noexcept = 0;
+    virtual RhiFormat GetDepthFormat() const noexcept = 0;
+    virtual bool      HasDepthBuffer() const noexcept = 0;
     virtual u32       GetImageCount() const noexcept = 0;
 
     virtual RhiResult AcquireNextImage(u32& outImageIndex) noexcept = 0;

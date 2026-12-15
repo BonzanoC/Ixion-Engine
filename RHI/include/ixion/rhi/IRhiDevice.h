@@ -28,6 +28,22 @@ public:
 
     virtual RhiTextureHandle  CreateTexture(const RhiTextureDesc& desc) noexcept = 0;
     virtual void              DestroyTexture(RhiTextureHandle handle) noexcept = 0;
+    virtual bool              UploadTextureData(RhiTextureHandle handle,
+                                                const void* data,
+                                                usize sizeBytes,
+                                                u32 width,
+                                                u32 height,
+                                                RhiFormat format) noexcept = 0;
+
+    virtual RhiSamplerHandle             CreateSampler(const RhiSamplerDesc& desc) noexcept = 0;
+    virtual void                         DestroySampler(RhiSamplerHandle handle) noexcept = 0;
+
+    virtual RhiDescriptorSetLayoutHandle CreateDescriptorSetLayout(const RhiDescriptorSetLayoutDesc& desc) noexcept = 0;
+    virtual void                         DestroyDescriptorSetLayout(RhiDescriptorSetLayoutHandle handle) noexcept = 0;
+
+    virtual RhiDescriptorSetHandle       CreateDescriptorSet(RhiDescriptorSetLayoutHandle layout) noexcept = 0;
+    virtual void                         DestroyDescriptorSet(RhiDescriptorSetHandle handle) noexcept = 0;
+    virtual bool                         UpdateDescriptorSet(const RhiDescriptorWrite& write) noexcept = 0;
 
     virtual RhiShaderHandle   CreateShader(const RhiShaderDesc& desc) noexcept = 0;
     virtual void              DestroyShader(RhiShaderHandle handle) noexcept = 0;

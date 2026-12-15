@@ -1,5 +1,6 @@
 #include "VulkanCommandList.h"
 #include "VulkanDevice.h"
+#include "VulkanHelpers.h"
 #include "ixion/core/Log.h"
 
 namespace ixion {
@@ -121,22 +122,39 @@ void VulkanCommandList::BeginRenderPass(const RhiRenderPassBeginDesc& desc) noex
         return;
     }
 
-    VkRenderPass renderPass = m_device.GetOrCreateRenderPass(
-        vkSwapchain->GetVkFormat(),
-        VK_FORMAT_UNDEFINED,
-        desc.colorLoadOp,
-        desc.colorStoreOp);
+    const bool swapchainHasDepth = vkSwapchain->HasDepthBuffer();
+    if (desc.depth.enableDepth && !swapchainHasDepth) {
+        IX_LOG_ERROR("Vulkan", "BeginRenderPass: depth requested on a swapchain created without depth buffer.");
+        return;
+    }
+
+    VkRenderPass renderPass = VK_NULL_HANDLE;
+    if (swapchainHasDepth) {
+        const RhiLoadOp  depthLoadOp  = desc.depth.enableDepth ? desc.depth.depthLoadOp : RhiLoadOp::DontCare;
+        const RhiStoreOp depthStoreOp = desc.depth.enableDepth ? desc.depth.depthStoreOp : RhiStoreOp::DontCare;
+        renderPass = m_device.GetOrCreateRenderPass(vkSwapchain->GetVkFormat(),
+                                                    vkSwapchain->GetVkDepthFormat(),
+                                                    desc.colorLoadOp,
+                                                    desc.colorStoreOp,
+                                                    depthLoadOp,
+                                                    depthStoreOp);
+    } else {
+        renderPass = m_device.GetOrCreateRenderPass(
+            vkSwapchain->GetVkFormat(), VK_FORMAT_UNDEFINED, desc.colorLoadOp, desc.colorStoreOp);
+    }
+
     VkFramebuffer framebuffer = vkSwapchain->GetFramebuffer(desc.swapchainImageIndex);
     if (renderPass == VK_NULL_HANDLE || framebuffer == VK_NULL_HANDLE) {
         IX_LOG_ERROR("Vulkan", "BeginRenderPass: invalid renderPass or framebuffer.");
         return;
     }
 
-    VkClearValue clearValue{};
-    clearValue.color.float32[0] = desc.clearColor.r;
-    clearValue.color.float32[1] = desc.clearColor.g;
-    clearValue.color.float32[2] = desc.clearColor.b;
-    clearValue.color.float32[3] = desc.clearColor.a;
+    VkClearValue clearValues[2]{};
+    clearValues[0].color.float32[0] = desc.clearColor.r;
+    clearValues[0].color.float32[1] = desc.clearColor.g;
+    clearValues[0].color.float32[2] = desc.clearColor.b;
+    clearValues[0].color.float32[3] = desc.clearColor.a;
+    clearValues[1].depthStencil     = {desc.depth.clearDepth, 0U};
 
     VkRenderPassBeginInfo rpBegin{};
     rpBegin.sType             = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO;
@@ -144,9 +162,12 @@ void VulkanCommandList::BeginRenderPass(const RhiRenderPassBeginDesc& desc) noex
     rpBegin.framebuffer       = framebuffer;
     rpBegin.renderArea.offset = {0, 0};
     rpBegin.renderArea.extent = vkSwapchain->GetVkExtent();
-    if (desc.colorLoadOp == RhiLoadOp::Clear) {
+    if (swapchainHasDepth) {
+        rpBegin.clearValueCount = 2;
+        rpBegin.pClearValues    = clearValues;
+    } else if (desc.colorLoadOp == RhiLoadOp::Clear) {
         rpBegin.clearValueCount = 1;
-        rpBegin.pClearValues    = &clearValue;
+        rpBegin.pClearValues    = clearValues;
     }
 
     vkCmdBeginRenderPass(m_commandBuffers[m_currentSlot], &rpBegin, VK_SUBPASS_CONTENTS_INLINE);
@@ -197,6 +218,81 @@ void VulkanCommandList::BindPipeline(RhiPipelineHandle pipeline) noexcept {
     if (entry != nullptr && entry->pipeline != VK_NULL_HANDLE) {
         vkCmdBindPipeline(m_commandBuffers[m_currentSlot], VK_PIPELINE_BIND_POINT_GRAPHICS, entry->pipeline);
     }
+}
+
+bool VulkanCommandList::BindDescriptorSet(u32 setIndex,
+                                          RhiPipelineHandle pipeline,
+                                          RhiDescriptorSetHandle set) noexcept {
+    if (!m_recording) {
+        return false;
+    }
+
+    const VulkanPipelineEntry* pipeEntry = m_device.GetPipelineEntry(pipeline);
+    if (pipeEntry == nullptr || pipeEntry->pipelineLayout == VK_NULL_HANDLE ||
+        setIndex >= pipeEntry->descriptorSetLayoutCount) {
+        return false;
+    }
+
+    const VulkanDescriptorSetEntry* setEntry = m_device.GetDescriptorSetEntry(set);
+    if (setEntry == nullptr || setEntry->set == VK_NULL_HANDLE) {
+        return false;
+    }
+
+    if (m_device.GetDescriptorSetLayoutEntry(setEntry->layoutHandle) == nullptr ||
+        setEntry->layoutHandle != pipeEntry->descriptorSetLayouts[setIndex]) {
+        return false;
+    }
+
+    vkCmdBindDescriptorSets(m_commandBuffers[m_currentSlot],
+                            VK_PIPELINE_BIND_POINT_GRAPHICS,
+                            pipeEntry->pipelineLayout,
+                            setIndex,
+                            1,
+                            &setEntry->set,
+                            0,
+                            nullptr);
+    return true;
+}
+
+bool VulkanCommandList::PushConstants(RhiPipelineHandle pipeline,
+                                      RhiShaderStageFlags stages,
+                                      u32 offset,
+                                      u32 size,
+                                      const void* data) noexcept {
+    if (!m_recording || data == nullptr || !rhi::vk::IsValidPushConstantRange(stages, offset, size)) {
+        return false;
+    }
+
+    const VulkanPipelineEntry* pipeEntry = m_device.GetPipelineEntry(pipeline);
+    if (pipeEntry == nullptr || pipeEntry->pipelineLayout == VK_NULL_HANDLE) {
+        return false;
+    }
+
+    const u32 pushEnd = offset + size; // Safe: IsValidPushConstantRange bounds offset + size <= 128
+    bool covered = false;
+    for (u32 i = 0; i < pipeEntry->pushConstantRangeCount; ++i) {
+        const RhiPushConstantRange& range = pipeEntry->pushConstantRanges[i];
+        const u32  rangeEnd = range.offset + range.size;
+        const bool overlaps = (offset < rangeEnd) && (pushEnd > range.offset);
+        if (overlaps && (stages & range.stages) != range.stages) {
+            return false;
+        }
+        const bool stagesMatch = (range.stages & stages) == stages;
+        if (stagesMatch && offset >= range.offset && pushEnd <= rangeEnd) {
+            covered = true;
+        }
+    }
+    if (!covered) {
+        return false;
+    }
+
+    vkCmdPushConstants(m_commandBuffers[m_currentSlot],
+                       pipeEntry->pipelineLayout,
+                       rhi::vk::ToVkShaderStageFlags(stages),
+                       offset,
+                       size,
+                       data);
+    return true;
 }
 
 void VulkanCommandList::BindVertexBuffer(u32 binding, RhiBufferHandle buffer, usize offsetBytes) noexcept {

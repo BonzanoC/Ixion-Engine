@@ -6,6 +6,7 @@
 #include <vulkan/vulkan.h>
 #include <vk_mem_alloc.h>
 
+#include <array>
 #include <string>
 #include <utility>
 #include <vector>
@@ -24,16 +25,33 @@ struct VulkanBufferEntry {
 };
 
 struct VulkanTextureEntry {
-    VkImage       image      = VK_NULL_HANDLE;
-    VmaAllocation allocation = VK_NULL_HANDLE;
-    VkImageView   view       = VK_NULL_HANDLE;
-    VkFormat      vkFormat   = VK_FORMAT_UNDEFINED;
-    VkImageLayout layout     = VK_IMAGE_LAYOUT_UNDEFINED;
-    u32           width      = 0;
-    u32           height     = 0;
-    u32           mipLevels  = 1;
-    usize         allocBytes = 0;
-    bool          isDepth    = false;
+    VkImage         image      = VK_NULL_HANDLE;
+    VmaAllocation   allocation = VK_NULL_HANDLE;
+    VkImageView     view       = VK_NULL_HANDLE;
+    VkFormat        vkFormat   = VK_FORMAT_UNDEFINED;
+    RhiFormat       rhiFormat  = RhiFormat::Unknown;
+    RhiTextureUsage usage      = RhiTextureUsage::None;
+    VkImageLayout   layout     = VK_IMAGE_LAYOUT_UNDEFINED;
+    u32             width      = 0;
+    u32             height     = 0;
+    u32             mipLevels  = 1;
+    usize           allocBytes = 0;
+    bool            isDepth    = false;
+};
+
+struct VulkanSamplerEntry {
+    VkSampler sampler = VK_NULL_HANDLE;
+};
+
+struct VulkanDescriptorSetLayoutEntry {
+    VkDescriptorSetLayout                                          layout = VK_NULL_HANDLE;
+    std::array<RhiDescriptorBinding, kMaxDescriptorBindingsPerSet> bindings{};
+    u32                                                            bindingCount = 0;
+};
+
+struct VulkanDescriptorSetEntry {
+    VkDescriptorSet              set = VK_NULL_HANDLE;
+    RhiDescriptorSetLayoutHandle layoutHandle{};
 };
 
 struct VulkanShaderEntry {
@@ -43,9 +61,13 @@ struct VulkanShaderEntry {
 };
 
 struct VulkanPipelineEntry {
-    VkPipeline       pipeline       = VK_NULL_HANDLE;
-    VkPipelineLayout pipelineLayout = VK_NULL_HANDLE;
-    VkRenderPass     renderPass     = VK_NULL_HANDLE; // Non-owning reference to cached render pass
+    VkPipeline                                                              pipeline       = VK_NULL_HANDLE;
+    VkPipelineLayout                                                        pipelineLayout = VK_NULL_HANDLE;
+    VkRenderPass                                                            renderPass     = VK_NULL_HANDLE; // Non-owning reference to cached render pass
+    std::array<RhiDescriptorSetLayoutHandle, kMaxDescriptorSetsPerPipeline> descriptorSetLayouts{};
+    u32                                                                     descriptorSetLayoutCount = 0;
+    std::array<RhiPushConstantRange, kMaxPushConstantRangesPerPipeline>     pushConstantRanges{};
+    u32                                                                     pushConstantRangeCount = 0;
 };
 
 class VulkanCommandList;
@@ -58,8 +80,11 @@ public:
     VulkanDevice(const VulkanDevice&) = delete;
     VulkanDevice& operator=(const VulkanDevice&) = delete;
 
-   bool             IsValid() const noexcept {
-        return m_device != VK_NULL_HANDLE && m_allocator != VK_NULL_HANDLE && m_commandList != nullptr;
+    bool IsValid() const noexcept {
+        return m_device != VK_NULL_HANDLE &&
+               m_allocator != VK_NULL_HANDLE &&
+               m_descriptorPool != VK_NULL_HANDLE &&
+               m_commandList != nullptr;
     }
 
     RhiBackend       GetBackend() const noexcept override { return RhiBackend::Vulkan; }
@@ -77,6 +102,22 @@ public:
 
     RhiTextureHandle  CreateTexture(const RhiTextureDesc& desc) noexcept override;
     void              DestroyTexture(RhiTextureHandle handle) noexcept override;
+    bool              UploadTextureData(RhiTextureHandle handle,
+                                        const void* data,
+                                        usize sizeBytes,
+                                        u32 width,
+                                        u32 height,
+                                        RhiFormat format) noexcept override;
+
+    RhiSamplerHandle             CreateSampler(const RhiSamplerDesc& desc) noexcept override;
+    void                         DestroySampler(RhiSamplerHandle handle) noexcept override;
+
+    RhiDescriptorSetLayoutHandle CreateDescriptorSetLayout(const RhiDescriptorSetLayoutDesc& desc) noexcept override;
+    void                         DestroyDescriptorSetLayout(RhiDescriptorSetLayoutHandle handle) noexcept override;
+
+    RhiDescriptorSetHandle       CreateDescriptorSet(RhiDescriptorSetLayoutHandle layout) noexcept override;
+    void                         DestroyDescriptorSet(RhiDescriptorSetHandle handle) noexcept override;
+    bool                         UpdateDescriptorSet(const RhiDescriptorWrite& write) noexcept override;
 
     RhiShaderHandle   CreateShader(const RhiShaderDesc& desc) noexcept override;
     void              DestroyShader(RhiShaderHandle handle) noexcept override;
@@ -98,24 +139,29 @@ public:
     VkQueue                    GetGraphicsQueue() const noexcept { return m_graphicsQueue; }
     u32                        GetGraphicsQueueFamily() const noexcept { return m_graphicsQueueFamily; }
 
-    const VulkanBufferEntry*   GetBufferEntry(RhiBufferHandle handle) const noexcept { return m_buffers.Get(handle); }
-    const VulkanTextureEntry*  GetTextureEntry(RhiTextureHandle handle) const noexcept { return m_textures.Get(handle); }
-    const VulkanPipelineEntry* GetPipelineEntry(RhiPipelineHandle handle) const noexcept { return m_pipelines.Get(handle); }
+    const VulkanBufferEntry*              GetBufferEntry(RhiBufferHandle handle) const noexcept { return m_buffers.Get(handle); }
+    const VulkanTextureEntry*             GetTextureEntry(RhiTextureHandle handle) const noexcept { return m_textures.Get(handle); }
+    const VulkanPipelineEntry*            GetPipelineEntry(RhiPipelineHandle handle) const noexcept { return m_pipelines.Get(handle); }
+    const VulkanDescriptorSetEntry*       GetDescriptorSetEntry(RhiDescriptorSetHandle handle) const noexcept { return m_descriptorSets.Get(handle); }
+    const VulkanDescriptorSetLayoutEntry* GetDescriptorSetLayoutEntry(RhiDescriptorSetLayoutHandle handle) const noexcept { return m_descriptorSetLayouts.Get(handle); }
 
     VkRenderPass GetOrCreateRenderPass(VkFormat colorFormat,
                                        VkFormat depthFormat,
                                        RhiLoadOp colorLoadOp,
-                                       RhiStoreOp colorStoreOp) noexcept;
+                                       RhiStoreOp colorStoreOp,
+                                       RhiLoadOp depthLoadOp = RhiLoadOp::Clear,
+                                       RhiStoreOp depthStoreOp = RhiStoreOp::DontCare) noexcept;
     bool         TransitionTextureLayout(RhiTextureHandle handle, VkImageLayout newLayout) noexcept;
 
 private:
-    
     std::unique_ptr<VulkanCommandList> m_commandList{};
     struct RenderPassKey {
         VkFormat   colorFormat  = VK_FORMAT_UNDEFINED;
         VkFormat   depthFormat  = VK_FORMAT_UNDEFINED;
         RhiLoadOp  colorLoadOp  = RhiLoadOp::Clear;
         RhiStoreOp colorStoreOp = RhiStoreOp::Store;
+        RhiLoadOp  depthLoadOp  = RhiLoadOp::Clear;
+        RhiStoreOp depthStoreOp = RhiStoreOp::DontCare;
 
         bool operator==(const RenderPassKey&) const noexcept = default;
     };
@@ -125,28 +171,35 @@ private:
     bool PickPhysicalDevice(bool preferDiscreteGpu) noexcept;
     bool CreateLogicalDevice() noexcept;
     bool CreateMemoryAllocatorAndTransferPool() noexcept;
+    bool CreateDescriptorPool() noexcept;
     void ProbePhysicalDeviceCapabilities(VkPhysicalDevice device) noexcept;
     bool ExecuteImmediateCommands(const void* userContext, void (*recordFn)(VkCommandBuffer, const void*)) noexcept;
     void Cleanup() noexcept;
 
-    VkInstance               m_instance            = VK_NULL_HANDLE;
-    VkDebugUtilsMessengerEXT m_debugMessenger      = VK_NULL_HANDLE;
-    VkPhysicalDevice         m_physicalDevice      = VK_NULL_HANDLE;
-    VkDevice                 m_device              = VK_NULL_HANDLE;
-    VmaAllocator             m_allocator           = VK_NULL_HANDLE;
-    VkQueue                  m_graphicsQueue       = VK_NULL_HANDLE;
-    VkCommandPool            m_transferCommandPool = VK_NULL_HANDLE;
-    u32                      m_graphicsQueueFamily = UINT32_MAX;
-    bool                     m_validationEnabled   = false;
+    VkInstance               m_instance                  = VK_NULL_HANDLE;
+    VkDebugUtilsMessengerEXT m_debugMessenger            = VK_NULL_HANDLE;
+    VkPhysicalDevice         m_physicalDevice            = VK_NULL_HANDLE;
+    VkDevice                 m_device                    = VK_NULL_HANDLE;
+    VmaAllocator             m_allocator                 = VK_NULL_HANDLE;
+    VkQueue                  m_graphicsQueue             = VK_NULL_HANDLE;
+    VkCommandPool            m_transferCommandPool       = VK_NULL_HANDLE;
+    VkDescriptorPool         m_descriptorPool            = VK_NULL_HANDLE;
+    u32                      m_graphicsQueueFamily       = UINT32_MAX;
+    bool                     m_validationEnabled         = false;
+    bool                     m_supportsSamplerAnisotropy = false;
+    f32                      m_maxSamplerAnisotropy      = 0.0f;
     GpuCapabilities          m_gpuCaps{};
-    usize                    m_allocatedGpuBytes   = 0;
+    usize                    m_allocatedGpuBytes         = 0;
 
     std::vector<std::pair<RenderPassKey, VkRenderPass>> m_renderPassCache{};
 
-    rhi::detail::HandlePool<VulkanBufferEntry, RhiBufferHandle>     m_buffers{};
-    rhi::detail::HandlePool<VulkanTextureEntry, RhiTextureHandle>   m_textures{};
-    rhi::detail::HandlePool<VulkanShaderEntry, RhiShaderHandle>     m_shaders{};
-    rhi::detail::HandlePool<VulkanPipelineEntry, RhiPipelineHandle> m_pipelines{};
+    rhi::detail::HandlePool<VulkanBufferEntry, RhiBufferHandle>                       m_buffers{};
+    rhi::detail::HandlePool<VulkanTextureEntry, RhiTextureHandle>                     m_textures{};
+    rhi::detail::HandlePool<VulkanSamplerEntry, RhiSamplerHandle>                     m_samplers{};
+    rhi::detail::HandlePool<VulkanDescriptorSetLayoutEntry, RhiDescriptorSetLayoutHandle> m_descriptorSetLayouts{};
+    rhi::detail::HandlePool<VulkanDescriptorSetEntry, RhiDescriptorSetHandle>         m_descriptorSets{};
+    rhi::detail::HandlePool<VulkanShaderEntry, RhiShaderHandle>                       m_shaders{};
+    rhi::detail::HandlePool<VulkanPipelineEntry, RhiPipelineHandle>                   m_pipelines{};
 };
 
 } // namespace ixion

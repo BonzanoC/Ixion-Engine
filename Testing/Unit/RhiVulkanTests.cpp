@@ -4,6 +4,7 @@
 #include <array>
 #include <cstdio>
 #include <fstream>
+#include <limits>
 #include <string>
 #include <vector>
 
@@ -161,6 +162,351 @@ void TestTexturesShadersAndPipeline(IRhiDevice& device) {
     IX_TEST_CHECK(finalStats.allocatedGpuBytes == 0);
 }
 
+struct DescTestVertex {
+    f32 pos[2];
+    f32 uv[2];
+};
+
+void TestSamplersTextureUploadDescriptorsAndPushConstants(IRhiDevice& device) {
+    // 1. Samplers: invalid rejections, valid creation (0.0 and 16.0 clamped), stale handle protection
+    RhiSamplerDesc badSampler{};
+    badSampler.maxAnisotropy = -2.0f;
+    IX_TEST_CHECK(!device.CreateSampler(badSampler).IsValid());
+    badSampler.maxAnisotropy = std::numeric_limits<f32>::quiet_NaN();
+    IX_TEST_CHECK(!device.CreateSampler(badSampler).IsValid());
+
+    RhiSamplerDesc samplerDesc0{};
+    samplerDesc0.minFilter     = RhiFilterMode::Nearest;
+    samplerDesc0.magFilter     = RhiFilterMode::Linear;
+    samplerDesc0.addressU      = RhiAddressMode::ClampToEdge;
+    samplerDesc0.addressV      = RhiAddressMode::ClampToEdge;
+    samplerDesc0.addressW      = RhiAddressMode::Repeat;
+    samplerDesc0.maxAnisotropy = 0.0f;
+    const RhiSamplerHandle sampler0 = device.CreateSampler(samplerDesc0);
+    IX_TEST_CHECK(sampler0.IsValid());
+    IX_TEST_CHECK(device.GetResourceStats().liveSamplers == 1);
+
+    RhiSamplerDesc samplerDescAniso{};
+    samplerDescAniso.minFilter     = RhiFilterMode::Linear;
+    samplerDescAniso.magFilter     = RhiFilterMode::Linear;
+    samplerDescAniso.addressU      = RhiAddressMode::Repeat;
+    samplerDescAniso.addressV      = RhiAddressMode::Repeat;
+    samplerDescAniso.addressW      = RhiAddressMode::Repeat;
+    samplerDescAniso.maxAnisotropy = 16.0f;
+    const RhiSamplerHandle samplerAniso = device.CreateSampler(samplerDescAniso);
+    IX_TEST_CHECK(samplerAniso.IsValid());
+    IX_TEST_CHECK(device.GetResourceStats().liveSamplers == 2);
+
+    const RhiSamplerHandle staleSampler = device.CreateSampler(samplerDesc0);
+    IX_TEST_CHECK(staleSampler.IsValid());
+    device.DestroySampler(staleSampler);
+    IX_TEST_CHECK(device.GetResourceStats().liveSamplers == 2);
+
+    // 2. UploadTextureData mip 0 (64x64 RGBA8 checkerboard) + rejections + no double-counting of GPU bytes
+    constexpr u32 kTexW = 64;
+    constexpr u32 kTexH = 64;
+    std::vector<u8> checker(static_cast<usize>(kTexW) * static_cast<usize>(kTexH) * 4U, 0U);
+    for (u32 y = 0; y < kTexH; ++y) {
+        for (u32 x = 0; x < kTexW; ++x) {
+            const bool isWhite = (((x / 8U) + (y / 8U)) % 2U) == 0U;
+            const usize idx    = (static_cast<usize>(y) * kTexW + x) * 4U;
+            const u8 c         = isWhite ? 255U : 40U;
+            checker[idx + 0]   = c;
+            checker[idx + 1]   = c;
+            checker[idx + 2]   = c;
+            checker[idx + 3]   = 255U;
+        }
+    }
+
+    const RhiTextureHandle tex = device.CreateTexture(RhiTextureDesc{
+        kTexW, kTexH, 1, RhiFormat::RGBA8_SRGB,
+        RhiTextureUsage::Sampled | RhiTextureUsage::TransferDst,
+        "CheckerTex"
+    });
+    const RhiTextureHandle texNoTransfer = device.CreateTexture(RhiTextureDesc{
+        kTexW, kTexH, 1, RhiFormat::RGBA8_SRGB,
+        RhiTextureUsage::Sampled,
+        "NoTransferTex"
+    });
+    const RhiTextureHandle texDepth = device.CreateTexture(RhiTextureDesc{
+        kTexW, kTexH, 1, RhiFormat::D32_FLOAT,
+        RhiTextureUsage::DepthStencil | RhiTextureUsage::TransferDst,
+        "DepthTex"
+    });
+    const RhiTextureHandle staleTex = device.CreateTexture(RhiTextureDesc{
+        16, 16, 1, RhiFormat::RGBA8_SRGB,
+        RhiTextureUsage::Sampled | RhiTextureUsage::TransferDst,
+        "StaleTex"
+    });
+    device.DestroyTexture(staleTex);
+
+    IX_TEST_CHECK(tex.IsValid());
+    IX_TEST_CHECK(texNoTransfer.IsValid());
+    IX_TEST_CHECK(texDepth.IsValid());
+
+    const usize gpuBytesBeforeUpload = device.GetResourceStats().allocatedGpuBytes;
+    IX_TEST_CHECK(device.UploadTextureData(tex, checker.data(), checker.size(), kTexW, kTexH, RhiFormat::RGBA8_SRGB));
+    // Re-upload from SHADER_READ_ONLY_OPTIMAL must also succeed cleanly
+    IX_TEST_CHECK(device.UploadTextureData(tex, checker.data(), checker.size(), kTexW, kTexH, RhiFormat::RGBA8_SRGB));
+    IX_TEST_CHECK(device.GetResourceStats().allocatedGpuBytes == gpuBytesBeforeUpload);
+
+    // Reject invalid UploadTextureData calls
+    IX_TEST_CHECK(!device.UploadTextureData(tex, nullptr, checker.size(), kTexW, kTexH, RhiFormat::RGBA8_SRGB));
+    IX_TEST_CHECK(!device.UploadTextureData(tex, checker.data(), 0, kTexW, kTexH, RhiFormat::RGBA8_SRGB));
+    IX_TEST_CHECK(!device.UploadTextureData(tex, checker.data(), checker.size() - 4, kTexW, kTexH, RhiFormat::RGBA8_SRGB));
+    IX_TEST_CHECK(!device.UploadTextureData(tex, checker.data(), checker.size(), 32, kTexH, RhiFormat::RGBA8_SRGB));
+    IX_TEST_CHECK(!device.UploadTextureData(tex, checker.data(), checker.size(), kTexW, kTexH, RhiFormat::RGBA8_UNORM));
+    IX_TEST_CHECK(!device.UploadTextureData(texNoTransfer, checker.data(), checker.size(), kTexW, kTexH, RhiFormat::RGBA8_SRGB));
+    IX_TEST_CHECK(!device.UploadTextureData(texDepth, checker.data(), checker.size(), kTexW, kTexH, RhiFormat::D32_FLOAT));
+    IX_TEST_CHECK(!device.UploadTextureData(staleTex, checker.data(), checker.size(), 16, 16, RhiFormat::RGBA8_SRGB));
+
+    // 3. Descriptor Set Layouts, Descriptor Sets & UpdateDescriptorSet (UBO, SSBO, CombinedImageSampler)
+    RhiDescriptorSetLayoutDesc emptyLayout{};
+    IX_TEST_CHECK(!device.CreateDescriptorSetLayout(emptyLayout).IsValid());
+
+    RhiDescriptorSetLayoutDesc dupLayout{};
+    dupLayout.bindingCount = 2;
+    dupLayout.bindings[0]  = RhiDescriptorBinding{0, RhiDescriptorType::UniformBuffer, 1, RhiShaderStageFlags::Vertex};
+    dupLayout.bindings[1]  = RhiDescriptorBinding{0, RhiDescriptorType::StorageBuffer, 1, RhiShaderStageFlags::Fragment};
+    IX_TEST_CHECK(!device.CreateDescriptorSetLayout(dupLayout).IsValid());
+
+    RhiDescriptorSetLayoutDesc set0LayoutDesc{};
+    set0LayoutDesc.bindingCount = 2;
+    set0LayoutDesc.bindings[0]  = RhiDescriptorBinding{0, RhiDescriptorType::UniformBuffer, 1, RhiShaderStageFlags::Vertex};
+    set0LayoutDesc.bindings[1]  = RhiDescriptorBinding{1, RhiDescriptorType::StorageBuffer, 1, RhiShaderStageFlags::Fragment};
+    set0LayoutDesc.debugName    = "Set0Layout";
+    const RhiDescriptorSetLayoutHandle set0Layout = device.CreateDescriptorSetLayout(set0LayoutDesc);
+
+    RhiDescriptorSetLayoutDesc set1LayoutDesc{};
+    set1LayoutDesc.bindingCount = 1;
+    set1LayoutDesc.bindings[0]  = RhiDescriptorBinding{0, RhiDescriptorType::CombinedImageSampler, 1, RhiShaderStageFlags::Fragment};
+    set1LayoutDesc.debugName    = "Set1Layout";
+    const RhiDescriptorSetLayoutHandle set1Layout = device.CreateDescriptorSetLayout(set1LayoutDesc);
+
+    const RhiDescriptorSetLayoutHandle staleLayout = device.CreateDescriptorSetLayout(set1LayoutDesc);
+    device.DestroyDescriptorSetLayout(staleLayout);
+
+    IX_TEST_CHECK(set0Layout.IsValid());
+    IX_TEST_CHECK(set1Layout.IsValid());
+    IX_TEST_CHECK(device.GetResourceStats().liveDescriptorLayouts == 2);
+    IX_TEST_CHECK(!device.CreateDescriptorSet(staleLayout).IsValid());
+
+    const RhiDescriptorSetHandle set0     = device.CreateDescriptorSet(set0Layout);
+    const RhiDescriptorSetHandle set1     = device.CreateDescriptorSet(set1Layout);
+    const RhiDescriptorSetHandle staleSet = device.CreateDescriptorSet(set0Layout);
+    device.DestroyDescriptorSet(staleSet);
+    IX_TEST_CHECK(set0.IsValid());
+    IX_TEST_CHECK(set1.IsValid());
+    IX_TEST_CHECK(device.GetResourceStats().liveDescriptorSets == 2);
+
+    const RhiBufferHandle ubo = device.CreateBuffer(RhiBufferDesc{
+        sizeof(f32) * 16U, RhiBufferUsage::Uniform, RhiMemoryUsage::CpuToGpu, "DescUBO"
+    });
+    const RhiBufferHandle ssbo = device.CreateBuffer(RhiBufferDesc{
+        sizeof(f32) * 4U, RhiBufferUsage::Storage, RhiMemoryUsage::CpuToGpu, "DescSSBO"
+    });
+    const RhiBufferHandle vbOnly = device.CreateBuffer(RhiBufferDesc{
+        64, RhiBufferUsage::Vertex, RhiMemoryUsage::GpuOnly, "DescVBOnly"
+    });
+    const RhiBufferHandle staleBuf = device.CreateBuffer(RhiBufferDesc{
+        64, RhiBufferUsage::Uniform, RhiMemoryUsage::CpuToGpu, "DescStaleBuf"
+    });
+    device.DestroyBuffer(staleBuf);
+
+    const std::array<f32, 16> mvp{1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1};
+    const std::array<f32, 4>  tint{1.0f, 0.8f, 0.6f, 1.0f};
+    IX_TEST_CHECK(device.UploadBufferData(ubo, mvp.data(), sizeof(mvp), 0));
+    IX_TEST_CHECK(device.UploadBufferData(ssbo, tint.data(), sizeof(tint), 0));
+
+    // Valid descriptor updates
+    RhiDescriptorWrite wUbo{};
+    wUbo.set          = set0;
+    wUbo.binding      = 0;
+    wUbo.type         = RhiDescriptorType::UniformBuffer;
+    wUbo.buffer       = ubo;
+    wUbo.bufferOffset = 0;
+    wUbo.bufferRange  = 0; // VK_WHOLE_SIZE
+    IX_TEST_CHECK(device.UpdateDescriptorSet(wUbo));
+
+    RhiDescriptorWrite wSsbo{};
+    wSsbo.set          = set0;
+    wSsbo.binding      = 1;
+    wSsbo.type         = RhiDescriptorType::StorageBuffer;
+    wSsbo.buffer       = ssbo;
+    wSsbo.bufferOffset = 0;
+    wSsbo.bufferRange  = sizeof(tint);
+    IX_TEST_CHECK(device.UpdateDescriptorSet(wSsbo));
+
+    RhiDescriptorWrite wImg{};
+    wImg.set     = set1;
+    wImg.binding = 0;
+    wImg.type    = RhiDescriptorType::CombinedImageSampler;
+    wImg.texture = tex;
+    wImg.sampler = samplerAniso;
+    IX_TEST_CHECK(device.UpdateDescriptorSet(wImg));
+
+    // Reject invalid descriptor updates
+    {
+        RhiDescriptorWrite bad = wUbo;
+        bad.set = staleSet;
+        IX_TEST_CHECK(!device.UpdateDescriptorSet(bad));
+
+        bad = wUbo;
+        bad.binding = 42;
+        IX_TEST_CHECK(!device.UpdateDescriptorSet(bad));
+
+        bad = wImg;
+        bad.set     = set0;
+        bad.binding = 0; // Incompatible type (expects UniformBuffer)
+        IX_TEST_CHECK(!device.UpdateDescriptorSet(bad));
+
+        bad = wUbo;
+        bad.buffer = vbOnly; // Missing Uniform flag
+        IX_TEST_CHECK(!device.UpdateDescriptorSet(bad));
+
+        bad = wUbo;
+        bad.bufferOffset = sizeof(mvp); // Out of range
+        IX_TEST_CHECK(!device.UpdateDescriptorSet(bad));
+
+        bad = wUbo;
+        bad.buffer = staleBuf;
+        IX_TEST_CHECK(!device.UpdateDescriptorSet(bad));
+
+        bad = wImg;
+        bad.texture = texDepth; // Depth texture not valid for color CombinedImageSampler
+        IX_TEST_CHECK(!device.UpdateDescriptorSet(bad));
+
+        bad = wImg;
+        bad.texture = staleTex;
+        IX_TEST_CHECK(!device.UpdateDescriptorSet(bad));
+
+        bad = wImg;
+        bad.sampler = staleSampler;
+        IX_TEST_CHECK(!device.UpdateDescriptorSet(bad));
+    }
+
+    // 4. Graphics Pipeline with 2 descriptor layouts + 16-byte push constants + depth D32_FLOAT
+    std::vector<u32> descVertSpirv{};
+    std::vector<u32> descFragSpirv{};
+    const std::string shaderDir = IXION_TEST_SHADER_DIR;
+    IX_TEST_CHECK(LoadSpirvFile(shaderDir + "/rhi_desc_test.vert.spv", descVertSpirv));
+    IX_TEST_CHECK(LoadSpirvFile(shaderDir + "/rhi_desc_test.frag.spv", descFragSpirv));
+
+    const RhiShaderHandle vs = device.CreateShader(RhiShaderDesc{RhiShaderStage::Vertex, descVertSpirv, "main", "DescVS"});
+    const RhiShaderHandle fs = device.CreateShader(RhiShaderDesc{RhiShaderStage::Fragment, descFragSpirv, "main", "DescFS"});
+    IX_TEST_CHECK(vs.IsValid());
+    IX_TEST_CHECK(fs.IsValid());
+
+    const std::array<RhiVertexBinding, 1> vBindings{{{0, static_cast<u32>(sizeof(DescTestVertex)), false}}};
+    const std::array<RhiVertexAttribute, 2> vAttrs{{
+        {0, 0, RhiFormat::R32G32_FLOAT, 0},
+        {1, 0, RhiFormat::R32G32_FLOAT, static_cast<u32>(offsetof(DescTestVertex, uv))}
+    }};
+    const std::array<RhiDescriptorSetLayoutHandle, 2> layouts{set0Layout, set1Layout};
+    const std::array<RhiPushConstantRange, 1> pushRanges{{
+        {RhiShaderStageFlags::Vertex | RhiShaderStageFlags::Fragment, 0, 16}
+    }};
+
+    RhiGraphicsPipelineDesc pipeDesc{};
+    pipeDesc.vertexShader         = vs;
+    pipeDesc.fragmentShader       = fs;
+    pipeDesc.vertexBindings       = vBindings;
+    pipeDesc.vertexAttributes     = vAttrs;
+    pipeDesc.descriptorSetLayouts = layouts;
+    pipeDesc.pushConstantRanges   = pushRanges;
+    pipeDesc.topology             = RhiPrimitiveTopology::TriangleList;
+    pipeDesc.cullMode             = RhiCullMode::Back;
+    pipeDesc.frontFace            = RhiFrontFace::CounterClockwise;
+    pipeDesc.colorFormat          = RhiFormat::BGRA8_SRGB;
+    pipeDesc.depthFormat          = RhiFormat::D32_FLOAT;
+    pipeDesc.depthTestEnable      = true;
+    pipeDesc.depthWriteEnable     = true;
+
+    // Pipeline rejection cases (> 128 B, unaligned, stale layout)
+    {
+        const std::array<RhiPushConstantRange, 1> tooBig{{{RhiShaderStageFlags::Vertex, 0, 132}}};
+        RhiGraphicsPipelineDesc badPipe = pipeDesc;
+        badPipe.pushConstantRanges      = tooBig;
+        IX_TEST_CHECK(!device.CreateGraphicsPipeline(badPipe).IsValid());
+
+        const std::array<RhiPushConstantRange, 1> unaligned{{{RhiShaderStageFlags::Vertex, 2, 16}}};
+        badPipe.pushConstantRanges = unaligned;
+        IX_TEST_CHECK(!device.CreateGraphicsPipeline(badPipe).IsValid());
+
+        const std::array<RhiDescriptorSetLayoutHandle, 1> badLayouts{staleLayout};
+        badPipe                    = pipeDesc;
+        badPipe.descriptorSetLayouts = badLayouts;
+        IX_TEST_CHECK(!device.CreateGraphicsPipeline(badPipe).IsValid());
+    }
+
+    const RhiPipelineHandle pipe = device.CreateGraphicsPipeline(pipeDesc);
+    IX_TEST_CHECK(pipe.IsValid());
+
+    const RhiPipelineHandle stalePipe = device.CreateGraphicsPipeline(pipeDesc);
+    IX_TEST_CHECK(stalePipe.IsValid());
+    device.DestroyPipeline(stalePipe);
+
+    // 5. Command list recording & submission (offscreen, no swapchain)
+    IRhiCommandList* cmd = device.BeginCommandList();
+    IX_TEST_CHECK(cmd != nullptr);
+
+    cmd->BindPipeline(pipe);
+    IX_TEST_CHECK(cmd->BindDescriptorSet(0, pipe, set0));
+    IX_TEST_CHECK(cmd->BindDescriptorSet(1, pipe, set1));
+
+    // BindDescriptorSet rejections
+    IX_TEST_CHECK(!cmd->BindDescriptorSet(2, pipe, set0));      // Out-of-range setIndex
+    IX_TEST_CHECK(!cmd->BindDescriptorSet(0, pipe, set1));      // Layout mismatch
+    IX_TEST_CHECK(!cmd->BindDescriptorSet(0, stalePipe, set0)); // Stale pipeline
+    IX_TEST_CHECK(!cmd->BindDescriptorSet(0, pipe, staleSet));  // Stale set
+
+    const std::array<f32, 4>  pushVec{0.0f, 0.0f, 1.0f, 1.0f};
+    const std::array<u32, 33> bigPush{};
+    const RhiShaderStageFlags vfStages = RhiShaderStageFlags::Vertex | RhiShaderStageFlags::Fragment;
+    IX_TEST_CHECK(cmd->PushConstants(pipe, vfStages, 0, 16, pushVec.data()));
+    IX_TEST_CHECK(cmd->PushConstants(pipe, vfStages, 0, 8, pushVec.data()));
+
+    // PushConstants rejections
+    IX_TEST_CHECK(!cmd->PushConstants(pipe, RhiShaderStageFlags::Vertex, 0, 8, pushVec.data())); // Missing Fragment bit (VUID-01796)
+    IX_TEST_CHECK(!cmd->PushConstants(pipe, vfStages, 0, 16, nullptr));
+    IX_TEST_CHECK(!cmd->PushConstants(pipe, RhiShaderStageFlags::None, 0, 16, pushVec.data()));
+    IX_TEST_CHECK(!cmd->PushConstants(pipe, vfStages, 0, 132, bigPush.data()));
+    IX_TEST_CHECK(!cmd->PushConstants(pipe, vfStages, 2, 8, pushVec.data()));
+    IX_TEST_CHECK(!cmd->PushConstants(pipe, vfStages, 0, 6, pushVec.data()));
+    IX_TEST_CHECK(!cmd->PushConstants(pipe, RhiShaderStageFlags::Compute, 0, 16, pushVec.data()));
+    IX_TEST_CHECK(!cmd->PushConstants(pipe, vfStages | RhiShaderStageFlags::Compute, 0, 16, pushVec.data()));
+    IX_TEST_CHECK(!cmd->PushConstants(pipe, vfStages, 8, 12, pushVec.data())); // Exceeds [0, 16)
+    IX_TEST_CHECK(!cmd->PushConstants(stalePipe, vfStages, 0, 16, pushVec.data()));
+
+    IX_TEST_CHECK(cmd->End());
+    IX_TEST_CHECK(device.SubmitCommandList(cmd, nullptr, 0));
+
+    // 6. Teardown & strict zero-leak verification
+    device.WaitIdle();
+    device.DestroyPipeline(pipe);
+    device.DestroyShader(fs);
+    device.DestroyShader(vs);
+    device.DestroyDescriptorSet(set1);
+    device.DestroyDescriptorSet(set0);
+    device.DestroyDescriptorSetLayout(set1Layout);
+    device.DestroyDescriptorSetLayout(set0Layout);
+    device.DestroyBuffer(vbOnly);
+    device.DestroyBuffer(ssbo);
+    device.DestroyBuffer(ubo);
+    device.DestroyTexture(texDepth);
+    device.DestroyTexture(texNoTransfer);
+    device.DestroyTexture(tex);
+    device.DestroySampler(samplerAniso);
+    device.DestroySampler(sampler0);
+
+    const RhiResourceStats stats = device.GetResourceStats();
+    IX_TEST_CHECK(stats.liveSamplers == 0);
+    IX_TEST_CHECK(stats.liveDescriptorLayouts == 0);
+    IX_TEST_CHECK(stats.liveDescriptorSets == 0);
+    IX_TEST_CHECK(!stats.HasLeaks());
+    IX_TEST_CHECK(stats.allocatedGpuBytes == 0);
+}
+
 } // namespace
 
 int main() {
@@ -183,6 +529,7 @@ int main() {
 
         TestBuffersVmaAndUploads(*device);
         TestTexturesShadersAndPipeline(*device);
+        TestSamplersTextureUploadDescriptorsAndPushConstants(*device);
     }
 
     if (g_failedChecks == 0) {

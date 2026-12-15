@@ -79,6 +79,8 @@ if (IXION_ENABLE_VULKAN AND NOT IXION_HEADLESS_ONLY)
 
     set(IXION_TEST_VERT_SPV "${IXION_TEST_SHADER_OUT_DIR}/rhi_test.vert.spv")
     set(IXION_TEST_FRAG_SPV "${IXION_TEST_SHADER_OUT_DIR}/rhi_test.frag.spv")
+    set(IXION_DESC_VERT_SPV "${IXION_TEST_SHADER_OUT_DIR}/rhi_desc_test.vert.spv")
+    set(IXION_DESC_FRAG_SPV "${IXION_TEST_SHADER_OUT_DIR}/rhi_desc_test.frag.spv")
 
     add_custom_command(
         OUTPUT "${IXION_TEST_VERT_SPV}"
@@ -94,7 +96,27 @@ if (IXION_ENABLE_VULKAN AND NOT IXION_HEADLESS_ONLY)
         COMMENT "Compiling rhi_test.frag to SPIR-V"
     )
 
-    add_custom_target(IxionTestShaders DEPENDS "${IXION_TEST_VERT_SPV}" "${IXION_TEST_FRAG_SPV}")
+    add_custom_command(
+        OUTPUT "${IXION_DESC_VERT_SPV}"
+        COMMAND "${IXION_GLSLC_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/Shaders/rhi_desc_test.vert" -o "${IXION_DESC_VERT_SPV}"
+        DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/Shaders/rhi_desc_test.vert"
+        COMMENT "Compiling rhi_desc_test.vert to SPIR-V"
+    )
+
+    add_custom_command(
+        OUTPUT "${IXION_DESC_FRAG_SPV}"
+        COMMAND "${IXION_GLSLC_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/Shaders/rhi_desc_test.frag" -o "${IXION_DESC_FRAG_SPV}"
+        DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/Shaders/rhi_desc_test.frag"
+        COMMENT "Compiling rhi_desc_test.frag to SPIR-V"
+    )
+
+    add_custom_target(IxionTestShaders
+        DEPENDS
+            "${IXION_TEST_VERT_SPV}"
+            "${IXION_TEST_FRAG_SPV}"
+            "${IXION_DESC_VERT_SPV}"
+            "${IXION_DESC_FRAG_SPV}"
+    )
 
     add_executable(IxionRhiVulkanTests
         Unit/RhiVulkanTests.cpp

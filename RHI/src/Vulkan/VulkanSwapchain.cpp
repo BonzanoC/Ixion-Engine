@@ -1,8 +1,10 @@
 #include "VulkanSwapchain.h"
 #include "VulkanDevice.h"
+#include "VulkanHelpers.h"
 #include "ixion/core/Log.h"
 
 #include <algorithm>
+#include <array>
 #include <limits>
 
 namespace ixion {
@@ -10,11 +12,36 @@ namespace {
 
 RhiFormat FromVkFormat(VkFormat format) noexcept {
     switch (format) {
-        case VK_FORMAT_B8G8R8A8_SRGB:  return RhiFormat::BGRA8_SRGB;
-        case VK_FORMAT_R8G8B8A8_SRGB:  return RhiFormat::RGBA8_SRGB;
-        case VK_FORMAT_R8G8B8A8_UNORM: return RhiFormat::RGBA8_UNORM;
-        default:                       return RhiFormat::Unknown;
+        case VK_FORMAT_B8G8R8A8_SRGB:    return RhiFormat::BGRA8_SRGB;
+        case VK_FORMAT_R8G8B8A8_SRGB:    return RhiFormat::RGBA8_SRGB;
+        case VK_FORMAT_R8G8B8A8_UNORM:   return RhiFormat::RGBA8_UNORM;
+        case VK_FORMAT_D32_SFLOAT:       return RhiFormat::D32_FLOAT;
+        case VK_FORMAT_D24_UNORM_S8_UINT: return RhiFormat::D24_UNORM_S8_UINT;
+        default:                         return RhiFormat::Unknown;
     }
+}
+
+VkFormat ChooseDepthFormat(VkPhysicalDevice physDev, RhiFormat preferred) noexcept {
+    const VkFormat preferredVk = rhi::vk::IsDepthFormat(preferred)
+                                     ? rhi::vk::ToVkFormat(preferred)
+                                     : VK_FORMAT_UNDEFINED;
+    const std::array<VkFormat, 3> candidates{
+        preferredVk,
+        VK_FORMAT_D32_SFLOAT,
+        VK_FORMAT_D24_UNORM_S8_UINT
+    };
+
+    for (const VkFormat fmt : candidates) {
+        if (fmt == VK_FORMAT_UNDEFINED) {
+            continue;
+        }
+        VkFormatProperties props{};
+        vkGetPhysicalDeviceFormatProperties(physDev, fmt, &props);
+        if ((props.optimalTilingFeatures & VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT) != 0U) {
+            return fmt;
+        }
+    }
+    return VK_FORMAT_UNDEFINED;
 }
 
 VkSurfaceFormatKHR ChooseSurfaceFormat(const std::vector<VkSurfaceFormatKHR>& formats,
@@ -68,6 +95,8 @@ VulkanSwapchain::VulkanSwapchain(VulkanDevice& device, const RhiSwapchainDesc& d
     : m_device(device)
     , m_preferredPresentMode(desc.presentMode)
     , m_preferredFormat(desc.preferredFormat)
+    , m_enableDepth(desc.enableDepth)
+    , m_preferredDepthFormat(desc.preferredDepthFormat)
 {
     if (!CreateSurface(desc.windowHandle)) {
         DestroyAll();
@@ -284,8 +313,65 @@ bool VulkanSwapchain::RecreateSwapchain(u32 requestedWidth, u32 requestedHeight)
             return false;
         }
     }
-    m_compatibleRenderPass = m_device.GetOrCreateRenderPass(
-        m_vkFormat, VK_FORMAT_UNDEFINED, RhiLoadOp::Clear, RhiStoreOp::Store);
+    if (m_enableDepth) {
+        m_vkDepthFormat = ChooseDepthFormat(physDev, m_preferredDepthFormat);
+        if (m_vkDepthFormat == VK_FORMAT_UNDEFINED) {
+            IX_LOG_ERROR("Vulkan", "No supported depth attachment format found on physical device.");
+            return false;
+        }
+        m_rhiDepthFormat = FromVkFormat(m_vkDepthFormat);
+
+        VkImageCreateInfo depthImgInfo{};
+        depthImgInfo.sType         = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
+        depthImgInfo.imageType     = VK_IMAGE_TYPE_2D;
+        depthImgInfo.format        = m_vkDepthFormat;
+        depthImgInfo.extent        = {m_extent.width, m_extent.height, 1};
+        depthImgInfo.mipLevels     = 1;
+        depthImgInfo.arrayLayers   = 1;
+        depthImgInfo.samples       = VK_SAMPLE_COUNT_1_BIT;
+        depthImgInfo.tiling        = VK_IMAGE_TILING_OPTIMAL;
+        depthImgInfo.usage         = VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT;
+        depthImgInfo.sharingMode   = VK_SHARING_MODE_EXCLUSIVE;
+        depthImgInfo.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+
+        VmaAllocationCreateInfo depthAllocInfo{};
+        depthAllocInfo.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE;
+
+        const VkResult depthImgRes = vmaCreateImage(
+            m_device.GetVmaAllocator(), &depthImgInfo, &depthAllocInfo, &m_depthImage, &m_depthAllocation, nullptr);
+        if (depthImgRes != VK_SUCCESS) {
+            IX_LOG_ERROR("Vulkan", "vmaCreateImage failed for swapchain depth buffer (%ux%u, VkResult=%d).",
+                         m_extent.width, m_extent.height, static_cast<int>(depthImgRes));
+            return false;
+        }
+
+        VkImageViewCreateInfo depthViewInfo{};
+        depthViewInfo.sType                           = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
+        depthViewInfo.image                           = m_depthImage;
+        depthViewInfo.viewType                        = VK_IMAGE_VIEW_TYPE_2D;
+        depthViewInfo.format                          = m_vkDepthFormat;
+        depthViewInfo.subresourceRange.aspectMask     = VK_IMAGE_ASPECT_DEPTH_BIT;
+        depthViewInfo.subresourceRange.baseMipLevel   = 0;
+        depthViewInfo.subresourceRange.levelCount     = 1;
+        depthViewInfo.subresourceRange.baseArrayLayer = 0;
+        depthViewInfo.subresourceRange.layerCount     = 1;
+
+        const VkResult depthViewRes = vkCreateImageView(vkDev, &depthViewInfo, nullptr, &m_depthImageView);
+        if (depthViewRes != VK_SUCCESS) {
+            IX_LOG_ERROR("Vulkan", "vkCreateImageView failed for swapchain depth buffer (VkResult=%d).",
+                         static_cast<int>(depthViewRes));
+            return false;
+        }
+
+        m_compatibleRenderPass = m_device.GetOrCreateRenderPass(
+            m_vkFormat, m_vkDepthFormat, RhiLoadOp::Clear, RhiStoreOp::Store, RhiLoadOp::Clear, RhiStoreOp::DontCare);
+    } else {
+        m_vkDepthFormat        = VK_FORMAT_UNDEFINED;
+        m_rhiDepthFormat       = RhiFormat::Unknown;
+        m_compatibleRenderPass = m_device.GetOrCreateRenderPass(
+            m_vkFormat, VK_FORMAT_UNDEFINED, RhiLoadOp::Clear, RhiStoreOp::Store);
+    }
+
     if (m_compatibleRenderPass == VK_NULL_HANDLE) {
         IX_LOG_ERROR("Vulkan", "Failed to obtain compatible render pass for swapchain framebuffers.");
         return false;
@@ -293,11 +379,11 @@ bool VulkanSwapchain::RecreateSwapchain(u32 requestedWidth, u32 requestedHeight)
 
     m_framebuffers.resize(actualImageCount, VK_NULL_HANDLE);
     for (u32 i = 0; i < actualImageCount; ++i) {
-        VkImageView attachments[] = {m_imageViews[i]};
+        VkImageView attachments[2] = {m_imageViews[i], m_depthImageView};
         VkFramebufferCreateInfo fbInfo{};
         fbInfo.sType           = VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO;
         fbInfo.renderPass      = m_compatibleRenderPass;
-        fbInfo.attachmentCount = 1;
+        fbInfo.attachmentCount = m_enableDepth ? 2U : 1U;
         fbInfo.pAttachments    = attachments;
         fbInfo.width           = m_extent.width;
         fbInfo.height          = m_extent.height;
@@ -321,11 +407,12 @@ bool VulkanSwapchain::RecreateSwapchain(u32 requestedWidth, u32 requestedHeight)
     }
 
     m_frameSubmitted = false;
-    IX_LOG_INFO("Vulkan", "Swapchain ready (%ux%u, images=%u, format=%s, presentMode=%s).",
+    IX_LOG_INFO("Vulkan", "Swapchain ready (%ux%u, images=%u, format=%s, depth=%s, presentMode=%s).",
                 m_extent.width,
                 m_extent.height,
                 actualImageCount,
                 ToString(m_rhiFormat),
+                ToString(m_rhiDepthFormat),
                 PresentModeToString(presentMode));
     return true;
 }
@@ -536,6 +623,26 @@ void VulkanSwapchain::DestroySwapchainObjects() noexcept {
         return;
     }
 
+    for (VkFramebuffer fb : m_framebuffers) {
+        if (fb != VK_NULL_HANDLE) {
+            vkDestroyFramebuffer(vkDev, fb, nullptr);
+        }
+    }
+    m_framebuffers.clear();
+    m_compatibleRenderPass = VK_NULL_HANDLE;
+
+    if (m_depthImageView != VK_NULL_HANDLE) {
+        vkDestroyImageView(vkDev, m_depthImageView, nullptr);
+        m_depthImageView = VK_NULL_HANDLE;
+    }
+    if (m_depthImage != VK_NULL_HANDLE && m_device.GetVmaAllocator() != VK_NULL_HANDLE) {
+        vmaDestroyImage(m_device.GetVmaAllocator(), m_depthImage, m_depthAllocation);
+        m_depthImage      = VK_NULL_HANDLE;
+        m_depthAllocation = VK_NULL_HANDLE;
+    }
+    m_vkDepthFormat  = VK_FORMAT_UNDEFINED;
+    m_rhiDepthFormat = RhiFormat::Unknown;
+
     for (VkSemaphore sem : m_renderFinishedSemaphores) {
         if (sem != VK_NULL_HANDLE) {
             vkDestroySemaphore(vkDev, sem, nullptr);
@@ -548,13 +655,6 @@ void VulkanSwapchain::DestroySwapchainObjects() noexcept {
             vkDestroyImageView(vkDev, view, nullptr);
         }
     }
-    for (VkFramebuffer fb : m_framebuffers) {
-        if (fb != VK_NULL_HANDLE) {
-            vkDestroyFramebuffer(vkDev, fb, nullptr);
-        }
-    }
-    m_framebuffers.clear();
-    m_compatibleRenderPass = VK_NULL_HANDLE;
     m_imageViews.clear();
     m_images.clear();
 

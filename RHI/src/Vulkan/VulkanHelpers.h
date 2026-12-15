@@ -97,4 +97,70 @@ constexpr VkImageUsageFlags ToVkImageUsage(RhiTextureUsage usage) noexcept {
     return flags;
 }
 
+constexpr VkFilter ToVkFilter(RhiFilterMode mode) noexcept {
+    switch (mode) {
+        case RhiFilterMode::Nearest: return VK_FILTER_NEAREST;
+        case RhiFilterMode::Linear:  return VK_FILTER_LINEAR;
+    }
+    return VK_FILTER_LINEAR;
+}
+
+constexpr VkSamplerAddressMode ToVkSamplerAddressMode(RhiAddressMode mode) noexcept {
+    switch (mode) {
+        case RhiAddressMode::Repeat:      return VK_SAMPLER_ADDRESS_MODE_REPEAT;
+        case RhiAddressMode::ClampToEdge: return VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+    }
+    return VK_SAMPLER_ADDRESS_MODE_REPEAT;
+}
+
+constexpr VkDescriptorType ToVkDescriptorType(RhiDescriptorType type) noexcept {
+    switch (type) {
+        case RhiDescriptorType::UniformBuffer:        return VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
+        case RhiDescriptorType::StorageBuffer:        return VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+        case RhiDescriptorType::CombinedImageSampler: return VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+    }
+    return VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
+}
+
+constexpr VkShaderStageFlags ToVkShaderStageFlags(RhiShaderStageFlags flags) noexcept {
+    VkShaderStageFlags vkFlags = 0;
+    if (HasFlag(flags, RhiShaderStageFlags::Vertex))   vkFlags |= VK_SHADER_STAGE_VERTEX_BIT;
+    if (HasFlag(flags, RhiShaderStageFlags::Fragment)) vkFlags |= VK_SHADER_STAGE_FRAGMENT_BIT;
+    if (HasFlag(flags, RhiShaderStageFlags::Compute))  vkFlags |= VK_SHADER_STAGE_COMPUTE_BIT;
+    return vkFlags;
+}
+
+constexpr usize BytesPerPixel(RhiFormat format) noexcept {
+    switch (format) {
+        case RhiFormat::BGRA8_SRGB:
+        case RhiFormat::RGBA8_SRGB:
+        case RhiFormat::RGBA8_UNORM:
+        case RhiFormat::D32_FLOAT:
+        case RhiFormat::D24_UNORM_S8_UINT:
+            return 4;
+        case RhiFormat::R32G32_FLOAT:
+            return 8;
+        case RhiFormat::R32G32B32_FLOAT:
+            return 12;
+        case RhiFormat::R32G32B32A32_FLOAT:
+            return 16;
+        case RhiFormat::Unknown:
+            return 0;
+    }
+    return 0;
+}
+
+constexpr bool IsValidPushConstantRange(RhiShaderStageFlags stages, u32 offset, u32 size) noexcept {
+    if (stages == RhiShaderStageFlags::None || size == 0U) {
+        return false;
+    }
+    if ((offset % kPushConstantAlignmentBytes) != 0U || (size % kPushConstantAlignmentBytes) != 0U) {
+        return false;
+    }
+    if (offset > kMaxPushConstantSizeBytes || size > (kMaxPushConstantSizeBytes - offset)) {
+        return false;
+    }
+    return true;
+}
+
 } // namespace ixion::rhi::vk

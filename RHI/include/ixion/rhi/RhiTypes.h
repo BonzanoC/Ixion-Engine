@@ -3,6 +3,7 @@
 #include "ixion/core/Types.h"
 #include "ixion/platform/PlatformTypes.h"
 
+#include <array>
 #include <span>
 
 namespace ixion {
@@ -89,6 +90,41 @@ enum class RhiShaderStage : u8 {
     Compute
 };
 
+enum class RhiShaderStageFlags : u32 {
+    None     = 0,
+    Vertex   = 1U << 0,
+    Fragment = 1U << 1,
+    Compute  = 1U << 2
+};
+
+constexpr RhiShaderStageFlags operator|(RhiShaderStageFlags a, RhiShaderStageFlags b) noexcept {
+    return static_cast<RhiShaderStageFlags>(static_cast<u32>(a) | static_cast<u32>(b));
+}
+
+constexpr RhiShaderStageFlags operator&(RhiShaderStageFlags a, RhiShaderStageFlags b) noexcept {
+    return static_cast<RhiShaderStageFlags>(static_cast<u32>(a) & static_cast<u32>(b));
+}
+
+constexpr bool HasFlag(RhiShaderStageFlags mask, RhiShaderStageFlags flag) noexcept {
+    return (static_cast<u32>(mask) & static_cast<u32>(flag)) != 0U;
+}
+
+enum class RhiFilterMode : u8 {
+    Nearest = 0,
+    Linear
+};
+
+enum class RhiAddressMode : u8 {
+    Repeat = 0,
+    ClampToEdge
+};
+
+enum class RhiDescriptorType : u8 {
+    UniformBuffer = 0,
+    StorageBuffer,
+    CombinedImageSampler
+};
+
 enum class RhiPrimitiveTopology : u8 {
     TriangleList = 0,
     LineList
@@ -136,13 +172,28 @@ struct BufferTag {};
 struct TextureTag {};
 struct ShaderTag {};
 struct PipelineTag {};
+struct SamplerTag {};
+struct DescriptorSetLayoutTag {};
+struct DescriptorSetTag {};
 
-using RhiBufferHandle   = RhiHandle<BufferTag>;
-using RhiTextureHandle  = RhiHandle<TextureTag>;
-using RhiShaderHandle   = RhiHandle<ShaderTag>;
-using RhiPipelineHandle = RhiHandle<PipelineTag>;
+using RhiBufferHandle              = RhiHandle<BufferTag>;
+using RhiTextureHandle             = RhiHandle<TextureTag>;
+using RhiShaderHandle              = RhiHandle<ShaderTag>;
+using RhiPipelineHandle            = RhiHandle<PipelineTag>;
+using RhiSamplerHandle             = RhiHandle<SamplerTag>;
+using RhiDescriptorSetLayoutHandle = RhiHandle<DescriptorSetLayoutTag>;
+using RhiDescriptorSetHandle       = RhiHandle<DescriptorSetTag>;
 
 static_assert(sizeof(RhiBufferHandle) == 8 && alignof(RhiBufferHandle) == 4, "Unexpected RhiHandle layout");
+static_assert(sizeof(RhiSamplerHandle) == 8 && alignof(RhiSamplerHandle) == 4, "Unexpected RhiSamplerHandle layout");
+static_assert(sizeof(RhiDescriptorSetLayoutHandle) == 8 && alignof(RhiDescriptorSetLayoutHandle) == 4, "Unexpected RhiDescriptorSetLayoutHandle layout");
+static_assert(sizeof(RhiDescriptorSetHandle) == 8 && alignof(RhiDescriptorSetHandle) == 4, "Unexpected RhiDescriptorSetHandle layout");
+
+constexpr u32 kMaxDescriptorBindingsPerSet      = 16U;
+constexpr u32 kMaxDescriptorSetsPerPipeline     = 4U;
+constexpr u32 kMaxPushConstantRangesPerPipeline = 4U;
+constexpr u32 kMaxPushConstantSizeBytes         = 128U;
+constexpr u32 kPushConstantAlignmentBytes       = 4U;
 
 struct RhiDeviceDesc {
     RhiBackend  preferredBackend  = RhiBackend::Vulkan;
@@ -153,10 +204,12 @@ struct RhiDeviceDesc {
 
 struct RhiSwapchainDesc {
     NativeWindowHandle windowHandle{};
-    u32                width           = 1280;
-    u32                height          = 720;
-    RhiPresentMode     presentMode     = RhiPresentMode::Mailbox;
-    RhiFormat          preferredFormat = RhiFormat::BGRA8_SRGB;
+    u32                width                = 1280;
+    u32                height               = 720;
+    RhiPresentMode     presentMode          = RhiPresentMode::Mailbox;
+    RhiFormat          preferredFormat      = RhiFormat::BGRA8_SRGB;
+    bool               enableDepth          = false;
+    RhiFormat          preferredDepthFormat = RhiFormat::D32_FLOAT;
 };
 
 struct RhiBufferDesc {
@@ -173,6 +226,49 @@ struct RhiTextureDesc {
     RhiFormat       format    = RhiFormat::RGBA8_SRGB;
     RhiTextureUsage usage     = RhiTextureUsage::Sampled;
     const char*     debugName = nullptr;
+};
+
+struct RhiSamplerDesc {
+    RhiFilterMode  minFilter     = RhiFilterMode::Linear;
+    RhiFilterMode  magFilter     = RhiFilterMode::Linear;
+    RhiAddressMode addressU      = RhiAddressMode::Repeat;
+    RhiAddressMode addressV      = RhiAddressMode::Repeat;
+    RhiAddressMode addressW      = RhiAddressMode::Repeat;
+    f32            maxAnisotropy = 0.0f; // 0.0 = disabled
+    const char*    debugName     = nullptr;
+};
+
+struct RhiDescriptorBinding {
+    u32                 binding = 0;
+    RhiDescriptorType   type    = RhiDescriptorType::UniformBuffer;
+    u32                 count   = 1;
+    RhiShaderStageFlags stages  = RhiShaderStageFlags::None;
+};
+
+struct RhiDescriptorSetLayoutDesc {
+    std::array<RhiDescriptorBinding, kMaxDescriptorBindingsPerSet> bindings{};
+    u32         bindingCount = 0;
+    const char* debugName    = nullptr;
+};
+
+struct RhiDescriptorWrite {
+    RhiDescriptorSetHandle set{};
+    u32                    binding      = 0;
+    u32                    arrayElement = 0;
+    RhiDescriptorType      type         = RhiDescriptorType::UniformBuffer;
+
+    RhiBufferHandle        buffer{};
+    usize                  bufferOffset = 0;
+    usize                  bufferRange  = 0; // 0 = remaining buffer from bufferOffset
+
+    RhiTextureHandle       texture{};
+    RhiSamplerHandle       sampler{};
+};
+
+struct RhiPushConstantRange {
+    RhiShaderStageFlags stages = RhiShaderStageFlags::None;
+    u32                 offset = 0;
+    u32                 size   = 0;
 };
 
 struct RhiShaderDesc {
@@ -196,18 +292,20 @@ struct RhiVertexAttribute {
 };
 
 struct RhiGraphicsPipelineDesc {
-    RhiShaderHandle                     vertexShader{};
-    RhiShaderHandle                     fragmentShader{};
-    std::span<const RhiVertexBinding>   vertexBindings{};
-    std::span<const RhiVertexAttribute> vertexAttributes{};
-    RhiPrimitiveTopology                topology         = RhiPrimitiveTopology::TriangleList;
-    RhiCullMode                         cullMode         = RhiCullMode::Back;
-    RhiFrontFace                        frontFace        = RhiFrontFace::CounterClockwise;
-    RhiFormat                           colorFormat      = RhiFormat::BGRA8_SRGB;
-    RhiFormat                           depthFormat      = RhiFormat::Unknown;
-    bool                                depthTestEnable  = false;
-    bool                                depthWriteEnable = false;
-    const char*                         debugName        = nullptr;
+    RhiShaderHandle                               vertexShader{};
+    RhiShaderHandle                               fragmentShader{};
+    std::span<const RhiVertexBinding>             vertexBindings{};
+    std::span<const RhiVertexAttribute>           vertexAttributes{};
+    std::span<const RhiDescriptorSetLayoutHandle> descriptorSetLayouts{};
+    std::span<const RhiPushConstantRange>         pushConstantRanges{};
+    RhiPrimitiveTopology                          topology         = RhiPrimitiveTopology::TriangleList;
+    RhiCullMode                                   cullMode         = RhiCullMode::Back;
+    RhiFrontFace                                  frontFace        = RhiFrontFace::CounterClockwise;
+    RhiFormat                                     colorFormat      = RhiFormat::BGRA8_SRGB;
+    RhiFormat                                     depthFormat      = RhiFormat::Unknown;
+    bool                                          depthTestEnable  = false;
+    bool                                          depthWriteEnable = false;
+    const char*                                   debugName        = nullptr;
 };
 
 struct RhiClearColor {
@@ -235,23 +333,40 @@ struct RhiRect2D {
 
 class IRhiSwapchain;
 
+struct RhiDepthAttachmentDesc {
+    bool       enableDepth  = false;
+    RhiLoadOp  depthLoadOp  = RhiLoadOp::Clear;
+    RhiStoreOp depthStoreOp = RhiStoreOp::DontCare;
+    f32        clearDepth   = 1.0f;
+};
+
 struct RhiRenderPassBeginDesc {
-    IRhiSwapchain* swapchain           = nullptr;
-    u32            swapchainImageIndex = 0;
-    RhiLoadOp      colorLoadOp         = RhiLoadOp::Clear;
-    RhiStoreOp     colorStoreOp        = RhiStoreOp::Store;
-    RhiClearColor  clearColor{};
+    IRhiSwapchain*         swapchain           = nullptr;
+    u32                    swapchainImageIndex = 0;
+    RhiLoadOp              colorLoadOp         = RhiLoadOp::Clear;
+    RhiStoreOp             colorStoreOp        = RhiStoreOp::Store;
+    RhiClearColor          clearColor{};
+    RhiDepthAttachmentDesc depth{};
 };
 
 struct RhiResourceStats {
-    u32   liveBuffers       = 0;
-    u32   liveTextures      = 0;
-    u32   liveShaders       = 0;
-    u32   livePipelines     = 0;
-    usize allocatedGpuBytes = 0;
+    u32   liveBuffers           = 0;
+    u32   liveTextures          = 0;
+    u32   liveShaders           = 0;
+    u32   livePipelines         = 0;
+    u32   liveSamplers          = 0;
+    u32   liveDescriptorLayouts = 0;
+    u32   liveDescriptorSets    = 0;
+    usize allocatedGpuBytes     = 0;
 
     bool HasLeaks() const noexcept {
-        return liveBuffers != 0 || liveTextures != 0 || liveShaders != 0 || livePipelines != 0;
+        return liveBuffers != 0 ||
+               liveTextures != 0 ||
+               liveShaders != 0 ||
+               livePipelines != 0 ||
+               liveSamplers != 0 ||
+               liveDescriptorLayouts != 0 ||
+               liveDescriptorSets != 0;
     }
 };
 

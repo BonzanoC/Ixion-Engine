@@ -35,6 +35,14 @@ public:
     void SetScissor(const RhiRect2D& scissor) noexcept override;
 
     void BindPipeline(RhiPipelineHandle pipeline) noexcept override;
+    bool BindDescriptorSet(u32 setIndex,
+                           RhiPipelineHandle pipeline,
+                           RhiDescriptorSetHandle set) noexcept override;
+    bool PushConstants(RhiPipelineHandle pipeline,
+                       RhiShaderStageFlags stages,
+                       u32 offset,
+                       u32 size,
+                       const void* data) noexcept override;
     void BindVertexBuffer(u32 binding, RhiBufferHandle buffer, usize offsetBytes) noexcept override;
     void BindIndexBuffer(RhiBufferHandle buffer, usize offsetBytes, bool useU16) noexcept override;
 
