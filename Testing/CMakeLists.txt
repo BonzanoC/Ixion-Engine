@@ -78,6 +78,51 @@ target_link_libraries(IxionRhiNullTests PRIVATE
 )
 add_test(NAME IxionRhiNullTests COMMAND IxionRhiNullTests)
 
+add_executable(IxionRenderGraphTests
+    Unit/RenderGraphTests.cpp
+)
+target_link_libraries(IxionRenderGraphTests PRIVATE
+    Ixion::Render
+    IxionBuildOptions
+)
+add_test(NAME IxionRenderGraphTests COMMAND IxionRenderGraphTests)
+
+add_executable(IxionLightTests
+    Unit/LightTests.cpp
+)
+target_link_libraries(IxionLightTests PRIVATE
+    Ixion::Render
+    IxionBuildOptions
+)
+add_test(NAME IxionLightTests COMMAND IxionLightTests)
+
+add_executable(IxionBindlessMaterialTests
+    Unit/BindlessMaterialTests.cpp
+)
+target_link_libraries(IxionBindlessMaterialTests PRIVATE
+    Ixion::Render
+    IxionBuildOptions
+)
+add_test(NAME IxionBindlessMaterialTests COMMAND IxionBindlessMaterialTests)
+
+add_executable(IxionShadowPostTests
+    Unit/ShadowPostTests.cpp
+)
+target_link_libraries(IxionShadowPostTests PRIVATE
+    Ixion::Render
+    IxionBuildOptions
+)
+add_test(NAME IxionShadowPostTests COMMAND IxionShadowPostTests)
+
+add_executable(IxionForwardPlusRendererTests
+    Unit/ForwardPlusRendererTests.cpp
+)
+target_link_libraries(IxionForwardPlusRendererTests PRIVATE
+    Ixion::Render
+    IxionBuildOptions
+)
+add_test(NAME IxionForwardPlusRendererTests COMMAND IxionForwardPlusRendererTests)
+
 add_executable(IxionRhiVulkanSandbox
     Manual/RhiVulkanSandbox.cpp
 )
@@ -101,6 +146,9 @@ if (IXION_ENABLE_VULKAN AND NOT IXION_HEADLESS_ONLY)
     set(IXION_DESC_FRAG_SPV "${IXION_TEST_SHADER_OUT_DIR}/rhi_desc_test.frag.spv")
     set(IXION_PBR_VERT_SPV  "${IXION_TEST_SHADER_OUT_DIR}/pbr_mesh.vert.spv")
     set(IXION_PBR_FRAG_SPV  "${IXION_TEST_SHADER_OUT_DIR}/pbr_mesh.frag.spv")
+    set(IXION_COMP_TEST_SPV "${IXION_TEST_SHADER_OUT_DIR}/rhi_compute_test.comp.spv")
+    set(IXION_BINDLESS_VERT_SPV "${IXION_TEST_SHADER_OUT_DIR}/rhi_bindless_test.vert.spv")
+    set(IXION_BINDLESS_FRAG_SPV "${IXION_TEST_SHADER_OUT_DIR}/rhi_bindless_test.frag.spv")
 
     add_custom_command(
         OUTPUT "${IXION_TEST_VERT_SPV}"
@@ -144,6 +192,27 @@ if (IXION_ENABLE_VULKAN AND NOT IXION_HEADLESS_ONLY)
         COMMENT "Compiling pbr_mesh.frag to SPIR-V 1.6 (vulkan1.3)"
     )
 
+    add_custom_command(
+        OUTPUT "${IXION_COMP_TEST_SPV}"
+        COMMAND "${IXION_GLSLC_EXECUTABLE}" --target-env=vulkan1.3 "${CMAKE_CURRENT_SOURCE_DIR}/Shaders/rhi_compute_test.comp" -o "${IXION_COMP_TEST_SPV}"
+        DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/Shaders/rhi_compute_test.comp"
+        COMMENT "Compiling rhi_compute_test.comp to SPIR-V 1.6 (vulkan1.3)"
+    )
+
+    add_custom_command(
+        OUTPUT "${IXION_BINDLESS_VERT_SPV}"
+        COMMAND "${IXION_GLSLC_EXECUTABLE}" --target-env=vulkan1.3 "${CMAKE_CURRENT_SOURCE_DIR}/Shaders/rhi_bindless_test.vert" -o "${IXION_BINDLESS_VERT_SPV}"
+        DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/Shaders/rhi_bindless_test.vert"
+        COMMENT "Compiling rhi_bindless_test.vert to SPIR-V 1.6 (vulkan1.3)"
+    )
+
+    add_custom_command(
+        OUTPUT "${IXION_BINDLESS_FRAG_SPV}"
+        COMMAND "${IXION_GLSLC_EXECUTABLE}" --target-env=vulkan1.3 "${CMAKE_CURRENT_SOURCE_DIR}/Shaders/rhi_bindless_test.frag" -o "${IXION_BINDLESS_FRAG_SPV}"
+        DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/Shaders/rhi_bindless_test.frag"
+        COMMENT "Compiling rhi_bindless_test.frag to SPIR-V 1.6 (vulkan1.3)"
+    )
+
     add_custom_target(IxionTestShaders
         DEPENDS
             "${IXION_TEST_VERT_SPV}"
@@ -152,6 +221,9 @@ if (IXION_ENABLE_VULKAN AND NOT IXION_HEADLESS_ONLY)
             "${IXION_DESC_FRAG_SPV}"
             "${IXION_PBR_VERT_SPV}"
             "${IXION_PBR_FRAG_SPV}"
+            "${IXION_COMP_TEST_SPV}"
+            "${IXION_BINDLESS_VERT_SPV}"
+            "${IXION_BINDLESS_FRAG_SPV}"
     )
 
     add_executable(IxionRhiVulkanTests
@@ -160,6 +232,7 @@ if (IXION_ENABLE_VULKAN AND NOT IXION_HEADLESS_ONLY)
     add_dependencies(IxionRhiVulkanTests IxionTestShaders)
     target_link_libraries(IxionRhiVulkanTests PRIVATE
         Ixion::Engine
+        Ixion::Render
         Ixion::RHI
         IxionBuildOptions
     )
@@ -167,6 +240,58 @@ if (IXION_ENABLE_VULKAN AND NOT IXION_HEADLESS_ONLY)
         IXION_TEST_SHADER_DIR="${IXION_TEST_SHADER_OUT_DIR}"
     )
     add_test(NAME IxionRhiVulkanTests COMMAND IxionRhiVulkanTests)
+
+    add_executable(IxionClusteredLightTests
+        Unit/ClusteredLightTests.cpp
+    )
+    add_dependencies(IxionClusteredLightTests IxionRenderShaders)
+    target_link_libraries(IxionClusteredLightTests PRIVATE
+        Ixion::Render
+        IxionBuildOptions
+    )
+    target_compile_definitions(IxionClusteredLightTests PRIVATE
+        IXION_RENDER_SHADER_DIR="${IXION_RENDER_SHADER_OUT_DIR}"
+    )
+    add_test(NAME IxionClusteredLightTests COMMAND IxionClusteredLightTests)
+
+    add_executable(IxionIblTests
+        Unit/IblTests.cpp
+    )
+    add_dependencies(IxionIblTests IxionRenderShaders)
+    target_link_libraries(IxionIblTests PRIVATE
+        Ixion::Render
+        IxionBuildOptions
+    )
+    target_compile_definitions(IxionIblTests PRIVATE
+        IXION_RENDER_SHADER_DIR="${IXION_RENDER_SHADER_OUT_DIR}"
+    )
+    add_test(NAME IxionIblTests COMMAND IxionIblTests)
+
+    add_executable(IxionShadowPostVulkanTests
+        Unit/ShadowPostVulkanTests.cpp
+    )
+    add_dependencies(IxionShadowPostVulkanTests IxionRenderShaders)
+    target_link_libraries(IxionShadowPostVulkanTests PRIVATE
+        Ixion::Render
+        IxionBuildOptions
+    )
+    target_compile_definitions(IxionShadowPostVulkanTests PRIVATE
+        IXION_RENDER_SHADER_DIR="${IXION_RENDER_SHADER_OUT_DIR}"
+    )
+    add_test(NAME IxionShadowPostVulkanTests COMMAND IxionShadowPostVulkanTests)
+
+    add_executable(IxionForwardPlusSandbox
+        Manual/ForwardPlusSandbox.cpp
+    )
+    add_dependencies(IxionForwardPlusSandbox IxionRenderShaders)
+    target_link_libraries(IxionForwardPlusSandbox PRIVATE
+        Ixion::Render
+        Ixion::Platform
+        IxionBuildOptions
+    )
+    target_compile_definitions(IxionForwardPlusSandbox PRIVATE
+        IXION_RENDER_SHADER_DIR="${IXION_RENDER_SHADER_OUT_DIR}"
+    )
 endif()
 
 if (IXION_ENABLE_SHADER_COMPILER AND NOT IXION_HEADLESS_ONLY)

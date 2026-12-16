@@ -2,6 +2,7 @@
 #include "ixion/engine/Camera.h"
 #include "ixion/engine/Material.h"
 #include "ixion/engine/MeshData.h"
+#include "ixion/render/RenderGraph.h"
 #include "ixion/rhi/IRhiDevice.h"
 
 #include <array>
@@ -823,6 +824,853 @@ void TestPbrPipelineAndMaterialBindings(IRhiDevice& device) {
     IX_TEST_CHECK(stats.allocatedGpuBytes == 0);
 }
 
+void TestComputeBarriersTransfersReadbackAndTimestamps(IRhiDevice& device) {
+    struct ComputePushConstants {
+        u32 elementCount = 0;
+        u32 factor       = 0;
+        u32 offset       = 0;
+        u32 imageWidth   = 0;
+    };
+
+    constexpr u32   kElementCount = 256U;
+    constexpr u32   kImageDim     = 16U; // 16 * 16 == 256
+    constexpr u32   kFactor       = 3U;
+    constexpr u32   kOffset       = 7U;
+    constexpr usize kBufferBytes  = static_cast<usize>(kElementCount) * sizeof(u32);
+
+    std::vector<u32> inData(kElementCount, 0U);
+    for (u32 i = 0; i < kElementCount; ++i) {
+        inData[i] = i + 1U;
+    }
+
+    const RhiBufferHandle inBuf = device.CreateBuffer(RhiBufferDesc{
+        kBufferBytes, RhiBufferUsage::Storage | RhiBufferUsage::TransferDst, RhiMemoryUsage::GpuOnly, "CompInSSBO"
+    });
+    const RhiBufferHandle outBuf = device.CreateBuffer(RhiBufferDesc{
+        kBufferBytes, RhiBufferUsage::Storage | RhiBufferUsage::TransferSrc, RhiMemoryUsage::GpuOnly, "CompOutSSBO"
+    });
+    const RhiBufferHandle counterBuf = device.CreateBuffer(RhiBufferDesc{
+        sizeof(u32), RhiBufferUsage::Storage | RhiBufferUsage::TransferSrc | RhiBufferUsage::TransferDst,
+        RhiMemoryUsage::GpuOnly, "CompCounterSSBO"
+    });
+    const RhiBufferHandle readbackOut = device.CreateBuffer(RhiBufferDesc{
+        kBufferBytes, RhiBufferUsage::TransferDst, RhiMemoryUsage::GpuToCpu, "CompReadbackOut"
+    });
+    const RhiBufferHandle readbackCounter = device.CreateBuffer(RhiBufferDesc{
+        sizeof(u32), RhiBufferUsage::TransferDst, RhiMemoryUsage::GpuToCpu, "CompReadbackCounter"
+    });
+    const RhiTextureHandle storageImg = device.CreateTexture(RhiTextureDesc{
+        kImageDim, kImageDim, 1, RhiFormat::RGBA16_FLOAT,
+        RhiTextureUsage::Storage | RhiTextureUsage::Sampled, "CompStorageImg"
+    });
+
+    IX_TEST_CHECK(inBuf.IsValid() && outBuf.IsValid() && counterBuf.IsValid());
+    IX_TEST_CHECK(readbackOut.IsValid() && readbackCounter.IsValid() && storageImg.IsValid());
+    IX_TEST_CHECK(device.UploadBufferData(inBuf, inData.data(), kBufferBytes, 0));
+
+    // Readback rejection on GpuOnly buffer
+    std::array<u32, 4> dummyOut{};
+    IX_TEST_CHECK(!device.ReadbackBufferData(outBuf, dummyOut.data(), sizeof(dummyOut), 0));
+    IX_TEST_CHECK(!device.ReadbackBufferData(readbackOut, nullptr, sizeof(dummyOut), 0));
+    IX_TEST_CHECK(!device.ReadbackBufferData(readbackOut, dummyOut.data(), 0, 0));
+
+    // Compute Descriptor Set Layout & Set
+    RhiDescriptorSetLayoutDesc compLayoutDesc{};
+    compLayoutDesc.bindingCount = 4;
+    compLayoutDesc.bindings[0]  = RhiDescriptorBinding{0, RhiDescriptorType::StorageBuffer, 1, RhiShaderStageFlags::Compute};
+    compLayoutDesc.bindings[1]  = RhiDescriptorBinding{1, RhiDescriptorType::StorageBuffer, 1, RhiShaderStageFlags::Compute};
+    compLayoutDesc.bindings[2]  = RhiDescriptorBinding{2, RhiDescriptorType::StorageBuffer, 1, RhiShaderStageFlags::Compute};
+    compLayoutDesc.bindings[3]  = RhiDescriptorBinding{3, RhiDescriptorType::StorageImage, 1, RhiShaderStageFlags::Compute};
+    compLayoutDesc.debugName    = "CompTestLayout";
+    const RhiDescriptorSetLayoutHandle compLayout = device.CreateDescriptorSetLayout(compLayoutDesc);
+    const RhiDescriptorSetHandle       compSet    = device.CreateDescriptorSet(compLayout);
+    IX_TEST_CHECK(compLayout.IsValid() && compSet.IsValid());
+
+    {
+        RhiDescriptorWrite w0{};
+        w0.set = compSet; w0.binding = 0; w0.type = RhiDescriptorType::StorageBuffer; w0.buffer = inBuf;
+        IX_TEST_CHECK(device.UpdateDescriptorSet(w0));
+
+        RhiDescriptorWrite w1{};
+        w1.set = compSet; w1.binding = 1; w1.type = RhiDescriptorType::StorageBuffer; w1.buffer = outBuf;
+        IX_TEST_CHECK(device.UpdateDescriptorSet(w1));
+
+        RhiDescriptorWrite w2{};
+        w2.set = compSet; w2.binding = 2; w2.type = RhiDescriptorType::StorageBuffer; w2.buffer = counterBuf;
+        IX_TEST_CHECK(device.UpdateDescriptorSet(w2));
+
+        RhiDescriptorWrite w3{};
+        w3.set = compSet; w3.binding = 3; w3.type = RhiDescriptorType::StorageImage; w3.texture = storageImg;
+        IX_TEST_CHECK(device.UpdateDescriptorSet(w3));
+    }
+
+    // Load SPIR-V 1.6 compute shader and create Compute pipeline
+    std::vector<u32> compSpirv{};
+    const std::string shaderDir = IXION_TEST_SHADER_DIR;
+    IX_TEST_CHECK(LoadSpirvFile(shaderDir + "/rhi_compute_test.comp.spv", compSpirv));
+    const RhiShaderHandle cs = device.CreateShader(RhiShaderDesc{RhiShaderStage::Compute, compSpirv, "main", "CompTestCS"});
+    IX_TEST_CHECK(cs.IsValid());
+
+    const std::array<RhiDescriptorSetLayoutHandle, 1> layouts{compLayout};
+    const std::array<RhiPushConstantRange, 1> pushRanges{{
+        {RhiShaderStageFlags::Compute, 0, static_cast<u32>(sizeof(ComputePushConstants))}
+    }};
+    RhiComputePipelineDesc compPipeDesc{};
+    compPipeDesc.computeShader        = cs;
+    compPipeDesc.descriptorSetLayouts = layouts;
+    compPipeDesc.pushConstantRanges   = pushRanges;
+    compPipeDesc.debugName            = "CompTestPipeline";
+    const RhiPipelineHandle compPipe  = device.CreateComputePipeline(compPipeDesc);
+    IX_TEST_CHECK(compPipe.IsValid());
+
+    // Timestamp QueryPool
+    const bool hasTimestamps = device.GetGpuCapabilities().supportsTimestampQueries;
+    RhiQueryPoolHandle queryPool{};
+    if (hasTimestamps) {
+        IX_TEST_CHECK(!device.CreateTimestampQueryPool(RhiQueryPoolDesc{0, "BadPool"}).IsValid());
+        queryPool = device.CreateTimestampQueryPool(RhiQueryPoolDesc{4, "CompTimestamps"});
+        IX_TEST_CHECK(queryPool.IsValid());
+        IX_TEST_CHECK(device.GetResourceStats().liveQueryPools == 1U);
+    }
+
+    // Record compute + transfers + barriers + timestamps
+    IRhiCommandList* cmd = device.BeginCommandList();
+    IX_TEST_CHECK(cmd != nullptr);
+
+    // Rejections before binding compute pipeline
+    IX_TEST_CHECK(!cmd->Dispatch(1, 1, 1));
+    IX_TEST_CHECK(!cmd->BindDescriptorSet(0, compPipe, compSet)); // Graphics bind must reject Compute pipeline
+
+    if (hasTimestamps) {
+        IX_TEST_CHECK(cmd->ResetQueryPool(queryPool, 0, 4));
+        IX_TEST_CHECK(cmd->WriteTimestamp(queryPool, 0, RhiPipelineStageFlags::TopOfPipe));
+        // Multi-bit stage must be rejected cleanly (avoids VUID-vkCmdWriteTimestamp-pipelineStage-04074)
+        IX_TEST_CHECK(!cmd->WriteTimestamp(queryPool, 1, RhiPipelineStageFlags::TopOfPipe | RhiPipelineStageFlags::BottomOfPipe));
+    }
+
+    IX_TEST_CHECK(cmd->FillBuffer(counterBuf, 0, sizeof(u32), 0U));
+    IX_TEST_CHECK(!cmd->FillBuffer(counterBuf, 2, sizeof(u32), 0U)); // Misaligned
+
+    RhiTextureBarrier imgToGeneral{};
+    imgToGeneral.texture   = storageImg;
+    imgToGeneral.oldLayout = RhiTextureLayout::Undefined;
+    imgToGeneral.newLayout = RhiTextureLayout::General;
+    imgToGeneral.srcStage  = RhiPipelineStageFlags::TopOfPipe;
+    imgToGeneral.srcAccess = RhiAccessFlags::None;
+    imgToGeneral.dstStage  = RhiPipelineStageFlags::ComputeShader;
+    imgToGeneral.dstAccess = RhiAccessFlags::ShaderWrite;
+    IX_TEST_CHECK(cmd->TextureBarrier(std::array<RhiTextureBarrier, 1>{imgToGeneral}));
+
+    RhiBufferBarrier counterToCompute{};
+    counterToCompute.buffer    = counterBuf;
+    counterToCompute.srcStage  = RhiPipelineStageFlags::Transfer;
+    counterToCompute.srcAccess = RhiAccessFlags::TransferWrite;
+    counterToCompute.dstStage  = RhiPipelineStageFlags::ComputeShader;
+    counterToCompute.dstAccess = RhiAccessFlags::ShaderRead | RhiAccessFlags::ShaderWrite;
+    IX_TEST_CHECK(cmd->BufferBarrier(std::array<RhiBufferBarrier, 1>{counterToCompute}));
+
+    IX_TEST_CHECK(cmd->BindComputePipeline(compPipe));
+    IX_TEST_CHECK(cmd->BindComputeDescriptorSet(0, compPipe, compSet));
+    const ComputePushConstants push{kElementCount, kFactor, kOffset, kImageDim};
+    IX_TEST_CHECK(cmd->PushConstants(compPipe, RhiShaderStageFlags::Compute, 0, sizeof(push), &push));
+    IX_TEST_CHECK(!cmd->Dispatch(0, 1, 1));
+    IX_TEST_CHECK(cmd->Dispatch(kElementCount / 64U, 1, 1));
+
+    std::array<RhiBufferBarrier, 2> computeToTransfer{};
+    computeToTransfer[0].buffer    = outBuf;
+    computeToTransfer[0].srcStage  = RhiPipelineStageFlags::ComputeShader;
+    computeToTransfer[0].srcAccess = RhiAccessFlags::ShaderWrite;
+    computeToTransfer[0].dstStage  = RhiPipelineStageFlags::Transfer;
+    computeToTransfer[0].dstAccess = RhiAccessFlags::TransferRead;
+    computeToTransfer[1].buffer    = counterBuf;
+    computeToTransfer[1].srcStage  = RhiPipelineStageFlags::ComputeShader;
+    computeToTransfer[1].srcAccess = RhiAccessFlags::ShaderWrite;
+    computeToTransfer[1].dstStage  = RhiPipelineStageFlags::Transfer;
+    computeToTransfer[1].dstAccess = RhiAccessFlags::TransferRead;
+    IX_TEST_CHECK(cmd->BufferBarrier(computeToTransfer));
+
+    IX_TEST_CHECK(cmd->CopyBuffer(outBuf, 0, readbackOut, 0, kBufferBytes));
+    IX_TEST_CHECK(cmd->CopyBuffer(counterBuf, 0, readbackCounter, 0, sizeof(u32)));
+
+    std::array<RhiBufferBarrier, 2> transferToHost{};
+    transferToHost[0].buffer    = readbackOut;
+    transferToHost[0].srcStage  = RhiPipelineStageFlags::Transfer;
+    transferToHost[0].srcAccess = RhiAccessFlags::TransferWrite;
+    transferToHost[0].dstStage  = RhiPipelineStageFlags::Host;
+    transferToHost[0].dstAccess = RhiAccessFlags::HostRead;
+    transferToHost[1].buffer    = readbackCounter;
+    transferToHost[1].srcStage  = RhiPipelineStageFlags::Transfer;
+    transferToHost[1].srcAccess = RhiAccessFlags::TransferWrite;
+    transferToHost[1].dstStage  = RhiPipelineStageFlags::Host;
+    transferToHost[1].dstAccess = RhiAccessFlags::HostRead;
+    IX_TEST_CHECK(cmd->BufferBarrier(transferToHost));
+
+    if (hasTimestamps) {
+        IX_TEST_CHECK(cmd->WriteTimestamp(queryPool, 1, RhiPipelineStageFlags::BottomOfPipe));
+    }
+
+    IX_TEST_CHECK(cmd->End());
+    IX_TEST_CHECK(device.SubmitCommandList(cmd, nullptr, 0));
+    device.WaitIdle();
+
+    // Verify exact bit-for-bit GPU compute output & atomic counter via ReadbackBufferData
+    std::vector<u32> outHost(kElementCount, 0U);
+    u32              counterHost = 0U;
+    IX_TEST_CHECK(device.ReadbackBufferData(readbackOut, outHost.data(), kBufferBytes, 0));
+    IX_TEST_CHECK(device.ReadbackBufferData(readbackCounter, &counterHost, sizeof(u32), 0));
+    IX_TEST_CHECK(counterHost == kElementCount);
+
+    bool allExactMatch = true;
+    for (u32 i = 0; i < kElementCount; ++i) {
+        const u32 expected = inData[i] * kFactor + kOffset;
+        if (outHost[i] != expected) {
+            allExactMatch = false;
+            break;
+        }
+    }
+    IX_TEST_CHECK(allExactMatch);
+
+    if (hasTimestamps) {
+        std::array<u64, 2> timestamps{};
+        IX_TEST_CHECK(device.ResolveTimestampQueries(queryPool, 0, 2, timestamps));
+        IX_TEST_CHECK(timestamps[1] >= timestamps[0]);
+        device.DestroyQueryPool(queryPool);
+        IX_TEST_CHECK(!device.ResolveTimestampQueries(queryPool, 0, 2, timestamps)); // Stale pool
+    }
+
+    device.DestroyPipeline(compPipe);
+    device.DestroyShader(cs);
+    device.DestroyDescriptorSet(compSet);
+    device.DestroyDescriptorSetLayout(compLayout);
+    device.DestroyTexture(storageImg);
+    device.DestroyBuffer(readbackCounter);
+    device.DestroyBuffer(readbackOut);
+    device.DestroyBuffer(counterBuf);
+    device.DestroyBuffer(outBuf);
+    device.DestroyBuffer(inBuf);
+
+    const RhiResourceStats stats = device.GetResourceStats();
+    IX_TEST_CHECK(!stats.HasLeaks());
+    IX_TEST_CHECK(stats.liveQueryPools == 0U);
+    IX_TEST_CHECK(stats.allocatedGpuBytes == 0U);
+}
+
+void TestOffscreenPassesDepthOnlyBindlessAndInvalidation(IRhiDevice& device) {
+    // 1. Multi-layer & Cubemap textures + parity rejections
+    RhiTextureDesc badCube{};
+    badCube.width       = 16;
+    badCube.height      = 8; // Non-square cubemap rejected
+    badCube.mipLevels   = 1;
+    badCube.format      = RhiFormat::RGBA16_FLOAT;
+    badCube.usage       = RhiTextureUsage::Sampled;
+    badCube.type        = RhiTextureType::TextureCube;
+    badCube.arrayLayers = 6;
+    IX_TEST_CHECK(!device.CreateTexture(badCube).IsValid());
+
+    RhiTextureDesc hdrColorDesc{};
+    hdrColorDesc.width     = 64;
+    hdrColorDesc.height    = 64;
+    hdrColorDesc.mipLevels = 3;
+    hdrColorDesc.format    = RhiFormat::RGBA16_FLOAT;
+    hdrColorDesc.usage     = RhiTextureUsage::ColorAttachment | RhiTextureUsage::Sampled;
+    hdrColorDesc.debugName = "OffscreenHDR";
+    const RhiTextureHandle hdrColor = device.CreateTexture(hdrColorDesc);
+
+    RhiTextureDesc csmDepthDesc{};
+    csmDepthDesc.width       = 64;
+    csmDepthDesc.height      = 64;
+    csmDepthDesc.mipLevels   = 1;
+    csmDepthDesc.format      = RhiFormat::D32_FLOAT;
+    csmDepthDesc.usage       = RhiTextureUsage::DepthStencil | RhiTextureUsage::Sampled;
+    csmDepthDesc.debugName   = "CsmDepthArray";
+    csmDepthDesc.type        = RhiTextureType::Texture2DArray;
+    csmDepthDesc.arrayLayers = 2;
+    const RhiTextureHandle csmDepth = device.CreateTexture(csmDepthDesc);
+
+    RhiTextureDesc cubeDesc{};
+    cubeDesc.width       = 16;
+    cubeDesc.height      = 16;
+    cubeDesc.mipLevels   = 3;
+    cubeDesc.format      = RhiFormat::RGBA16_FLOAT;
+    cubeDesc.usage       = RhiTextureUsage::Sampled | RhiTextureUsage::Storage;
+    cubeDesc.debugName   = "IblCube";
+    cubeDesc.type        = RhiTextureType::TextureCube;
+    cubeDesc.arrayLayers = 6;
+    const RhiTextureHandle iblCube = device.CreateTexture(cubeDesc);
+
+    const RhiTextureHandle texSlot0 = device.CreateTexture(RhiTextureDesc{
+        4, 4, 1, RhiFormat::RGBA8_SRGB, RhiTextureUsage::Sampled | RhiTextureUsage::TransferDst, "BindlessSlot0"
+    });
+    const RhiTextureHandle texSlot5 = device.CreateTexture(RhiTextureDesc{
+        4, 4, 1, RhiFormat::RGBA8_SRGB, RhiTextureUsage::Sampled | RhiTextureUsage::TransferDst, "BindlessSlot5"
+    });
+    IX_TEST_CHECK(hdrColor.IsValid() && csmDepth.IsValid() && iblCube.IsValid() && texSlot0.IsValid() && texSlot5.IsValid());
+
+    const std::array<u8, 4U * 4U * 4U> redPixels{
+        255, 40, 40, 255, 255, 40, 40, 255, 255, 40, 40, 255, 255, 40, 40, 255,
+        255, 40, 40, 255, 255, 40, 40, 255, 255, 40, 40, 255, 255, 40, 40, 255,
+        255, 40, 40, 255, 255, 40, 40, 255, 255, 40, 40, 255, 255, 40, 40, 255,
+        255, 40, 40, 255, 255, 40, 40, 255, 255, 40, 40, 255, 255, 40, 40, 255
+    };
+    const std::array<u8, 4U * 4U * 4U> greenPixels{
+        40, 255, 80, 255, 40, 255, 80, 255, 40, 255, 80, 255, 40, 255, 80, 255,
+        40, 255, 80, 255, 40, 255, 80, 255, 40, 255, 80, 255, 40, 255, 80, 255,
+        40, 255, 80, 255, 40, 255, 80, 255, 40, 255, 80, 255, 40, 255, 80, 255,
+        40, 255, 80, 255, 40, 255, 80, 255, 40, 255, 80, 255, 40, 255, 80, 255
+    };
+    IX_TEST_CHECK(device.UploadTextureData(texSlot0, redPixels.data(), redPixels.size(), 4, 4, RhiFormat::RGBA8_SRGB));
+    IX_TEST_CHECK(device.UploadTextureData(texSlot5, greenPixels.data(), greenPixels.size(), 4, 4, RhiFormat::RGBA8_SRGB));
+
+    // Shadow compare sampler + regular sampler
+    RhiSamplerDesc shadowSamplerDesc{};
+    shadowSamplerDesc.minFilter     = RhiFilterMode::Linear;
+    shadowSamplerDesc.magFilter     = RhiFilterMode::Linear;
+    shadowSamplerDesc.addressU      = RhiAddressMode::ClampToEdge;
+    shadowSamplerDesc.addressV      = RhiAddressMode::ClampToEdge;
+    shadowSamplerDesc.addressW      = RhiAddressMode::ClampToEdge;
+    shadowSamplerDesc.compareEnable = true;
+    shadowSamplerDesc.compareOp     = RhiCompareOp::LessOrEqual;
+    const RhiSamplerHandle shadowSampler = device.CreateSampler(shadowSamplerDesc);
+    const RhiSamplerHandle linearSampler = device.CreateSampler(RhiSamplerDesc{});
+    IX_TEST_CHECK(shadowSampler.IsValid() && linearSampler.IsValid());
+
+    // Validate cubemap StorageImage (VK_IMAGE_VIEW_TYPE_2D_ARRAY) and CSM depth CombinedImageSampler
+    RhiDescriptorSetLayoutDesc auxLayoutDesc{};
+    auxLayoutDesc.bindingCount = 2;
+    auxLayoutDesc.bindings[0]  = RhiDescriptorBinding{0, RhiDescriptorType::CombinedImageSampler, 1, RhiShaderStageFlags::Fragment};
+    auxLayoutDesc.bindings[1]  = RhiDescriptorBinding{1, RhiDescriptorType::StorageImage, 1, RhiShaderStageFlags::Compute};
+    const RhiDescriptorSetLayoutHandle auxLayout = device.CreateDescriptorSetLayout(auxLayoutDesc);
+    const RhiDescriptorSetHandle       auxSet    = device.CreateDescriptorSet(auxLayout);
+    IX_TEST_CHECK(auxLayout.IsValid() && auxSet.IsValid());
+
+    {
+        RhiDescriptorWrite wShadow{};
+        wShadow.set     = auxSet;
+        wShadow.binding = 0;
+        wShadow.type    = RhiDescriptorType::CombinedImageSampler;
+        wShadow.texture = csmDepth;
+        wShadow.sampler = shadowSampler;
+        IX_TEST_CHECK(device.UpdateDescriptorSet(wShadow));
+
+        RhiDescriptorWrite wCubeStorage{};
+        wCubeStorage.set             = auxSet;
+        wCubeStorage.binding         = 1;
+        wCubeStorage.type            = RhiDescriptorType::StorageImage;
+        wCubeStorage.texture         = iblCube;
+        wCubeStorage.mipLevel        = 1;
+        wCubeStorage.baseArrayLayer  = 0;
+        wCubeStorage.arrayLayerCount = 6;
+        IX_TEST_CHECK(device.UpdateDescriptorSet(wCubeStorage));
+    }
+
+    // 2. Bindless layout (rejection without updateAfterBindPool + valid layout with non-contiguous slots 0 & 5)
+    RhiDescriptorSetLayoutDesc badBindless{};
+    badBindless.bindingCount        = 1;
+    badBindless.updateAfterBindPool = false;
+    badBindless.bindings[0]         = RhiDescriptorBinding{
+        0, RhiDescriptorType::CombinedImageSampler, 16, RhiShaderStageFlags::Fragment,
+        RhiDescriptorBindingFlags::PartiallyBound | RhiDescriptorBindingFlags::UpdateAfterBind
+    };
+    IX_TEST_CHECK(!device.CreateDescriptorSetLayout(badBindless).IsValid());
+
+    const bool supportsBindless = device.GetGpuCapabilities().supportsBindless;
+    RhiDescriptorSetLayoutHandle bindlessLayout{};
+    RhiDescriptorSetHandle       bindlessSet{};
+    if (supportsBindless) {
+        RhiDescriptorSetLayoutDesc bindlessDesc = badBindless;
+        bindlessDesc.updateAfterBindPool        = true;
+        bindlessDesc.debugName                  = "BindlessTexLayout";
+        bindlessLayout                          = device.CreateDescriptorSetLayout(bindlessDesc);
+        IX_TEST_CHECK(bindlessLayout.IsValid());
+        bindlessSet = device.CreateDescriptorSet(bindlessLayout);
+        IX_TEST_CHECK(bindlessSet.IsValid());
+
+        RhiDescriptorWrite w0{};
+        w0.set          = bindlessSet;
+        w0.binding      = 0;
+        w0.arrayElement = 0;
+        w0.type         = RhiDescriptorType::CombinedImageSampler;
+        w0.texture      = texSlot0;
+        w0.sampler      = linearSampler;
+        IX_TEST_CHECK(device.UpdateDescriptorSet(w0));
+
+        RhiDescriptorWrite w5 = w0;
+        w5.arrayElement       = 5;
+        w5.texture            = texSlot5;
+        IX_TEST_CHECK(device.UpdateDescriptorSet(w5));
+    }
+
+    // 3. Depth-only pipeline (CSM) & Offscreen HDR Bindless pipeline
+    std::vector<u32> bindlessVertSpirv{};
+    std::vector<u32> bindlessFragSpirv{};
+    const std::string shaderDir = IXION_TEST_SHADER_DIR;
+    IX_TEST_CHECK(LoadSpirvFile(shaderDir + "/rhi_bindless_test.vert.spv", bindlessVertSpirv));
+    IX_TEST_CHECK(LoadSpirvFile(shaderDir + "/rhi_bindless_test.frag.spv", bindlessFragSpirv));
+
+    const RhiShaderHandle vs = device.CreateShader(RhiShaderDesc{RhiShaderStage::Vertex, bindlessVertSpirv, "main", "BindlessVS"});
+    const RhiShaderHandle fs = device.CreateShader(RhiShaderDesc{RhiShaderStage::Fragment, bindlessFragSpirv, "main", "BindlessFS"});
+    IX_TEST_CHECK(vs.IsValid() && fs.IsValid());
+
+    RhiGraphicsPipelineDesc depthOnlyDesc{};
+    depthOnlyDesc.vertexShader     = vs;
+    depthOnlyDesc.colorFormat      = RhiFormat::Unknown;
+    depthOnlyDesc.depthFormat      = RhiFormat::D32_FLOAT;
+    depthOnlyDesc.depthTestEnable  = true;
+    depthOnlyDesc.depthWriteEnable = true;
+    depthOnlyDesc.depthCompareOp   = RhiCompareOp::LessOrEqual;
+    depthOnlyDesc.depthBiasEnable  = true;
+    depthOnlyDesc.cullMode         = RhiCullMode::None;
+    depthOnlyDesc.debugName        = "CsmDepthOnlyPipe";
+    const RhiPipelineHandle depthOnlyPipe = device.CreateGraphicsPipeline(depthOnlyDesc);
+    IX_TEST_CHECK(depthOnlyPipe.IsValid());
+
+    RhiPipelineHandle hdrBindlessPipe{};
+    if (supportsBindless) {
+        const std::array<RhiDescriptorSetLayoutHandle, 1> bindlessLayouts{bindlessLayout};
+        const std::array<RhiPushConstantRange, 1> pushRanges{{
+            {RhiShaderStageFlags::Fragment, 0, sizeof(u32)}
+        }};
+        RhiGraphicsPipelineDesc hdrDesc{};
+        hdrDesc.vertexShader         = vs;
+        hdrDesc.fragmentShader       = fs;
+        hdrDesc.descriptorSetLayouts = bindlessLayouts;
+        hdrDesc.pushConstantRanges   = pushRanges;
+        hdrDesc.colorFormat          = RhiFormat::RGBA16_FLOAT;
+        hdrDesc.depthFormat          = RhiFormat::Unknown;
+        hdrDesc.cullMode             = RhiCullMode::None;
+        hdrDesc.debugName            = "HdrBindlessPipe";
+        hdrBindlessPipe              = device.CreateGraphicsPipeline(hdrDesc);
+        IX_TEST_CHECK(hdrBindlessPipe.IsValid());
+    }
+
+    // 4. Record Depth-Only pass (arrayLayer = 1 + SetDepthBias) + Offscreen HDR Bindless pass
+    IRhiCommandList* cmd = device.BeginCommandList();
+    IX_TEST_CHECK(cmd != nullptr);
+
+    // Cross-bind rejection: BindComputePipeline must reject graphics pipeline
+    IX_TEST_CHECK(!cmd->BindComputePipeline(depthOnlyPipe));
+
+    RhiTextureBarrier csmToDepth{};
+    csmToDepth.texture                    = csmDepth;
+    csmToDepth.oldLayout                  = RhiTextureLayout::Undefined;
+    csmToDepth.newLayout                  = RhiTextureLayout::DepthStencilAttachment;
+    csmToDepth.srcStage                   = RhiPipelineStageFlags::TopOfPipe;
+    csmToDepth.srcAccess                  = RhiAccessFlags::None;
+    csmToDepth.dstStage                   = RhiPipelineStageFlags::EarlyFragmentTests;
+    csmToDepth.dstAccess                  = RhiAccessFlags::DepthStencilAttachmentWrite;
+    csmToDepth.subresource.baseArrayLayer = 0;
+    csmToDepth.subresource.arrayLayerCount = kAllSubresources;
+    IX_TEST_CHECK(cmd->TextureBarrier(std::array<RhiTextureBarrier, 1>{csmToDepth}));
+
+    RhiRenderPassBeginDesc csmRp{};
+    csmRp.depthAttachment.texture    = csmDepth;
+    csmRp.depthAttachment.arrayLayer = 1;
+    csmRp.depthAttachment.loadOp     = RhiLoadOp::Clear;
+    csmRp.depthAttachment.storeOp    = RhiStoreOp::Store;
+    csmRp.depthAttachment.clearDepth = 1.0f;
+    csmRp.renderWidth                = 64;
+    csmRp.renderHeight               = 64;
+    cmd->BeginRenderPass(csmRp);
+    cmd->SetViewport(RhiViewport{0.0f, 0.0f, 64.0f, 64.0f, 0.0f, 1.0f});
+    cmd->SetScissor(RhiRect2D{0, 0, 64, 64});
+    cmd->SetDepthBias(1.25f, 0.0f, 1.75f);
+    cmd->BindPipeline(depthOnlyPipe);
+    cmd->Draw(3, 1, 0, 0);
+    cmd->EndRenderPass();
+
+    RhiTextureBarrier csmToReadOnly{};
+    csmToReadOnly.texture                    = csmDepth;
+    csmToReadOnly.oldLayout                  = RhiTextureLayout::DepthStencilAttachment;
+    csmToReadOnly.newLayout                  = RhiTextureLayout::DepthStencilReadOnly;
+    csmToReadOnly.srcStage                   = RhiPipelineStageFlags::LateFragmentTests;
+    csmToReadOnly.srcAccess                  = RhiAccessFlags::DepthStencilAttachmentWrite;
+    csmToReadOnly.dstStage                   = RhiPipelineStageFlags::FragmentShader;
+    csmToReadOnly.dstAccess                  = RhiAccessFlags::ShaderRead;
+    csmToReadOnly.subresource.baseArrayLayer = 1;
+    csmToReadOnly.subresource.arrayLayerCount = 1;
+    IX_TEST_CHECK(cmd->TextureBarrier(std::array<RhiTextureBarrier, 1>{csmToReadOnly}));
+
+    if (supportsBindless) {
+        RhiRenderPassBeginDesc hdrRp{};
+        hdrRp.colorAttachmentCount        = 1;
+        hdrRp.colorAttachments[0].texture = hdrColor;
+        hdrRp.colorAttachments[0].mipLevel = 0;
+        hdrRp.colorAttachments[0].loadOp  = RhiLoadOp::Clear;
+        hdrRp.colorAttachments[0].storeOp = RhiStoreOp::Store;
+        hdrRp.renderWidth                 = 64;
+        hdrRp.renderHeight                = 64;
+        cmd->BeginRenderPass(hdrRp);
+        cmd->SetViewport(RhiViewport{0.0f, 0.0f, 64.0f, 64.0f, 0.0f, 1.0f});
+        cmd->SetScissor(RhiRect2D{0, 0, 64, 64});
+        cmd->BindPipeline(hdrBindlessPipe);
+        IX_TEST_CHECK(cmd->BindDescriptorSet(0, hdrBindlessPipe, bindlessSet));
+        const u32 texIdx5 = 5U;
+        IX_TEST_CHECK(cmd->PushConstants(hdrBindlessPipe, RhiShaderStageFlags::Fragment, 0, sizeof(u32), &texIdx5));
+        cmd->Draw(3, 1, 0, 0);
+        cmd->EndRenderPass();
+
+        RhiTextureBarrier hdrToSampled{};
+        hdrToSampled.texture                  = hdrColor;
+        hdrToSampled.oldLayout                = RhiTextureLayout::ColorAttachment;
+        hdrToSampled.newLayout                = RhiTextureLayout::ShaderReadOnly;
+        hdrToSampled.srcStage                 = RhiPipelineStageFlags::ColorAttachmentOutput;
+        hdrToSampled.srcAccess                = RhiAccessFlags::ColorAttachmentWrite;
+        hdrToSampled.dstStage                 = RhiPipelineStageFlags::FragmentShader;
+        hdrToSampled.dstAccess                = RhiAccessFlags::ShaderRead;
+        hdrToSampled.subresource.baseMipLevel = 0;
+        hdrToSampled.subresource.mipLevelCount = 1;
+        IX_TEST_CHECK(cmd->TextureBarrier(std::array<RhiTextureBarrier, 1>{hdrToSampled}));
+    }
+
+    IX_TEST_CHECK(cmd->End());
+    IX_TEST_CHECK(device.SubmitCommandList(cmd, nullptr, 0));
+    device.WaitIdle();
+
+    // 5. Destroy offscreen textures first to explicitly verify cached VkFramebuffer invalidation
+    device.DestroyTexture(hdrColor);
+    device.DestroyTexture(csmDepth);
+    device.DestroyTexture(iblCube);
+    device.DestroyTexture(texSlot5);
+    device.DestroyTexture(texSlot0);
+
+    if (supportsBindless) {
+        device.DestroyPipeline(hdrBindlessPipe);
+        device.DestroyDescriptorSet(bindlessSet);
+        device.DestroyDescriptorSetLayout(bindlessLayout);
+    }
+    device.DestroyPipeline(depthOnlyPipe);
+    device.DestroyShader(fs);
+    device.DestroyShader(vs);
+    device.DestroyDescriptorSet(auxSet);
+    device.DestroyDescriptorSetLayout(auxLayout);
+    device.DestroySampler(linearSampler);
+    device.DestroySampler(shadowSampler);
+
+    const RhiResourceStats finalStats = device.GetResourceStats();
+    IX_TEST_CHECK(finalStats.liveBuffers == 0U);
+    IX_TEST_CHECK(finalStats.liveTextures == 0U);
+    IX_TEST_CHECK(finalStats.liveShaders == 0U);
+    IX_TEST_CHECK(finalStats.livePipelines == 0U);
+    IX_TEST_CHECK(finalStats.liveSamplers == 0U);
+    IX_TEST_CHECK(finalStats.liveDescriptorLayouts == 0U);
+    IX_TEST_CHECK(finalStats.liveDescriptorSets == 0U);
+    IX_TEST_CHECK(finalStats.liveQueryPools == 0U);
+    IX_TEST_CHECK(finalStats.allocatedGpuBytes == 0U);
+    IX_TEST_CHECK(!finalStats.HasLeaks());
+}
+
+void TestRenderGraphEndToEndVulkan(IRhiDevice& device) {
+    struct ComputePushConstants {
+        u32 elementCount = 0U;
+        u32 factor       = 0U;
+        u32 offset       = 0U;
+        u32 imageWidth   = 0U;
+    };
+
+    constexpr u32   kElementCount = 256U;
+    constexpr u32   kImageDim     = 16U; // 16 * 16 == 256
+    constexpr u32   kFactor       = 5U;
+    constexpr u32   kOffset       = 11U;
+    constexpr usize kBufferBytes  = static_cast<usize>(kElementCount) * sizeof(u32);
+
+    const std::string shaderDir = IXION_TEST_SHADER_DIR;
+    std::vector<u32> compWords;
+    std::vector<u32> vertWords;
+    std::vector<u32> fragWords;
+    IX_TEST_CHECK(LoadSpirvFile(shaderDir + "/rhi_compute_test.comp.spv", compWords));
+    IX_TEST_CHECK(LoadSpirvFile(shaderDir + "/rhi_bindless_test.vert.spv", vertWords));
+    IX_TEST_CHECK(LoadSpirvFile(shaderDir + "/rhi_bindless_test.frag.spv", fragWords));
+
+    const RhiShaderHandle compShader = device.CreateShader(RhiShaderDesc{
+        RhiShaderStage::Compute, compWords, "main", "RgCompShader"
+    });
+    const RhiShaderHandle vertShader = device.CreateShader(RhiShaderDesc{
+        RhiShaderStage::Vertex, vertWords, "main", "RgBindlessVert"
+    });
+    const RhiShaderHandle fragShader = device.CreateShader(RhiShaderDesc{
+        RhiShaderStage::Fragment, fragWords, "main", "RgBindlessFrag"
+    });
+    IX_TEST_CHECK(compShader.IsValid() && vertShader.IsValid() && fragShader.IsValid());
+
+    // Compute layout & pipeline (set 0: 3 SSBOs + 1 StorageImage, push constants 16 B)
+    RhiDescriptorSetLayoutDesc compLayoutDesc{};
+    compLayoutDesc.bindingCount = 4U;
+    compLayoutDesc.bindings[0]  = RhiDescriptorBinding{0, RhiDescriptorType::StorageBuffer, 1, RhiShaderStageFlags::Compute};
+    compLayoutDesc.bindings[1]  = RhiDescriptorBinding{1, RhiDescriptorType::StorageBuffer, 1, RhiShaderStageFlags::Compute};
+    compLayoutDesc.bindings[2]  = RhiDescriptorBinding{2, RhiDescriptorType::StorageBuffer, 1, RhiShaderStageFlags::Compute};
+    compLayoutDesc.bindings[3]  = RhiDescriptorBinding{3, RhiDescriptorType::StorageImage, 1, RhiShaderStageFlags::Compute};
+    const RhiDescriptorSetLayoutHandle compLayout = device.CreateDescriptorSetLayout(compLayoutDesc);
+    const RhiDescriptorSetHandle       compSet    = device.CreateDescriptorSet(compLayout);
+
+    const RhiPushConstantRange compPushRange{
+        RhiShaderStageFlags::Compute, 0U, sizeof(ComputePushConstants)
+    };
+    RhiComputePipelineDesc compPipeDesc{};
+    compPipeDesc.computeShader        = compShader;
+    compPipeDesc.descriptorSetLayouts = std::span<const RhiDescriptorSetLayoutHandle>(&compLayout, 1U);
+    compPipeDesc.pushConstantRanges   = std::span<const RhiPushConstantRange>(&compPushRange, 1U);
+    compPipeDesc.debugName            = "RgComputePipe";
+    const RhiPipelineHandle compPipe = device.CreateComputePipeline(compPipeDesc);
+
+    // Bindless graphics layout & pipeline (set 0: sampler2D uTextures[16], push constant u32 texIndex)
+    RhiDescriptorSetLayoutDesc bindlessLayoutDesc{};
+    bindlessLayoutDesc.bindingCount        = 1U;
+    bindlessLayoutDesc.updateAfterBindPool = true;
+    bindlessLayoutDesc.bindings[0]         = RhiDescriptorBinding{
+        0,
+        RhiDescriptorType::CombinedImageSampler,
+        16U,
+        RhiShaderStageFlags::Fragment,
+        RhiDescriptorBindingFlags::PartiallyBound | RhiDescriptorBindingFlags::UpdateAfterBind
+    };
+    const RhiDescriptorSetLayoutHandle bindlessLayout = device.CreateDescriptorSetLayout(bindlessLayoutDesc);
+    const RhiDescriptorSetHandle       bindlessSet    = device.CreateDescriptorSet(bindlessLayout);
+
+    const RhiPushConstantRange gfxPushRange{RhiShaderStageFlags::Fragment, 0U, sizeof(u32)};
+    RhiGraphicsPipelineDesc gfxPipeDesc{};
+    gfxPipeDesc.vertexShader         = vertShader;
+    gfxPipeDesc.fragmentShader       = fragShader;
+    gfxPipeDesc.colorFormat          = RhiFormat::RGBA16_FLOAT;
+    gfxPipeDesc.cullMode             = RhiCullMode::None;
+    gfxPipeDesc.depthTestEnable      = false;
+    gfxPipeDesc.depthWriteEnable     = false;
+    gfxPipeDesc.descriptorSetLayouts = std::span<const RhiDescriptorSetLayoutHandle>(&bindlessLayout, 1U);
+    gfxPipeDesc.pushConstantRanges   = std::span<const RhiPushConstantRange>(&gfxPushRange, 1U);
+    gfxPipeDesc.debugName            = "RgBindlessOffscreenPipe";
+    const RhiPipelineHandle gfxPipe = device.CreateGraphicsPipeline(gfxPipeDesc);
+
+    const RhiSamplerHandle linearSampler = device.CreateSampler(RhiSamplerDesc{});
+
+    // Imported GPU resources (input SSBO, offscreen HDR output texture, GpuToCpu readback buffers)
+    std::vector<u32> inData(kElementCount, 0U);
+    for (u32 i = 0U; i < kElementCount; ++i) {
+        inData[i] = (i + 1U) * 2U;
+    }
+
+    const RhiBufferDesc inBufDesc{
+        kBufferBytes, RhiBufferUsage::Storage | RhiBufferUsage::TransferDst, RhiMemoryUsage::GpuOnly, "RgInSSBO"
+    };
+    const RhiBufferHandle inBuf = device.CreateBuffer(inBufDesc);
+    IX_TEST_CHECK(device.UploadBufferData(inBuf, inData.data(), kBufferBytes, 0U));
+
+    const RhiBufferDesc readbackOutDesc{
+        kBufferBytes, RhiBufferUsage::TransferDst, RhiMemoryUsage::GpuToCpu, "RgReadbackOut"
+    };
+    const RhiBufferDesc readbackCounterDesc{
+        sizeof(u32), RhiBufferUsage::TransferDst, RhiMemoryUsage::GpuToCpu, "RgReadbackCounter"
+    };
+    const RhiBufferHandle readbackOut     = device.CreateBuffer(readbackOutDesc);
+    const RhiBufferHandle readbackCounter = device.CreateBuffer(readbackCounterDesc);
+
+    const RhiTextureDesc importedColorDesc{
+        kImageDim,
+        kImageDim,
+        1U,
+        RhiFormat::RGBA16_FLOAT,
+        RhiTextureUsage::ColorAttachment | RhiTextureUsage::Sampled,
+        "RgImportedColorOut"
+    };
+    const RhiTextureHandle importedColor = device.CreateTexture(importedColorDesc);
+
+    IX_TEST_CHECK(compLayout.IsValid() && compSet.IsValid() && compPipe.IsValid());
+    IX_TEST_CHECK(bindlessLayout.IsValid() && bindlessSet.IsValid() && gfxPipe.IsValid());
+    IX_TEST_CHECK(linearSampler.IsValid() && inBuf.IsValid() && readbackOut.IsValid() &&
+                  readbackCounter.IsValid() && importedColor.IsValid());
+
+    {
+        RenderGraph graph(device);
+        graph.EnableGpuTimestamps(true);
+
+        const RgBufferHandle  rgInBuf      = graph.ImportBuffer("InSSBO", inBuf, inBufDesc);
+        const RgBufferHandle  rgOutBuf     = graph.CreateBuffer("TransientOutSSBO",
+                                                                RhiBufferDesc{kBufferBytes, RhiBufferUsage::None, RhiMemoryUsage::GpuOnly, "RgOutSSBO"});
+        const RgBufferHandle  rgCounterBuf = graph.CreateBuffer("TransientCounterSSBO",
+                                                                RhiBufferDesc{sizeof(u32), RhiBufferUsage::TransferDst, RhiMemoryUsage::GpuOnly, "RgCounterSSBO"});
+        const RgTextureHandle rgComputeTex = graph.CreateTexture("TransientComputeHDR",
+                                                                 RhiTextureDesc{kImageDim, kImageDim, 1U, RhiFormat::RGBA16_FLOAT, RhiTextureUsage::None, "RgCompTex"});
+        const RgTextureHandle rgDeadTex    = graph.CreateTexture("TransientDeadTex",
+                                                                 RhiTextureDesc{kImageDim, kImageDim, 1U, RhiFormat::RGBA16_FLOAT, RhiTextureUsage::None, "RgDeadTex"});
+        const RgTextureHandle rgOutColor   = graph.ImportTexture("ImportedColorOut",
+                                                                 importedColor,
+                                                                 importedColorDesc,
+                                                                 RhiTextureLayout::Undefined,
+                                                                 RhiTextureLayout::ShaderReadOnly);
+        const RgBufferHandle  rgRbOut      = graph.ImportBuffer("ReadbackOut", readbackOut, readbackOutDesc);
+        const RgBufferHandle  rgRbCounter  = graph.ImportBuffer("ReadbackCounter", readbackCounter, readbackCounterDesc);
+
+        bool deadPassInvoked = false;
+
+        // Pass 1 (Compute): FillBuffer counter -> explicit Transfer->Compute barrier -> Dispatch rhi_compute_test.comp
+        IX_TEST_CHECK(graph.AddPass(
+            "RgComputePass", RgPassType::Compute,
+            [&](RgPassBuilder& b) {
+                IX_TEST_CHECK(b.ReadBuffer(rgInBuf, RgBufferUsage::StorageReadCompute));
+                IX_TEST_CHECK(b.WriteBuffer(rgOutBuf, RgBufferUsage::StorageWriteCompute));
+                IX_TEST_CHECK(b.WriteBuffer(rgCounterBuf, RgBufferUsage::StorageReadWriteCompute));
+                IX_TEST_CHECK(b.WriteTexture(rgComputeTex, RgTextureUsage::StorageWriteCompute));
+            },
+            [rgInBuf, rgOutBuf, rgCounterBuf, rgComputeTex, compSet, compPipe](const RgPassContext& ctx) {
+                IRhiDevice&      dev = ctx.GetDevice();
+                IRhiCommandList& cmd = ctx.GetCommandList();
+
+                const RhiBufferHandle  physIn  = ctx.GetBuffer(rgInBuf);
+                const RhiBufferHandle  physOut = ctx.GetBuffer(rgOutBuf);
+                const RhiBufferHandle  physCnt = ctx.GetBuffer(rgCounterBuf);
+                const RhiTextureHandle physTex = ctx.GetTexture(rgComputeTex);
+
+                RhiDescriptorWrite w0{};
+                w0.set = compSet; w0.binding = 0; w0.type = RhiDescriptorType::StorageBuffer; w0.buffer = physIn;
+                RhiDescriptorWrite w1{};
+                w1.set = compSet; w1.binding = 1; w1.type = RhiDescriptorType::StorageBuffer; w1.buffer = physOut;
+                RhiDescriptorWrite w2{};
+                w2.set = compSet; w2.binding = 2; w2.type = RhiDescriptorType::StorageBuffer; w2.buffer = physCnt;
+                RhiDescriptorWrite w3{};
+                w3.set = compSet; w3.binding = 3; w3.type = RhiDescriptorType::StorageImage; w3.texture = physTex;
+
+                IX_TEST_CHECK(dev.UpdateDescriptorSet(w0));
+                IX_TEST_CHECK(dev.UpdateDescriptorSet(w1));
+                IX_TEST_CHECK(dev.UpdateDescriptorSet(w2));
+                IX_TEST_CHECK(dev.UpdateDescriptorSet(w3));
+
+                IX_TEST_CHECK(cmd.FillBuffer(physCnt, 0U, sizeof(u32), 0U));
+                const RhiBufferBarrier fillToCompute{
+                    physCnt,
+                    0U,
+                    sizeof(u32),
+                    RhiPipelineStageFlags::Transfer,
+                    RhiAccessFlags::TransferWrite,
+                    RhiPipelineStageFlags::ComputeShader,
+                    RhiAccessFlags::ShaderRead | RhiAccessFlags::ShaderWrite
+                };
+                IX_TEST_CHECK(cmd.BufferBarrier(std::span<const RhiBufferBarrier>(&fillToCompute, 1U)));
+
+                IX_TEST_CHECK(cmd.BindComputePipeline(compPipe));
+                IX_TEST_CHECK(cmd.BindComputeDescriptorSet(0U, compPipe, compSet));
+                const ComputePushConstants pc{kElementCount, kFactor, kOffset, kImageDim};
+                IX_TEST_CHECK(cmd.PushConstants(compPipe, RhiShaderStageFlags::Compute, 0U, sizeof(pc), &pc));
+                IX_TEST_CHECK(cmd.Dispatch((kElementCount + 63U) / 64U, 1U, 1U));
+            }));
+
+        // Pass 2 (Dead Pass): writes to unconsumed transient texture -> must be culled.
+        IX_TEST_CHECK(graph.AddPass(
+            "RgDeadPass", RgPassType::Graphics,
+            [&](RgPassBuilder& b) {
+                IX_TEST_CHECK(b.WriteTexture(rgDeadTex, RgTextureUsage::ColorAttachment));
+            },
+            [deadPtr = &deadPassInvoked](const RgPassContext&) {
+                *deadPtr = true;
+            }));
+
+        // Pass 3 (Graphics Offscreen): samples compute HDR texture via bindless and draws fullscreen triangle.
+        IX_TEST_CHECK(graph.AddPass(
+            "RgOffscreenBindlessPass", RgPassType::Graphics,
+            [&](RgPassBuilder& b) {
+                IX_TEST_CHECK(b.ReadTexture(rgComputeTex, RgTextureUsage::SampledFragment));
+                IX_TEST_CHECK(b.WriteTexture(rgOutColor, RgTextureUsage::ColorAttachment, {},
+                                             RhiLoadOp::Clear, {0.0f, 0.0f, 0.0f, 1.0f}));
+            },
+            [rgComputeTex, bindlessSet, linearSampler, gfxPipe](const RgPassContext& ctx) {
+                IRhiDevice&      dev = ctx.GetDevice();
+                IRhiCommandList& cmd = ctx.GetCommandList();
+
+                RhiDescriptorWrite wBindless{};
+                wBindless.set          = bindlessSet;
+                wBindless.binding      = 0U;
+                wBindless.arrayElement = 0U;
+                wBindless.type         = RhiDescriptorType::CombinedImageSampler;
+                wBindless.texture      = ctx.GetTexture(rgComputeTex);
+                wBindless.sampler      = linearSampler;
+                IX_TEST_CHECK(dev.UpdateDescriptorSet(wBindless));
+
+                cmd.BindPipeline(gfxPipe);
+                IX_TEST_CHECK(cmd.BindDescriptorSet(0U, gfxPipe, bindlessSet));
+                const u32 texIndex = 0U;
+                IX_TEST_CHECK(cmd.PushConstants(gfxPipe, RhiShaderStageFlags::Fragment, 0U, sizeof(u32), &texIndex));
+                cmd.Draw(3U, 1U, 0U, 0U);
+            }));
+
+        // Pass 4 (Transfer): copies transient compute SSBOs to imported GpuToCpu readback buffers.
+        IX_TEST_CHECK(graph.AddPass(
+            "RgReadbackCopyPass", RgPassType::Transfer,
+            [&](RgPassBuilder& b) {
+                IX_TEST_CHECK(b.ReadBuffer(rgOutBuf, RgBufferUsage::TransferSrc));
+                IX_TEST_CHECK(b.ReadBuffer(rgCounterBuf, RgBufferUsage::TransferSrc));
+                IX_TEST_CHECK(b.WriteBuffer(rgRbOut, RgBufferUsage::TransferDst));
+                IX_TEST_CHECK(b.WriteBuffer(rgRbCounter, RgBufferUsage::TransferDst));
+            },
+            [rgOutBuf, rgCounterBuf, rgRbOut, rgRbCounter](const RgPassContext& ctx) {
+                IRhiCommandList& cmd = ctx.GetCommandList();
+                IX_TEST_CHECK(cmd.CopyBuffer(ctx.GetBuffer(rgOutBuf), 0U,
+                                             ctx.GetBuffer(rgRbOut), 0U, kBufferBytes));
+                IX_TEST_CHECK(cmd.CopyBuffer(ctx.GetBuffer(rgCounterBuf), 0U,
+                                             ctx.GetBuffer(rgRbCounter), 0U, sizeof(u32)));
+            }));
+
+        IX_TEST_CHECK(graph.Compile());
+        const RgCompiledStats& stats = graph.GetCompiledStats();
+        IX_TEST_CHECK(stats.totalPasses == 4U);
+        IX_TEST_CHECK(stats.executedPasses == 3U);
+        IX_TEST_CHECK(stats.culledPasses == 1U);
+        IX_TEST_CHECK(stats.textureBarrierCount > 0U);
+        IX_TEST_CHECK(stats.bufferBarrierCount > 0U);
+
+        IRhiCommandList* cmd = device.BeginCommandList();
+        IX_TEST_CHECK(cmd != nullptr);
+        IX_TEST_CHECK(graph.Execute(*cmd, 0U));
+        IX_TEST_CHECK(cmd->End());
+        IX_TEST_CHECK(device.SubmitCommandList(cmd, nullptr, 0U));
+        device.WaitIdle();
+
+        IX_TEST_CHECK(!deadPassInvoked);
+
+        // Verify bit-exact readback against CPU reference.
+        std::vector<u32> outReadback(kElementCount, 0U);
+        u32 counterReadback = 0U;
+        IX_TEST_CHECK(device.ReadbackBufferData(readbackOut, outReadback.data(), kBufferBytes, 0U));
+        IX_TEST_CHECK(device.ReadbackBufferData(readbackCounter, &counterReadback, sizeof(u32), 0U));
+        IX_TEST_CHECK(counterReadback == kElementCount);
+        for (u32 i = 0U; i < kElementCount; ++i) {
+            const u32 expected = inData[i] * kFactor + kOffset;
+            if (outReadback[i] != expected) {
+                IX_TEST_CHECK(outReadback[i] == expected);
+                break;
+            }
+        }
+
+        // Verify GPU timestamps for all 3 executed passes.
+        std::vector<RgPassTiming> timings;
+        IX_TEST_CHECK(graph.CollectGpuTimings(0U, timings));
+        IX_TEST_CHECK(timings.size() == 3U);
+        for (const RgPassTiming& t : timings) {
+            IX_TEST_CHECK(t.valid);
+            IX_TEST_CHECK(t.gpuTimeMs >= 0.0);
+            IX_LOG_INFO("Tests", "RenderGraph GPU timing [%s]: %.4f ms",
+                        t.passName ? t.passName : "<unnamed>", t.gpuTimeMs);
+        }
+
+        graph.Shutdown();
+    }
+
+    device.DestroyTexture(importedColor);
+    device.DestroyBuffer(readbackCounter);
+    device.DestroyBuffer(readbackOut);
+    device.DestroyBuffer(inBuf);
+    device.DestroySampler(linearSampler);
+    device.DestroyPipeline(gfxPipe);
+    device.DestroyDescriptorSet(bindlessSet);
+    device.DestroyDescriptorSetLayout(bindlessLayout);
+    device.DestroyPipeline(compPipe);
+    device.DestroyDescriptorSet(compSet);
+    device.DestroyDescriptorSetLayout(compLayout);
+    device.DestroyShader(fragShader);
+    device.DestroyShader(vertShader);
+    device.DestroyShader(compShader);
+
+    const RhiResourceStats rgFinalStats = device.GetResourceStats();
+    IX_TEST_CHECK(!rgFinalStats.HasLeaks());
+    IX_TEST_CHECK(rgFinalStats.allocatedGpuBytes == 0U);
+}
+
 } // namespace
 
 int main() {
@@ -842,12 +1690,19 @@ int main() {
         IX_TEST_CHECK(gpu.probed);
         IX_TEST_CHECK(gpu.supportsVulkan);
         IX_TEST_CHECK(gpu.vramBytes > 0);
+        IX_TEST_CHECK(gpu.supportsTimestampQueries);
+        IX_TEST_CHECK(gpu.timestampPeriodNs > 0.0f);
+        IX_TEST_CHECK(gpu.supportsBindless);
+        IX_TEST_CHECK(gpu.maxBindlessTextures > 0U);
 
         TestBuffersVmaAndUploads(*device);
         TestTexturesShadersAndPipeline(*device);
         TestSamplersTextureUploadDescriptorsAndPushConstants(*device);
         TestPerFrameUboDescriptorPattern(*device);
         TestPbrPipelineAndMaterialBindings(*device);
+        TestComputeBarriersTransfersReadbackAndTimestamps(*device);
+        TestOffscreenPassesDepthOnlyBindlessAndInvalidation(*device);
+        TestRenderGraphEndToEndVulkan(*device);
     }
 
     if (g_failedChecks == 0) {

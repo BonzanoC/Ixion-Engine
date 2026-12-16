@@ -75,13 +75,28 @@ void TestMaterialSanitizeAndPacking() {
     IX_TEST_CHECK(HasFlag(packedFlags, MaterialFlags::AlphaMask));
     IX_TEST_CHECK(HasFlag(packedFlags, MaterialFlags::DebugLambert));
 
-    // NaN roughness falls back to safe 0.5f
+    // NaN roughness falls back to safe 0.5f; occlusionStrength clamps to [0, 1] and NaN -> 1.0f
     MaterialData nanMat{};
-    nanMat.roughnessFactor = std::numeric_limits<f32>::quiet_NaN();
-    nanMat.metallicFactor  = std::numeric_limits<f32>::quiet_NaN();
+    nanMat.roughnessFactor   = std::numeric_limits<f32>::quiet_NaN();
+    nanMat.metallicFactor    = std::numeric_limits<f32>::quiet_NaN();
+    nanMat.occlusionStrength = std::numeric_limits<f32>::quiet_NaN();
     nanMat.Sanitize();
     IX_TEST_CHECK(math::ApproxEqual(nanMat.roughnessFactor, 0.5f));
     IX_TEST_CHECK(math::ApproxEqual(nanMat.metallicFactor, 0.0f));
+    IX_TEST_CHECK(math::ApproxEqual(nanMat.occlusionStrength, 1.0f));
+
+    MaterialData aoClampLow{};
+    aoClampLow.occlusionStrength = -0.5f;
+    aoClampLow.Sanitize();
+    IX_TEST_CHECK(math::ApproxEqual(aoClampLow.occlusionStrength, 0.0f));
+
+    MaterialData aoClampHigh{};
+    aoClampHigh.occlusionStrength = 2.5f;
+    aoClampHigh.Sanitize();
+    IX_TEST_CHECK(math::ApproxEqual(aoClampHigh.occlusionStrength, 1.0f));
+
+    IX_TEST_CHECK(HasFlag(MaterialFlags::HasOcclusionMap, MaterialFlags::HasOcclusionMap));
+    IX_TEST_CHECK(static_cast<u32>(MaterialFlags::HasOcclusionMap) == (1U << 7));
 }
 
 void TestSceneAndObjectUniformBuilders() {

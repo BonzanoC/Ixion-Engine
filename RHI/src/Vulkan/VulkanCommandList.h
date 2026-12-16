@@ -53,6 +53,29 @@ public:
                      i32 vertexOffset,
                      u32 firstInstance) noexcept override;
 
+    void SetDepthBias(f32 constantFactor, f32 clamp, f32 slopeFactor) noexcept override;
+
+    bool BindComputePipeline(RhiPipelineHandle pipeline) noexcept override;
+    bool BindComputeDescriptorSet(u32 setIndex,
+                                  RhiPipelineHandle pipeline,
+                                  RhiDescriptorSetHandle set) noexcept override;
+    bool Dispatch(u32 groupCountX, u32 groupCountY, u32 groupCountZ) noexcept override;
+
+    bool BufferBarrier(std::span<const RhiBufferBarrier> barriers) noexcept override;
+    bool TextureBarrier(std::span<const RhiTextureBarrier> barriers) noexcept override;
+
+    bool FillBuffer(RhiBufferHandle buffer, usize offsetBytes, usize sizeBytes, u32 value) noexcept override;
+    bool CopyBuffer(RhiBufferHandle src,
+                    usize srcOffset,
+                    RhiBufferHandle dst,
+                    usize dstOffset,
+                    usize sizeBytes) noexcept override;
+
+    bool ResetQueryPool(RhiQueryPoolHandle pool, u32 firstQuery, u32 queryCount) noexcept override;
+    bool WriteTimestamp(RhiQueryPoolHandle pool,
+                        u32 queryIndex,
+                        RhiPipelineStageFlags stage) noexcept override;
+
 private:
     static constexpr u32 kSlotCount = VulkanSwapchain::kMaxFramesInFlight;
 
@@ -64,6 +87,8 @@ private:
     bool                                m_recording      = false;
     bool                                m_closed         = false;
     bool                                m_inRenderPass   = false;
+    RhiPipelineHandle                   m_boundGraphicsPipeline{};
+    RhiPipelineHandle                   m_boundComputePipeline{};
 };
 
 } // namespace ixion

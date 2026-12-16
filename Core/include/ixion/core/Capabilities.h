@@ -32,6 +32,10 @@ struct GpuCapabilities {
     bool isTbdr                    = false;
     bool isUma                     = false;
     u64  vramBytes                 = 0;
+    bool supportsBindless          = false;
+    u32  maxBindlessTextures       = 0;
+    bool supportsTimestampQueries  = false;
+    f32  timestampPeriodNs         = 0.0f; // Nanoseconds per GPU tick (0.0f if unsupported)
 };
 
 struct HardwareCapabilities {
@@ -51,6 +55,14 @@ struct TierPolicy {
     bool              allowMeshShaders     = false;
     bool              enableShadows        = true;
     u32               maxLightsPerCluster  = 64;
+    u32               clusterGridX         = 16;
+    u32               clusterGridY         = 9;
+    u32               clusterGridZ         = 24;
+    u32               shadowMapResolution  = 2048;
+    u32               shadowCascadeCount   = 4;
+    bool              enableDepthPrepass   = true;
+    bool              enableHdr            = true;
+    bool              enableBloom          = true;
 };
 
 struct TierConfigOverride {

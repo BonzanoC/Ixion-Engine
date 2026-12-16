@@ -435,3 +435,93 @@
 * **Apache 2.0 (ADR-011):** `NOTICE.txt` consolidado con las 7 dependencias de terceros (`GLM`, `SDL3`, `EnTT`, `VMA`, `shaderc`, `stb_image` y `cgltf`); cero dependencias GPLv2-only.
 * **Higiene de repositorio:** `GEMINI.md` excluido vía `.gitignore` como configuración local de flujo. `docs/Dev_Context.md` actualizado con el grafo del Mes 4 y métricas reales del Gate Nivel 1.
 * **Hito sellado:** Mes 4 completado y etiquetado como `v0.0.3-month4-rhi-part2-3d-base`.
+
+### 5.2 Bloque M5-2: Backend Vulkan 1.2/1.3 Completo (Compute, Barreras, Offscreen Passes, Bindless y Timestamps) (Semana 17 — Parte B)
+
+#### 5.2.1 Implementación Vulkan (`RHI/src/Vulkan/`)
+* **Archivos modificados:** `VulkanHelpers.h`, `VulkanDevice.{h,cpp}` y `VulkanCommandList.{h,cpp}`.
+* **Sondeo y feature gating Vulkan 1.2/1.3:** Sondeo de `VkPhysicalDeviceVulkan12Properties`/`Features` y `timestampValidBits`/`timestampPeriod` en `ProbePhysicalDeviceCapabilities` (`bindless=ON(max=1024)`, `timestamps=ON(period=1.00ns)` en RTX 3060 Ti). Cadena `pNext` dinámica en `CreateLogicalDevice` encadenando `VkPhysicalDeviceVulkan12Features` (Descriptor Indexing) junto a `VkPhysicalDeviceVulkan13Features` (`shaderDemoteToHelperInvocation`, preservando M4-5).
+* **Recursos, Subrecursos, Bindless y Timestamps:** `ReadbackBufferData` sobre `GpuToCpu` con `vmaInvalidateAllocation`, texturas `Texture2DArray`/`TextureCube` con caché de `VkImageView` por subrecurso e invalidación automática de `VkFramebuffer` en `DestroyTexture`, pool *bindless* dedicado (`UPDATE_AFTER_BIND_BIT`), `StorageImage` (`IMAGE_VIEW_TYPE_2D_ARRAY` para arrays y cubemaps), samplers de comparación de profundidad, `CreateComputePipeline`, soporte *depth-only* + `VK_DYNAMIC_STATE_DEPTH_BIAS`, cachés offscreen (`GetOrCreateOffscreenRenderPass` / `GetOrCreateOffscreenFramebuffer`) y `VkQueryPool` de timestamps.
+* **Comandos (`VulkanCommandList`):** Separación estricta Graphics ↔ Compute, `BeginRenderPass` offscreen con validación de dimensiones por mip, `SetDepthBias`, `BindComputePipeline`, `BindComputeDescriptorSet`, `Dispatch`, `BufferBarrier`, `TextureBarrier`, `FillBuffer`, `CopyBuffer`, `ResetQueryPool` y `WriteTimestamp` (validando *single-bit stage*).
+
+#### 5.2.2 Validación en GPU real (`Testing/`)
+* **Shaders y pruebas añadidas:** `Testing/Shaders/rhi_compute_test.comp`, `rhi_bindless_test.{vert,frag}` (SPIR-V 1.6 `--target-env=vulkan1.3`) y dos suites en `RhiVulkanTests.cpp` (`TestComputeBarriersTransfersReadbackAndTimestamps` y `TestOffscreenPassesDepthOnlyBindlessAndInvalidation`).
+* **Resultados:**
+  * Windows `Debug` y `Release`: `13/13` suites CTest en `PASS`, `0` warnings propios y `0` errores propios de Validation Layers en `IxionRhiVulkanTests -V` (readback bit a bit de 256 elementos + atómico, `HasLeaks() == false`, `allocatedGpuBytes == 0`).
+  * Build temporal `IXION_HEADLESS_ONLY=ON`: `11/11` suites en `PASS` (`0` warnings).
+  * `Testing\validate-windows.bat`: `PASS` (`13/13` Release); regresión `IxionRhiMesh3DSandbox.exe --max-frames=30` en Debug cerrada con `liveLeaks=NO | gpuBytes=0` y `0` errores de validación.
+
+  ### 5.3 Bloque M5-3: Automatic RenderGraph (`Ixion::Render`) (Semana 18 — Parte A)
+
+#### 5.3.1 Nuevo Módulo Hermano `Engine/Render/` (`Ixion::Render`)
+* **Archivos creados/modificados:** `CMakeLists.txt`, `Engine/Render/CMakeLists.txt`, `Engine/Render/include/ixion/render/{RenderGraphTypes,TransientResourcePool,RenderGraph}.h` y `Engine/Render/src/{TransientResourcePool,RenderGraph}.cpp`.
+* **Arquitectura:** `IxionRender` (`Ixion::Render`) enlaza `PUBLIC Ixion::Engine Ixion::RHI` y se compila también en `IXION_HEADLESS_ONLY=ON`, preservando `Ixion::Engine` sin dependencias hacia `Platform` ni `RHI`.
+* **Pool Transitorio y Compilador DAG:**
+  * `TransientResourcePool`: reutilización *cross-frame*, aliasing *intra-frame* por intervalos disjuntos `[firstPass, lastPass]`, purga por inactividad (`evictionFrameThreshold = 4`) y `PurgeUnused()`.
+  * `RenderGraph`: handles generacionales de 8 B (`RgTextureHandle`, `RgBufferHandle`), `AddPass` sin asignaciones en *heap* por frame sobre `Core::LinearAllocator`, DAG RAW/WAW/WAR con ordenamiento topológico (Kahn) y detección de ciclos, *Dead-Pass Culling* hacia atrás desde recursos importados / `SetSideEffect(true)`, inferencia TBDR de `LoadOp`/`StoreOp` (`DontCare` en transitorios al final de su vida útil), síntesis automática de `RhiBufferBarrier`/`RhiTextureBarrier` rastreada por recurso físico (aliasing-safe + epílogo `finalLayout`) y recolección de GPU Timestamps por pase (`CollectGpuTimings`).
+
+#### 5.3.2 Validación Automatizada (`Testing/`)
+* **Pruebas añadidas:** `Testing/Unit/RenderGraphTests.cpp` (`IxionRenderGraphTests`, 8 grupos sobre `NullRHI` incluyendo 10 frames bajo `MemoryBudget` estricto) y `TestRenderGraphEndToEndVulkan` en `RhiVulkanTests.cpp` (Compute + Dead Pass podado + Graphics Offscreen Bindless + Transfer Readback + GPU Timestamps).
+* **Resultados:**
+  * Windows `Debug` y `Release`: `14/14` suites CTest en `PASS` (`0` warnings bajo `/W4 /permissive-`).
+  * `IxionRhiVulkanTests -V` (RTX 3060 Ti): `executedPasses=3`, `culledPasses=1`, readback exacto, 3 timings GPU válidos (`0.0036–0.0061 ms`), `0` errores propios de Validation Layers, `HasLeaks() == false` y `allocatedGpuBytes == 0`.
+  * Build temporal `IXION_HEADLESS_ONLY=ON`: `12/12` suites en `PASS` (`0` warnings); `Testing\validate-windows.bat`: `PASS` (`14/14`); 34 cabeceras públicas auditadas con `0` inclusiones prohibidas.
+
+  ### 5.4 Bloque M5-4: Clustered Forward+ (TBDR-ready) + Z-Prepass IMR/TBDR (Semana 18 — Parte B)
+
+#### 5.4.1 Escalabilidad por Tier y Luces ECS (`Core/` y `Engine/`)
+* **Archivos modificados/creados:** `Core/include/ixion/core/Capabilities.h`, `Core/src/Capabilities.cpp`, `Engine/include/ixion/engine/Light.h`, `Engine/src/Light.cpp` y `Engine/CMakeLists.txt`.
+* **Implementación:** `TierPolicy` extendido con `clusterGridX/Y/Z` (`8×4×8` Tier 0, `12×8×16` Tier 1, `16×9×24` Tier 2), `shadowMapResolution`, `shadowCascadeCount`, `enableHdr`, `enableBloom` y `enableDepthPrepass` (desactivado automáticamente cuando `gpu.probed && gpu.isTbdr` en Tiers 1/2). `LightComponent` (`Directional`, `Point`, `Spot`) con `Sanitize()`, `GpuLightData` (`64 B` `std430` con `static_assert`) y `CollectSceneLights()` desacoplados de `RHI`/`Platform`.
+
+#### 5.4.2 Clustered Forward+ y Z-Prepass en `Ixion::Render` (`Engine/Render/`)
+* **Archivos creados/modificados:** `ClusteredLightSystem.{h,cpp}`, `ForwardPlusPass.{h,cpp}`, `Engine/Render/CMakeLists.txt` (target `IxionRenderShaders`), `RenderGraph.cpp` y 5 shaders SPIR-V 1.6 (`cluster_build.comp`, `cluster_cull.comp`, `depth_prepass.vert`, `forward_plus.{vert,frag}`).
+* **Arquitectura:** `ClusteredLightSystem` gestiona buffers y descriptor sets por *frame-in-flight* (`2`) sin llamadas a `UpdateDescriptorSet` por frame en estado estable, caché de frustums (`ClusterBuild` solo ante cambios de proyección/viewport) y secuencia `ClusterBuild → ClusterResetCounter → ClusterLightCull` vía `RenderGraph`. `ForwardPlusPass` orquesta `ZPrepass` (`Less`) + `ForwardPlusOpaque` (`Equal`, `depthWrite=false`) en IMR, u omite `ZPrepass` en TBDR (`Less`, `depthWrite=true`, `StoreOp::DontCare`), incluyendo variantes `doubleSided` y modo debug `ClusterHeatmap`.
+* **Nota técnica (`DepthReadOnly`):** Se ajustó `RenderGraph.cpp` para mantener `DepthStencilAttachment` (`readOnly = false`, preservando `writes = false`, `Load` y `DontCare`) y evitar `VUID-vkCmdDrawIndexed-renderPass-02684` contra `VulkanDevice::CreateGraphicsPipeline` sin alterar `RHI/`; si en Fase 2 se requiere muestreo simultáneo del *depth buffer* durante test de profundidad, se añadirá `depthReadOnly` a `RhiGraphicsPipelineDesc`.
+
+#### 5.4.3 Validación Automatizada (`Testing/`)
+* **Pruebas añadidas/ampliadas:** `Testing/Unit/CapabilitiesTests.cpp`, `Testing/Unit/LightTests.cpp` (`IxionLightTests`) y `Testing/Unit/ClusteredLightTests.cpp` (`IxionClusteredLightTests`).
+* **Resultados:**
+  * Windows `Debug` y `Release`: `16/16` suites CTest en `PASS` (`0` warnings propios bajo `/W4 /permissive-`).
+  * `IxionClusteredLightTests -V` (RTX 3060 Ti): readback exacto grupos A (`12`), B (`16`), exclusión total C/D (`totalIndices=638`), caché `ClusterBuild` verificado, modos IMR y TBDR con GPU timings válidos, `0` errores propios de Validation Layers, `HasLeaks() == false` y `allocatedGpuBytes == 0`.
+  * Build temporal `IXION_HEADLESS_ONLY=ON`: `13/13` suites en `PASS` (`0` warnings); `Testing\validate-windows.bat`: `PASS` (`16/16`); `37` cabeceras públicas auditadas con `0` inclusiones prohibidas.
+
+  ### 5.5 Bloque M5-5: PBR Completo + IBL Compute + Bindless Material Registry (Semana 19 — Parte A)
+
+#### 5.5.1 Imágenes HDR (`.hdr`), Cielo Procedural y AO glTF 2.0 (`Engine/`)
+* **Archivos modificados:** `Engine/include/ixion/engine/{MeshData,Material,AssetLoader}.h` y `Engine/src/{Material,AssetLoader}.cpp`.
+* **Implementación:** Añadido `HdrImageData` (`RGBA32F` lineal), `LoadHdrImageFromFile` / `LoadHdrImageFromMemory` sobre `stbi_loadf_from_memory` (sin nuevas dependencias externas, con guarda RAII y sanitización finita `>= 0`), generador `CreateProceduralSkyHdrImage(...)`, `MaterialFlags::HasOcclusionMap` (`1 << 7`) y extracción de `occlusion_texture` + `scale` en glTF 2.0 manteniendo `MaterialUniformData` en `48 B`.
+
+#### 5.5.2 Bindless Material Registry, IBL Compute y `ForwardPlusPass` Bindless+IBL (`Engine/Render/`)
+* **Archivos creados/modificados:** `BindlessMaterialRegistry.{h,cpp}`, `IblBuilder.{h,cpp}`, `ForwardPlusPass.{h,cpp}`, `Engine/Render/CMakeLists.txt` y 6 shaders SPIR-V 1.6 (`ibl_brdf_lut.comp`, `ibl_equirect_to_cube.comp`, `ibl_irradiance.comp`, `ibl_prefilter.comp`, `forward_plus_pbr_bindless.{vert,frag}`).
+* **Arquitectura:**
+  * `BindlessMaterialRegistry`: `GpuBindlessMaterialData` (`80 B` `std430`), tabla global `PartiallyBound | UpdateAfterBind` (Set 1 binding 0), SSBO de materiales (binding 1) y 4 texturas *fallback* permanentes en slots `0..3`.
+  * `IblBuilder`: precomputación en GPU de `brdfLut` (`R16G16_FLOAT`), `envCubemap`, `irradianceMap` y `prefilteredEnvMap` (`RGBA16_FLOAT` con `DescriptorSet` independiente por mip; verificado `maxLod = VK_LOD_CLAMP_NONE` en `VulkanDevice::CreateSampler` sin modificar `RHI/`).
+  * `ForwardPlusPass`: ruta PBR+IBL+Bindless (Set 0 Scene+Clusters, Set 1 Bindless Materials, Set 2 IBL, reservando Set 3 para CSM en M5-6) transportando `materialId` en `normalMatrix[3][0]` dentro de los `128 B` de `ObjectPushConstants`, conservando la ruta clásica como *fallback*.
+
+#### 5.5.3 Validación Automatizada (`Testing/`)
+* **Pruebas añadidas/ampliadas:** `AssetLoaderTests.cpp`, `MaterialTests.cpp`, `BindlessMaterialTests.cpp` (`IxionBindlessMaterialTests`) e `IblTests.cpp` (`IxionIblTests`).
+* **Resultados:**
+  * Windows `Debug` y `Release`: `18/18` suites CTest en `PASS` (`0` warnings bajo `/W4 /permissive-`).
+  * `IxionIblTests -V` (RTX 3060 Ti): 4 compute shaders IBL + 5 cubos *bindless* + `UpdateMaterial` (`UpdateAfterBind`) + modos IMR y TBDR con GPU Timestamps válidos, `0` errores propios de Validation Layers, `HasLeaks() == false` y `allocatedGpuBytes == 0`.
+  * Build temporal `IXION_HEADLESS_ONLY=ON`: `14/14` suites en `PASS` (`0` warnings); `Testing\validate-windows.bat`: `PASS` (`18/18`); `39` cabeceras públicas auditadas con `0` inclusiones prohibidas.
+  ### 5.6 Bloque M5-6: Cascaded Shadow Maps (CSM) + HDR + Bloom + Tonemap ACES (Semana 19 — Parte B)
+
+#### 5.6.1 Subrecursos CSM en `RenderGraph` y `ShadowMapPass` (`Engine/Render/`)
+* **Archivos creados/modificados:** `RenderGraph.cpp`, `ShadowMapPass.{h,cpp}`, `ForwardPlusPass.{h,cpp}`, `Engine/Render/CMakeLists.txt`, `shadow_depth.vert` y `forward_plus_pbr_bindless.frag`.
+* **Implementación:**
+  * `RenderGraph.cpp`: `PhysicalTextureState` rastrea hasta `8` capas por textura (`layerLayouts`, sin *heap*) sintetizando transiciones exactas (`Undefined → DepthStencilAttachment → DepthStencilReadOnly`) entre escrituras por capa (`ShadowCascade0..3`) y lectura `kAllSubresources` en `ForwardPlusOpaque`.
+  * `ShadowMapPass`: `GpuShadowData` (`304 B` `std140`), `ShadowDrawPushConstants` (`128 B`), partición práctica PSSM (`ComputeCascadedShadowSplits`), estabilización por texel en espacio luz sobre `math::OrthographicVulkan`, `Texture2DArray` `D32_FLOAT` escalable por `TierPolicy` (`4` cascadas Tier 2, `2` Tier 1, dummy `1×1` inactivo en Tier 0) y `SetDepthBias` dinámico.
+  * `ForwardPlusPass`: conexión de **Set 3** (`ShadowUBO` + `sampler2DArrayShadow`) con PCF 3×3 sobre la luz solar directa, modo diagnóstico `debugCascades` y *fallback* interno deshabilitado preservando compatibilidad con M5-5 (`IxionIblTests`).
+
+#### 5.6.2 Post-Procesado HDR: Bloom Compute + Tonemap ACES (`Engine/Render/`)
+* **Archivos creados:** `PostProcessPass.{h,cpp}`, `bloom_downsample.comp`, `bloom_upsample.comp` y `tonemap_composite.{vert,frag}`.
+* **Implementación:** Cadena de Bloom por Compute Shaders sobre texturas `RGBA16_FLOAT` dedicadas por nivel (`bloomDown[i]` / `bloomUp[i]`, sin *blend state* en RHI): downsample de 13 muestras (Jimenez) con promedio de Karis y umbral *soft-knee*, upsample aditivo tent 3×3, y pase *fullscreen* de composición (`ACES Filmic` / `Reinhard` / `Linear`) con `RhiLoadOp::DontCare` para TBDR, soporte de `Resize()` sin fugas y `0` `UpdateDescriptorSet` en estado estable.
+
+#### 5.6.3 Validación Automatizada (`Testing/`)
+* **Pruebas añadidas:** `Testing/Unit/ShadowPostTests.cpp` (`IxionShadowPostTests`, CPU/`NullRHI`) y `Testing/Unit/ShadowPostVulkanTests.cpp` (`IxionShadowPostVulkanTests`, GPU real).
+* **Resultados:**
+  * Windows `Debug` y `Release`: `20/20` suites CTest en `PASS` (`0` warnings propios bajo `/W4 /permissive-`).
+  * `IxionShadowPostVulkanTests -V` (RTX 3060 Ti): tubería completa de `19` pases (CSM `4` cascadas + Clustered Forward+ + Z-Prepass + PBR/IBL/Bindless + Bloom `5` mips + Tonemap ACES), modo TBDR sin Z-Prepass/Bloom, *resizes* dinámicos (`640×360 → 320×180 → 800×450`), GPU Timestamps válidos, `0` errores propios de Validation Layers, `8/8` contadores `RhiResourceStats == 0` y `allocatedGpuBytes == 0`.
+  * Build temporal `IXION_HEADLESS_ONLY=ON`: `15/15` suites en `PASS` (`0` warnings); `Testing\validate-windows.bat`: `PASS` (`20/20`); `0` inclusiones prohibidas en cabeceras públicas.
+
+  

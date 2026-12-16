@@ -153,6 +153,14 @@ TierPolicy BuildTierPolicy(TierLevel tier, const HardwareCapabilities& hw) noexc
             policy.allowMeshShaders     = false;
             policy.enableShadows        = false;
             policy.maxLightsPerCluster  = 8;
+            policy.clusterGridX         = 8;
+            policy.clusterGridY         = 4;
+            policy.clusterGridZ         = 8;
+            policy.shadowMapResolution  = 0;
+            policy.shadowCascadeCount   = 0;
+            policy.enableDepthPrepass   = false;
+            policy.enableHdr            = false;
+            policy.enableBloom          = false;
             break;
 
         case TierLevel::Tier1:
@@ -163,6 +171,14 @@ TierPolicy BuildTierPolicy(TierLevel tier, const HardwareCapabilities& hw) noexc
             policy.allowMeshShaders     = hw.gpu.probed && hw.gpu.supportsMeshShaders;
             policy.enableShadows        = true;
             policy.maxLightsPerCluster  = 64;
+            policy.clusterGridX         = 12;
+            policy.clusterGridY         = 8;
+            policy.clusterGridZ         = 16;
+            policy.shadowMapResolution  = 1024;
+            policy.shadowCascadeCount   = 2;
+            policy.enableDepthPrepass   = !(hw.gpu.probed && hw.gpu.isTbdr);
+            policy.enableHdr            = true;
+            policy.enableBloom          = true;
             break;
 
         case TierLevel::Tier2:
@@ -173,6 +189,14 @@ TierPolicy BuildTierPolicy(TierLevel tier, const HardwareCapabilities& hw) noexc
             policy.allowMeshShaders     = !hw.gpu.probed || hw.gpu.supportsMeshShaders;
             policy.enableShadows        = true;
             policy.maxLightsPerCluster  = 128;
+            policy.clusterGridX         = 16;
+            policy.clusterGridY         = 9;
+            policy.clusterGridZ         = 24;
+            policy.shadowMapResolution  = 2048;
+            policy.shadowCascadeCount   = 4;
+            policy.enableDepthPrepass   = !(hw.gpu.probed && hw.gpu.isTbdr);
+            policy.enableHdr            = true;
+            policy.enableBloom          = true;
             break;
     }
 

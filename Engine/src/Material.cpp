@@ -40,6 +40,7 @@ void MaterialData::Sanitize() noexcept {
     metallicFactor    = SanitizeClamped(metallicFactor, 0.0f, 1.0f, 0.0f);
     roughnessFactor   = SanitizeClamped(roughnessFactor, kMinMaterialRoughness, 1.0f, 0.5f);
     alphaCutoff       = SanitizeClamped(alphaCutoff, 0.0f, 1.0f, 0.5f);
+    occlusionStrength = SanitizeClamped(occlusionStrength, 0.0f, 1.0f, 1.0f);
 }
 
 MaterialUniformData PackMaterialUniform(const MaterialData& material,
@@ -178,6 +179,81 @@ ImageData CreateCheckerboardImage(u32 width, u32 height, u32 cellSize) noexcept 
         return ImageData{};
     }
     return img;
+}
+
+HdrImageData CreateProceduralSkyHdrImage(u32 width, u32 height, const Vec3& sunDirection) noexcept {
+    if (width == 0U || height == 0U) {
+        return HdrImageData{};
+    }
+
+    const u64 pixelCount = static_cast<u64>(width) * static_cast<u64>(height);
+    if (pixelCount > (static_cast<u64>(std::numeric_limits<usize>::max()) / 4ULL)) {
+        return HdrImageData{};
+    }
+
+    Vec3 sunDir{0.4f, 0.8f, 0.4f};
+    if (std::isfinite(sunDirection.x) && std::isfinite(sunDirection.y) && std::isfinite(sunDirection.z)) {
+        const f32 len = glm::length(sunDirection);
+        if (std::isfinite(len) && len > kEpsilon) {
+            sunDir = sunDirection / len;
+        }
+    } else {
+        sunDir = glm::normalize(sunDir);
+    }
+    const f32 sunLen = glm::length(sunDir);
+    sunDir = (sunLen > kEpsilon) ? (sunDir / sunLen) : Vec3{0.0f, 1.0f, 0.0f};
+
+    HdrImageData hdr{};
+    try {
+        hdr.width    = width;
+        hdr.height   = height;
+        hdr.channels = 4U;
+        hdr.pixels.resize(static_cast<usize>(pixelCount) * 4ULL);
+
+        const Vec3 horizonColor{0.65f, 0.78f, 0.92f};
+        const Vec3 zenithColor{0.10f, 0.28f, 0.75f};
+        const Vec3 groundHorizon{0.28f, 0.25f, 0.22f};
+        const Vec3 groundNadir{0.09f, 0.08f, 0.07f};
+        const Vec3 sunTint{1.0f, 0.95f, 0.85f};
+
+        for (u32 y = 0U; y < height; ++y) {
+            // Top row (v = 0) corresponds to zenith (+Y), bottom row (v = 1) to nadir (-Y).
+            const f32 v      = (static_cast<f32>(y) + 0.5f) / static_cast<f32>(height);
+            const f32 lat    = (0.5f - v) * kPi;
+            const f32 sinLat = std::sin(lat);
+            const f32 cosLat = std::cos(lat);
+
+            for (u32 x = 0U; x < width; ++x) {
+                const f32  u   = (static_cast<f32>(x) + 0.5f) / static_cast<f32>(width);
+                const f32  phi = (u - 0.5f) * kTwoPi;
+                const Vec3 dir{cosLat * std::cos(phi), sinLat, cosLat * std::sin(phi)};
+
+                Vec3 color{};
+                if (dir.y >= 0.0f) {
+                    const f32 t = std::pow(std::clamp(dir.y, 0.0f, 1.0f), 0.6f);
+                    color       = glm::mix(horizonColor, zenithColor, t);
+                } else {
+                    const f32 t = std::pow(std::clamp(-dir.y, 0.0f, 1.0f), 0.7f);
+                    color       = glm::mix(groundHorizon, groundNadir, t);
+                }
+
+                // Controlled HDR sun disk + soft halo (~12.0 peak linear radiance, FP16 safe)
+                const f32 sunCos  = std::max(glm::dot(dir, sunDir), 0.0f);
+                const f32 sunHalo = std::pow(sunCos, 32.0f) * 1.25f;
+                const f32 sunDisk = std::pow(sunCos, 512.0f) * 11.5f;
+                color += sunTint * (sunHalo + sunDisk);
+
+                const usize idx = (static_cast<usize>(y) * width + x) * 4ULL;
+                hdr.pixels[idx + 0U] = std::max(color.x, 0.0f);
+                hdr.pixels[idx + 1U] = std::max(color.y, 0.0f);
+                hdr.pixels[idx + 2U] = std::max(color.z, 0.0f);
+                hdr.pixels[idx + 3U] = 1.0f;
+            }
+        }
+    } catch (...) {
+        return HdrImageData{};
+    }
+    return hdr;
 }
 
 } // namespace ixion

@@ -38,6 +38,9 @@ const char* ToString(RhiFormat format) noexcept {
         case RhiFormat::R32G32_FLOAT:       return "R32G32_FLOAT";
         case RhiFormat::R32G32B32_FLOAT:    return "R32G32B32_FLOAT";
         case RhiFormat::R32G32B32A32_FLOAT: return "R32G32B32A32_FLOAT";
+        case RhiFormat::RGBA16_FLOAT:       return "RGBA16_FLOAT";
+        case RhiFormat::R16G16_FLOAT:       return "R16G16_FLOAT";
+        case RhiFormat::RGBA32_FLOAT:       return "RGBA32_FLOAT";
         case RhiFormat::Unknown:            return "Unknown";
     }
     return "Unknown";

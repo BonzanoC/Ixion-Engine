@@ -1,0 +1,110 @@
+#version 450
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+const uint kShaderMaxLightsPerCluster = 128u;
+
+layout(set = 0, binding = 0, std140) uniform ClusterParamsUBO {
+    mat4  invProj;
+    mat4  view;
+    uint  gridDimX;
+    uint  gridDimY;
+    uint  gridDimZ;
+    uint  totalClusters;
+    uint  screenWidth;
+    uint  screenHeight;
+    uint  lightCount;
+    uint  maxLightsPerCluster;
+    float zNear;
+    float zFar;
+    float sliceScale;
+    float sliceBias;
+    uint  debugMode;
+    uint  maxLightIndices;
+    uint  pad0;
+    uint  pad1;
+} uCluster;
+
+struct ClusterAabb {
+    vec4 minPoint;
+    vec4 maxPoint;
+};
+
+struct GpuLightData {
+    vec4  positionAndRange;
+    vec4  colorAndIntensity;
+    vec4  directionAndOuterCos;
+    float innerConeCos;
+    uint  type;
+    uint  flags;
+    uint  padding;
+};
+
+struct LightGridCell {
+    uint offset;
+    uint count;
+};
+
+layout(set = 0, binding = 1, std430) readonly buffer ClusterAabbBuffer {
+    ClusterAabb aabbs[];
+} uClusterAabbs;
+
+layout(set = 0, binding = 2, std430) readonly buffer LightBuffer {
+    GpuLightData lights[];
+} uLights;
+
+layout(set = 0, binding = 3, std430) writeonly buffer LightGridBuffer {
+    LightGridCell cells[];
+} uLightGrid;
+
+layout(set = 0, binding = 4, std430) writeonly buffer LightIndexBuffer {
+    uint indices[];
+} uLightIndices;
+
+layout(set = 0, binding = 5, std430) buffer AtomicCounterBuffer {
+    uint globalIndexCount;
+} uCounter;
+
+void main() {
+    uint clusterIdx = gl_GlobalInvocationID.x;
+    if (clusterIdx >= uCluster.totalClusters) {
+        return;
+    }
+
+    vec3 aabbMin = uClusterAabbs.aabbs[clusterIdx].minPoint.xyz;
+    vec3 aabbMax = uClusterAabbs.aabbs[clusterIdx].maxPoint.xyz;
+
+    uint maxPerCluster = min(uCluster.maxLightsPerCluster, kShaderMaxLightsPerCluster);
+    uint visibleIndices[kShaderMaxLightsPerCluster];
+    uint visibleCount = 0u;
+
+    for (uint i = 0u; i < uCluster.lightCount; ++i) {
+        if (visibleCount >= maxPerCluster) {
+            break;
+        }
+        vec4 posRange     = uLights.lights[i].positionAndRange;
+        float range       = posRange.w;
+        vec3 lightPosView = (uCluster.view * vec4(posRange.xyz, 1.0)).xyz;
+        vec3 closest      = clamp(lightPosView, aabbMin, aabbMax);
+        vec3 delta        = lightPosView - closest;
+        float distSq      = dot(delta, delta);
+        if (distSq <= range * range) {
+            visibleIndices[visibleCount++] = i;
+        }
+    }
+
+    uint baseOffset   = 0u;
+    uint writtenCount = 0u;
+    if (visibleCount > 0u) {
+        baseOffset = atomicAdd(uCounter.globalIndexCount, visibleCount);
+        if (baseOffset < uCluster.maxLightIndices) {
+            writtenCount = min(visibleCount, uCluster.maxLightIndices - baseOffset);
+            for (uint k = 0u; k < writtenCount; ++k) {
+                uLightIndices.indices[baseOffset + k] = visibleIndices[k];
+            }
+        }
+    }
+
+    uLightGrid.cells[clusterIdx].offset = baseOffset;
+    uLightGrid.cells[clusterIdx].count  = writtenCount;
+}

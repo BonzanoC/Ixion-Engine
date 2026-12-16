@@ -4,6 +4,7 @@ add_library(IxionEngine STATIC
     src/AssetLoader.cpp
     src/Camera.cpp
     src/Material.cpp
+    src/Light.cpp
 )
 
 add_library(Ixion::Engine ALIAS IxionEngine)

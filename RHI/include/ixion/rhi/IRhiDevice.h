@@ -25,6 +25,10 @@ public:
                                                const void* data,
                                                usize sizeBytes,
                                                usize offsetBytes = 0) noexcept = 0;
+    virtual bool              ReadbackBufferData(RhiBufferHandle handle,
+                                                 void* outData,
+                                                 usize sizeBytes,
+                                                 usize offsetBytes = 0) noexcept = 0;
 
     virtual RhiTextureHandle  CreateTexture(const RhiTextureDesc& desc) noexcept = 0;
     virtual void              DestroyTexture(RhiTextureHandle handle) noexcept = 0;
@@ -49,7 +53,15 @@ public:
     virtual void              DestroyShader(RhiShaderHandle handle) noexcept = 0;
 
     virtual RhiPipelineHandle CreateGraphicsPipeline(const RhiGraphicsPipelineDesc& desc) noexcept = 0;
+    virtual RhiPipelineHandle CreateComputePipeline(const RhiComputePipelineDesc& desc) noexcept = 0;
     virtual void              DestroyPipeline(RhiPipelineHandle handle) noexcept = 0;
+
+    virtual RhiQueryPoolHandle CreateTimestampQueryPool(const RhiQueryPoolDesc& desc) noexcept = 0;
+    virtual void               DestroyQueryPool(RhiQueryPoolHandle handle) noexcept = 0;
+    virtual bool               ResolveTimestampQueries(RhiQueryPoolHandle pool,
+                                                       u32 firstQuery,
+                                                       u32 queryCount,
+                                                       std::span<u64> outTimestamps) noexcept = 0;
 
     virtual IRhiCommandList*  BeginCommandList() noexcept = 0;
     virtual bool              SubmitCommandList(IRhiCommandList* cmdList,

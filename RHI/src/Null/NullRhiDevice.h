@@ -40,17 +40,42 @@ public:
                      i32 vertexOffset,
                      u32 firstInstance) noexcept override;
 
+    void SetDepthBias(f32 constantFactor, f32 clamp, f32 slopeFactor) noexcept override;
+
+    bool BindComputePipeline(RhiPipelineHandle pipeline) noexcept override;
+    bool BindComputeDescriptorSet(u32 setIndex,
+                                  RhiPipelineHandle pipeline,
+                                  RhiDescriptorSetHandle set) noexcept override;
+    bool Dispatch(u32 groupCountX, u32 groupCountY, u32 groupCountZ) noexcept override;
+
+    bool BufferBarrier(std::span<const RhiBufferBarrier> barriers) noexcept override;
+    bool TextureBarrier(std::span<const RhiTextureBarrier> barriers) noexcept override;
+
+    bool FillBuffer(RhiBufferHandle buffer, usize offsetBytes, usize sizeBytes, u32 value) noexcept override;
+    bool CopyBuffer(RhiBufferHandle src,
+                    usize srcOffset,
+                    RhiBufferHandle dst,
+                    usize dstOffset,
+                    usize sizeBytes) noexcept override;
+
+    bool ResetQueryPool(RhiQueryPoolHandle pool, u32 firstQuery, u32 queryCount) noexcept override;
+    bool WriteTimestamp(RhiQueryPoolHandle pool,
+                        u32 queryIndex,
+                        RhiPipelineStageFlags stage) noexcept override;
+
     bool IsRecording() const noexcept { return m_recording; }
     bool IsSubmittedReady() const noexcept { return m_closed && !m_inRenderPass; }
     u32  GetRecordedDrawCount() const noexcept { return m_drawCount; }
     void MarkSubmitted() noexcept { m_closed = false; }
 
 private:
-    const NullRhiDevice* m_device       = nullptr;
-    bool                 m_recording    = false;
-    bool                 m_closed       = false;
-    bool                 m_inRenderPass = false;
-    u32                  m_drawCount    = 0;
+    const NullRhiDevice* m_device                = nullptr;
+    bool                 m_recording             = false;
+    bool                 m_closed                = false;
+    bool                 m_inRenderPass          = false;
+    u32                  m_drawCount             = 0;
+    RhiPipelineHandle    m_boundGraphicsPipeline{};
+    RhiPipelineHandle    m_boundComputePipeline{};
 };
 
 class NullRhiSwapchain final : public IRhiSwapchain {
@@ -100,6 +125,10 @@ public:
                                        const void* data,
                                        usize sizeBytes,
                                        usize offsetBytes) noexcept override;
+    bool              ReadbackBufferData(RhiBufferHandle handle,
+                                         void* outData,
+                                         usize sizeBytes,
+                                         usize offsetBytes) noexcept override;
 
     RhiTextureHandle  CreateTexture(const RhiTextureDesc& desc) noexcept override;
     void              DestroyTexture(RhiTextureHandle handle) noexcept override;
@@ -124,7 +153,15 @@ public:
     void              DestroyShader(RhiShaderHandle handle) noexcept override;
 
     RhiPipelineHandle CreateGraphicsPipeline(const RhiGraphicsPipelineDesc& desc) noexcept override;
+    RhiPipelineHandle CreateComputePipeline(const RhiComputePipelineDesc& desc) noexcept override;
     void              DestroyPipeline(RhiPipelineHandle handle) noexcept override;
+
+    RhiQueryPoolHandle CreateTimestampQueryPool(const RhiQueryPoolDesc& desc) noexcept override;
+    void               DestroyQueryPool(RhiQueryPoolHandle handle) noexcept override;
+    bool               ResolveTimestampQueries(RhiQueryPoolHandle pool,
+                                               u32 firstQuery,
+                                               u32 queryCount,
+                                               std::span<u64> outTimestamps) noexcept override;
 
     IRhiCommandList*  BeginCommandList() noexcept override;
     bool              SubmitCommandList(IRhiCommandList* cmdList,
@@ -132,28 +169,44 @@ public:
                                         u32 swapchainImageIndex) noexcept override;
     void              WaitIdle() noexcept override;
 
+    bool IsPipelineBindPoint(RhiPipelineHandle pipeline, RhiPipelineBindPoint expectedBindPoint) const noexcept;
     bool ValidateBindDescriptorSet(u32 setIndex,
                                    RhiPipelineHandle pipeline,
-                                   RhiDescriptorSetHandle set) const noexcept;
+                                   RhiDescriptorSetHandle set,
+                                   RhiPipelineBindPoint expectedBindPoint) const noexcept;
     bool ValidatePushConstants(RhiPipelineHandle pipeline,
                                RhiShaderStageFlags stages,
                                u32 offset,
                                u32 size,
                                const void* data) const noexcept;
+    bool ValidateOffscreenRenderPass(const RhiRenderPassBeginDesc& desc) const noexcept;
+    bool ValidateBufferBarrier(const RhiBufferBarrier& barrier) const noexcept;
+    bool ValidateTextureBarrier(const RhiTextureBarrier& barrier) const noexcept;
+    bool ValidateFillBuffer(RhiBufferHandle buffer, usize offsetBytes, usize sizeBytes) const noexcept;
+    bool ValidateCopyBuffer(RhiBufferHandle src,
+                            usize srcOffset,
+                            RhiBufferHandle dst,
+                            usize dstOffset,
+                            usize sizeBytes) const noexcept;
+    bool ValidateQueryPoolRange(RhiQueryPoolHandle pool, u32 firstQuery, u32 queryCount) const noexcept;
+    bool ValidateWriteTimestamp(RhiQueryPoolHandle pool, u32 queryIndex) const noexcept;
 
 private:
     struct NullBufferEntry {
-        usize          sizeBytes = 0;
-        RhiBufferUsage usage     = RhiBufferUsage::None;
+        usize          sizeBytes   = 0;
+        RhiBufferUsage usage       = RhiBufferUsage::None;
+        RhiMemoryUsage memoryUsage = RhiMemoryUsage::GpuOnly;
     };
 
     struct NullTextureEntry {
-        u32             width     = 0;
-        u32             height    = 0;
-        u32             mipLevels = 1;
-        RhiFormat       format    = RhiFormat::Unknown;
-        RhiTextureUsage usage     = RhiTextureUsage::None;
-        usize           estBytes  = 0;
+        u32             width       = 0;
+        u32             height      = 0;
+        u32             mipLevels   = 1;
+        RhiFormat       format      = RhiFormat::Unknown;
+        RhiTextureUsage usage       = RhiTextureUsage::None;
+        RhiTextureType  type        = RhiTextureType::Texture2D;
+        u32             arrayLayers = 1;
+        usize           estBytes    = 0;
     };
 
     struct NullSamplerEntry {
@@ -163,11 +216,14 @@ private:
         RhiAddressMode addressV      = RhiAddressMode::Repeat;
         RhiAddressMode addressW      = RhiAddressMode::Repeat;
         f32            maxAnisotropy = 0.0f;
+        bool           compareEnable = false;
+        RhiCompareOp   compareOp     = RhiCompareOp::LessOrEqual;
     };
 
     struct NullDescriptorSetLayoutEntry {
         std::array<RhiDescriptorBinding, kMaxDescriptorBindingsPerSet> bindings{};
-        u32 bindingCount = 0;
+        u32  bindingCount        = 0;
+        bool updateAfterBindPool = false;
     };
 
     struct NullDescriptorSetEntry {
@@ -180,25 +236,32 @@ private:
     };
 
     struct NullPipelineEntry {
-        RhiShaderHandle vertexShader{};
-        RhiShaderHandle fragmentShader{};
+        RhiPipelineBindPoint bindPoint = RhiPipelineBindPoint::Graphics;
+        RhiShaderHandle      vertexShader{};
+        RhiShaderHandle      fragmentShader{};
+        RhiShaderHandle      computeShader{};
         std::array<RhiDescriptorSetLayoutHandle, kMaxDescriptorSetsPerPipeline> descriptorSetLayouts{};
         u32 descriptorSetLayoutCount = 0;
         std::array<RhiPushConstantRange, kMaxPushConstantRangesPerPipeline> pushConstantRanges{};
         u32 pushConstantRangeCount = 0;
     };
 
+    struct NullQueryPoolEntry {
+        u32 queryCount = 0;
+    };
+
     GpuCapabilities    m_gpuCaps{};
     usize              m_allocatedGpuBytes = 0;
     NullRhiCommandList m_commandList;
 
-    rhi::detail::HandlePool<NullBufferEntry, RhiBufferHandle>                       m_buffers{};
-    rhi::detail::HandlePool<NullTextureEntry, RhiTextureHandle>                     m_textures{};
-    rhi::detail::HandlePool<NullSamplerEntry, RhiSamplerHandle>                     m_samplers{};
+    rhi::detail::HandlePool<NullBufferEntry, RhiBufferHandle>                           m_buffers{};
+    rhi::detail::HandlePool<NullTextureEntry, RhiTextureHandle>                         m_textures{};
+    rhi::detail::HandlePool<NullSamplerEntry, RhiSamplerHandle>                         m_samplers{};
     rhi::detail::HandlePool<NullDescriptorSetLayoutEntry, RhiDescriptorSetLayoutHandle> m_descriptorSetLayouts{};
-    rhi::detail::HandlePool<NullDescriptorSetEntry, RhiDescriptorSetHandle>         m_descriptorSets{};
-    rhi::detail::HandlePool<NullShaderEntry, RhiShaderHandle>                       m_shaders{};
-    rhi::detail::HandlePool<NullPipelineEntry, RhiPipelineHandle>                   m_pipelines{};
+    rhi::detail::HandlePool<NullDescriptorSetEntry, RhiDescriptorSetHandle>             m_descriptorSets{};
+    rhi::detail::HandlePool<NullShaderEntry, RhiShaderHandle>                           m_shaders{};
+    rhi::detail::HandlePool<NullPipelineEntry, RhiPipelineHandle>                       m_pipelines{};
+    rhi::detail::HandlePool<NullQueryPoolEntry, RhiQueryPoolHandle>                     m_queryPools{};
 };
 
 } // namespace ixion

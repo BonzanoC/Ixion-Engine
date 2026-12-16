@@ -2,6 +2,7 @@
 #include "ixion/core/Log.h"
 
 #include <cmath>
+#include <cstring>
 #include <limits>
 
 namespace ixion {
@@ -31,17 +32,38 @@ usize BytesPerPixel(RhiFormat format) noexcept {
         case RhiFormat::RGBA8_UNORM:
         case RhiFormat::D32_FLOAT:
         case RhiFormat::D24_UNORM_S8_UINT:
+        case RhiFormat::R16G16_FLOAT:
             return 4;
         case RhiFormat::R32G32_FLOAT:
+        case RhiFormat::RGBA16_FLOAT:
             return 8;
         case RhiFormat::R32G32B32_FLOAT:
             return 12;
         case RhiFormat::R32G32B32A32_FLOAT:
+        case RhiFormat::RGBA32_FLOAT:
             return 16;
         case RhiFormat::Unknown:
             return 0;
     }
     return 0;
+}
+
+u32 MaxPossibleMips(u32 width, u32 height) noexcept {
+    u32 dim  = (width > height) ? width : height;
+    u32 mips = 1U;
+    while (dim > 1U) {
+        dim >>= 1U;
+        ++mips;
+    }
+    return mips;
+}
+
+u32 MipDimension(u32 baseDim, u32 mipLevel) noexcept {
+    if (mipLevel >= 32U) {
+        return 1U;
+    }
+    const u32 shifted = baseDim >> mipLevel;
+    return (shifted > 0U) ? shifted : 1U;
 }
 
 } // namespace
@@ -52,10 +74,12 @@ bool NullRhiCommandList::Begin() noexcept {
     if (m_recording) {
         return false;
     }
-    m_recording    = true;
-    m_closed       = false;
-    m_inRenderPass = false;
-    m_drawCount    = 0;
+    m_recording             = true;
+    m_closed                = false;
+    m_inRenderPass          = false;
+    m_drawCount             = 0;
+    m_boundGraphicsPipeline = {};
+    m_boundComputePipeline  = {};
     return true;
 }
 
@@ -72,8 +96,24 @@ void NullRhiCommandList::BeginRenderPass(const RhiRenderPassBeginDesc& desc) noe
     if (!m_recording || m_inRenderPass) {
         return;
     }
-    if (desc.depth.enableDepth && (desc.swapchain == nullptr || !desc.swapchain->HasDepthBuffer())) {
-        IX_LOG_WARN("RHI", "NullRhiCommandList::BeginRenderPass rejected: depth enabled on swapchain without depth buffer.");
+
+    const bool hasOffscreenAttachments = (desc.colorAttachmentCount > 0U) || desc.depthAttachment.texture.IsValid();
+    if (desc.swapchain != nullptr && hasOffscreenAttachments) {
+        IX_LOG_WARN("RHI", "NullRhiCommandList::BeginRenderPass rejected: cannot mix swapchain with offscreen attachments.");
+        return;
+    }
+
+    if (desc.swapchain != nullptr) {
+        if (desc.depth.enableDepth && !desc.swapchain->HasDepthBuffer()) {
+            IX_LOG_WARN("RHI", "NullRhiCommandList::BeginRenderPass rejected: depth enabled on swapchain without depth buffer.");
+            return;
+        }
+        m_inRenderPass = true;
+        return;
+    }
+
+    if (m_device == nullptr || !m_device->ValidateOffscreenRenderPass(desc)) {
+        IX_LOG_WARN("RHI", "NullRhiCommandList::BeginRenderPass rejected: invalid offscreen render pass descriptor.");
         return;
     }
     m_inRenderPass = true;
@@ -94,7 +134,14 @@ void NullRhiCommandList::SetScissor(const RhiRect2D& scissor) noexcept {
 }
 
 void NullRhiCommandList::BindPipeline(RhiPipelineHandle pipeline) noexcept {
-    (void)pipeline;
+    if (!m_recording || m_device == nullptr) {
+        return;
+    }
+    if (!m_device->IsPipelineBindPoint(pipeline, RhiPipelineBindPoint::Graphics)) {
+        m_boundGraphicsPipeline = {};
+        return;
+    }
+    m_boundGraphicsPipeline = pipeline;
 }
 
 bool NullRhiCommandList::BindDescriptorSet(u32 setIndex,
@@ -103,7 +150,7 @@ bool NullRhiCommandList::BindDescriptorSet(u32 setIndex,
     if (!m_recording || m_device == nullptr) {
         return false;
     }
-    return m_device->ValidateBindDescriptorSet(setIndex, pipeline, set);
+    return m_device->ValidateBindDescriptorSet(setIndex, pipeline, set, RhiPipelineBindPoint::Graphics);
 }
 
 bool NullRhiCommandList::PushConstants(RhiPipelineHandle pipeline,
@@ -152,6 +199,105 @@ void NullRhiCommandList::DrawIndexed(u32 indexCount,
     if (m_recording && m_inRenderPass) {
         ++m_drawCount;
     }
+}
+
+void NullRhiCommandList::SetDepthBias(f32 constantFactor, f32 clamp, f32 slopeFactor) noexcept {
+    (void)constantFactor;
+    (void)clamp;
+    (void)slopeFactor;
+}
+
+bool NullRhiCommandList::BindComputePipeline(RhiPipelineHandle pipeline) noexcept {
+    if (!m_recording || m_device == nullptr) {
+        return false;
+    }
+    if (!m_device->IsPipelineBindPoint(pipeline, RhiPipelineBindPoint::Compute)) {
+        return false;
+    }
+    m_boundComputePipeline = pipeline;
+    return true;
+}
+
+bool NullRhiCommandList::BindComputeDescriptorSet(u32 setIndex,
+                                                  RhiPipelineHandle pipeline,
+                                                  RhiDescriptorSetHandle set) noexcept {
+    if (!m_recording || m_device == nullptr) {
+        return false;
+    }
+    return m_device->ValidateBindDescriptorSet(setIndex, pipeline, set, RhiPipelineBindPoint::Compute);
+}
+
+bool NullRhiCommandList::Dispatch(u32 groupCountX, u32 groupCountY, u32 groupCountZ) noexcept {
+    if (!m_recording || m_inRenderPass || m_device == nullptr) {
+        return false;
+    }
+    if (!m_boundComputePipeline.IsValid() ||
+        !m_device->IsPipelineBindPoint(m_boundComputePipeline, RhiPipelineBindPoint::Compute)) {
+        return false;
+    }
+    if (groupCountX == 0U || groupCountY == 0U || groupCountZ == 0U) {
+        return false;
+    }
+    return true;
+}
+
+bool NullRhiCommandList::BufferBarrier(std::span<const RhiBufferBarrier> barriers) noexcept {
+    if (!m_recording || m_inRenderPass || m_device == nullptr || barriers.empty()) {
+        return false;
+    }
+    for (const RhiBufferBarrier& barrier : barriers) {
+        if (!m_device->ValidateBufferBarrier(barrier)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool NullRhiCommandList::TextureBarrier(std::span<const RhiTextureBarrier> barriers) noexcept {
+    if (!m_recording || m_inRenderPass || m_device == nullptr || barriers.empty()) {
+        return false;
+    }
+    for (const RhiTextureBarrier& barrier : barriers) {
+        if (!m_device->ValidateTextureBarrier(barrier)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool NullRhiCommandList::FillBuffer(RhiBufferHandle buffer, usize offsetBytes, usize sizeBytes, u32 value) noexcept {
+    (void)value;
+    if (!m_recording || m_inRenderPass || m_device == nullptr) {
+        return false;
+    }
+    return m_device->ValidateFillBuffer(buffer, offsetBytes, sizeBytes);
+}
+
+bool NullRhiCommandList::CopyBuffer(RhiBufferHandle src,
+                                    usize srcOffset,
+                                    RhiBufferHandle dst,
+                                    usize dstOffset,
+                                    usize sizeBytes) noexcept {
+    if (!m_recording || m_inRenderPass || m_device == nullptr) {
+        return false;
+    }
+    return m_device->ValidateCopyBuffer(src, srcOffset, dst, dstOffset, sizeBytes);
+}
+
+bool NullRhiCommandList::ResetQueryPool(RhiQueryPoolHandle pool, u32 firstQuery, u32 queryCount) noexcept {
+    if (!m_recording || m_inRenderPass || m_device == nullptr) {
+        return false;
+    }
+    return m_device->ValidateQueryPoolRange(pool, firstQuery, queryCount);
+}
+
+bool NullRhiCommandList::WriteTimestamp(RhiQueryPoolHandle pool,
+                                        u32 queryIndex,
+                                        RhiPipelineStageFlags stage) noexcept {
+    if (!m_recording || m_device == nullptr || stage == RhiPipelineStageFlags::None) {
+        return false;
+    }
+    return m_device->ValidateWriteTimestamp(pool, queryIndex);
 }
 
 // --- NullRhiSwapchain ---
@@ -212,14 +358,15 @@ NullRhiDevice::~NullRhiDevice() {
     const RhiResourceStats stats = GetResourceStats();
     if (stats.HasLeaks()) {
         IX_LOG_WARN("RHI",
-                    "NullRhiDevice destroyed with live resources (buffers=%u, textures=%u, shaders=%u, pipelines=%u, samplers=%u, descLayouts=%u, descSets=%u).",
+                    "NullRhiDevice destroyed with live resources (buffers=%u, textures=%u, shaders=%u, pipelines=%u, samplers=%u, descLayouts=%u, descSets=%u, queryPools=%u).",
                     stats.liveBuffers,
                     stats.liveTextures,
                     stats.liveShaders,
                     stats.livePipelines,
                     stats.liveSamplers,
                     stats.liveDescriptorLayouts,
-                    stats.liveDescriptorSets);
+                    stats.liveDescriptorSets,
+                    stats.liveQueryPools);
     }
 }
 
@@ -232,6 +379,7 @@ RhiResourceStats NullRhiDevice::GetResourceStats() const noexcept {
     stats.liveSamplers          = m_samplers.GetLiveCount();
     stats.liveDescriptorLayouts = m_descriptorSetLayouts.GetLiveCount();
     stats.liveDescriptorSets    = m_descriptorSets.GetLiveCount();
+    stats.liveQueryPools        = m_queryPools.GetLiveCount();
     stats.allocatedGpuBytes     = m_allocatedGpuBytes;
     return stats;
 }
@@ -249,7 +397,7 @@ RhiBufferHandle NullRhiDevice::CreateBuffer(const RhiBufferDesc& desc) noexcept 
         return {};
     }
     m_allocatedGpuBytes += desc.sizeBytes;
-    return m_buffers.Emplace(NullBufferEntry{desc.sizeBytes, desc.usage});
+    return m_buffers.Emplace(NullBufferEntry{desc.sizeBytes, desc.usage, desc.memoryUsage});
 }
 
 void NullRhiDevice::DestroyBuffer(RhiBufferHandle handle) noexcept {
@@ -275,19 +423,70 @@ bool NullRhiDevice::UploadBufferData(RhiBufferHandle handle,
     return true;
 }
 
+bool NullRhiDevice::ReadbackBufferData(RhiBufferHandle handle,
+                                       void* outData,
+                                       usize sizeBytes,
+                                       usize offsetBytes) noexcept {
+    const NullBufferEntry* entry = m_buffers.Get(handle);
+    if (entry == nullptr || outData == nullptr || sizeBytes == 0) {
+        return false;
+    }
+    if (entry->memoryUsage != RhiMemoryUsage::GpuToCpu) {
+        return false;
+    }
+    if (offsetBytes > entry->sizeBytes || sizeBytes > (entry->sizeBytes - offsetBytes)) {
+        return false;
+    }
+    std::memset(outData, 0, sizeBytes);
+    return true;
+}
+
 RhiTextureHandle NullRhiDevice::CreateTexture(const RhiTextureDesc& desc) noexcept {
     const usize bpp = BytesPerPixel(desc.format);
-    if (desc.width == 0 || desc.height == 0 || desc.mipLevels == 0 ||
-        desc.usage == RhiTextureUsage::None || bpp == 0) {
+    if (desc.width == 0U || desc.height == 0U || desc.mipLevels == 0U ||
+        desc.arrayLayers == 0U || desc.usage == RhiTextureUsage::None || bpp == 0U) {
         return {};
     }
-    const u64 pixelCount = static_cast<u64>(desc.width) * static_cast<u64>(desc.height);
-    if (pixelCount > (static_cast<u64>(std::numeric_limits<usize>::max()) / static_cast<u64>(bpp))) {
+    if (desc.type == RhiTextureType::TextureCube) {
+        if (desc.width != desc.height || desc.arrayLayers < 6U || (desc.arrayLayers % 6U) != 0U) {
+            return {};
+        }
+    }
+    if (desc.mipLevels > MaxPossibleMips(desc.width, desc.height)) {
         return {};
     }
-    const usize estBytes = static_cast<usize>(pixelCount) * bpp;
+
+    u64 totalBytes = 0;
+    for (u32 mip = 0; mip < desc.mipLevels; ++mip) {
+        const u32 mw = MipDimension(desc.width, mip);
+        const u32 mh = MipDimension(desc.height, mip);
+        const u64 mipPixels = static_cast<u64>(mw) * static_cast<u64>(mh);
+        if (mipPixels > (static_cast<u64>(std::numeric_limits<usize>::max()) / static_cast<u64>(bpp))) {
+            return {};
+        }
+        const u64 mipBytes = mipPixels * static_cast<u64>(bpp);
+        if (mipBytes > (static_cast<u64>(std::numeric_limits<usize>::max()) / static_cast<u64>(desc.arrayLayers))) {
+            return {};
+        }
+        const u64 layerBytes = mipBytes * static_cast<u64>(desc.arrayLayers);
+        if (layerBytes > (static_cast<u64>(std::numeric_limits<usize>::max()) - totalBytes)) {
+            return {};
+        }
+        totalBytes += layerBytes;
+    }
+
+    const usize estBytes = static_cast<usize>(totalBytes);
     m_allocatedGpuBytes += estBytes;
-    return m_textures.Emplace(NullTextureEntry{desc.width, desc.height, desc.mipLevels, desc.format, desc.usage, estBytes});
+    return m_textures.Emplace(NullTextureEntry{
+        desc.width,
+        desc.height,
+        desc.mipLevels,
+        desc.format,
+        desc.usage,
+        desc.type,
+        desc.arrayLayers,
+        estBytes
+    });
 }
 
 void NullRhiDevice::DestroyTexture(RhiTextureHandle handle) noexcept {
@@ -344,7 +543,9 @@ RhiSamplerHandle NullRhiDevice::CreateSampler(const RhiSamplerDesc& desc) noexce
         desc.addressU,
         desc.addressV,
         desc.addressW,
-        desc.maxAnisotropy
+        desc.maxAnisotropy,
+        desc.compareEnable,
+        desc.compareOp
     });
 }
 
@@ -358,11 +559,15 @@ RhiDescriptorSetLayoutHandle NullRhiDevice::CreateDescriptorSetLayout(const RhiD
     }
 
     NullDescriptorSetLayoutEntry entry{};
-    entry.bindingCount = desc.bindingCount;
+    entry.bindingCount        = desc.bindingCount;
+    entry.updateAfterBindPool = desc.updateAfterBindPool;
 
     for (u32 i = 0; i < desc.bindingCount; ++i) {
         const RhiDescriptorBinding& b = desc.bindings[i];
-        if (b.count == 0U || b.stages == RhiShaderStageFlags::None) {
+        if (b.count == 0U || b.count > kDefaultMaxBindlessTextures || b.stages == RhiShaderStageFlags::None) {
+            return {};
+        }
+        if (HasFlag(b.flags, RhiDescriptorBindingFlags::UpdateAfterBind) && !desc.updateAfterBindPool) {
             return {};
         }
         for (u32 j = 0; j < i; ++j) {
@@ -447,6 +652,29 @@ bool NullRhiDevice::UpdateDescriptorSet(const RhiDescriptorWrite& write) noexcep
             if (m_samplers.Get(write.sampler) == nullptr) {
                 return false;
             }
+            if (write.mipLevel >= texEntry->mipLevels || write.baseArrayLayer >= texEntry->arrayLayers) {
+                return false;
+            }
+            if (write.arrayLayerCount != kAllSubresources &&
+                write.arrayLayerCount > (texEntry->arrayLayers - write.baseArrayLayer)) {
+                return false;
+            }
+            return true;
+        }
+
+        case RhiDescriptorType::StorageImage: {
+            const NullTextureEntry* texEntry = m_textures.Get(write.texture);
+            if (texEntry == nullptr || IsDepthFormat(texEntry->format) ||
+                !HasFlag(texEntry->usage, RhiTextureUsage::Storage)) {
+                return false;
+            }
+            if (write.mipLevel >= texEntry->mipLevels || write.baseArrayLayer >= texEntry->arrayLayers) {
+                return false;
+            }
+            if (write.arrayLayerCount != kAllSubresources &&
+                write.arrayLayerCount > (texEntry->arrayLayers - write.baseArrayLayer)) {
+                return false;
+            }
             return true;
         }
     }
@@ -466,12 +694,62 @@ void NullRhiDevice::DestroyShader(RhiShaderHandle handle) noexcept {
 
 RhiPipelineHandle NullRhiDevice::CreateGraphicsPipeline(const RhiGraphicsPipelineDesc& desc) noexcept {
     const NullShaderEntry* vs = m_shaders.Get(desc.vertexShader);
-    const NullShaderEntry* fs = m_shaders.Get(desc.fragmentShader);
-    if (vs == nullptr || fs == nullptr ||
-        vs->stage != RhiShaderStage::Vertex || fs->stage != RhiShaderStage::Fragment) {
+    if (vs == nullptr || vs->stage != RhiShaderStage::Vertex) {
         return {};
     }
-    if (desc.colorFormat == RhiFormat::Unknown) {
+    if (desc.colorFormat == RhiFormat::Unknown && desc.depthFormat == RhiFormat::Unknown) {
+        return {};
+    }
+    if (desc.colorFormat != RhiFormat::Unknown && IsDepthFormat(desc.colorFormat)) {
+        return {};
+    }
+    if (desc.depthFormat != RhiFormat::Unknown && !IsDepthFormat(desc.depthFormat)) {
+        return {};
+    }
+    if (desc.colorFormat != RhiFormat::Unknown) {
+        const NullShaderEntry* fs = m_shaders.Get(desc.fragmentShader);
+        if (fs == nullptr || fs->stage != RhiShaderStage::Fragment) {
+            return {};
+        }
+    } else if (desc.fragmentShader.IsValid()) {
+        const NullShaderEntry* fs = m_shaders.Get(desc.fragmentShader);
+        if (fs == nullptr || fs->stage != RhiShaderStage::Fragment) {
+            return {};
+        }
+    }
+    if (desc.descriptorSetLayouts.size() > kMaxDescriptorSetsPerPipeline ||
+        desc.pushConstantRanges.size() > kMaxPushConstantRangesPerPipeline) {
+        return {};
+    }
+
+    NullPipelineEntry entry{};
+    entry.bindPoint      = RhiPipelineBindPoint::Graphics;
+    entry.vertexShader   = desc.vertexShader;
+    entry.fragmentShader = desc.fragmentShader;
+
+    for (usize i = 0; i < desc.descriptorSetLayouts.size(); ++i) {
+        if (m_descriptorSetLayouts.Get(desc.descriptorSetLayouts[i]) == nullptr) {
+            return {};
+        }
+        entry.descriptorSetLayouts[i] = desc.descriptorSetLayouts[i];
+    }
+    entry.descriptorSetLayoutCount = static_cast<u32>(desc.descriptorSetLayouts.size());
+
+    for (usize i = 0; i < desc.pushConstantRanges.size(); ++i) {
+        const RhiPushConstantRange& range = desc.pushConstantRanges[i];
+        if (!IsValidPushConstantRange(range.stages, range.offset, range.size)) {
+            return {};
+        }
+        entry.pushConstantRanges[i] = range;
+    }
+    entry.pushConstantRangeCount = static_cast<u32>(desc.pushConstantRanges.size());
+
+    return m_pipelines.Emplace(entry);
+}
+
+RhiPipelineHandle NullRhiDevice::CreateComputePipeline(const RhiComputePipelineDesc& desc) noexcept {
+    const NullShaderEntry* cs = m_shaders.Get(desc.computeShader);
+    if (cs == nullptr || cs->stage != RhiShaderStage::Compute) {
         return {};
     }
     if (desc.descriptorSetLayouts.size() > kMaxDescriptorSetsPerPipeline ||
@@ -480,8 +758,8 @@ RhiPipelineHandle NullRhiDevice::CreateGraphicsPipeline(const RhiGraphicsPipelin
     }
 
     NullPipelineEntry entry{};
-    entry.vertexShader   = desc.vertexShader;
-    entry.fragmentShader = desc.fragmentShader;
+    entry.bindPoint     = RhiPipelineBindPoint::Compute;
+    entry.computeShader = desc.computeShader;
 
     for (usize i = 0; i < desc.descriptorSetLayouts.size(); ++i) {
         if (m_descriptorSetLayouts.Get(desc.descriptorSetLayouts[i]) == nullptr) {
@@ -507,6 +785,30 @@ void NullRhiDevice::DestroyPipeline(RhiPipelineHandle handle) noexcept {
     (void)m_pipelines.Remove(handle);
 }
 
+RhiQueryPoolHandle NullRhiDevice::CreateTimestampQueryPool(const RhiQueryPoolDesc& desc) noexcept {
+    if (desc.queryCount == 0U) {
+        return {};
+    }
+    return m_queryPools.Emplace(NullQueryPoolEntry{desc.queryCount});
+}
+
+void NullRhiDevice::DestroyQueryPool(RhiQueryPoolHandle handle) noexcept {
+    (void)m_queryPools.Remove(handle);
+}
+
+bool NullRhiDevice::ResolveTimestampQueries(RhiQueryPoolHandle pool,
+                                            u32 firstQuery,
+                                            u32 queryCount,
+                                            std::span<u64> outTimestamps) noexcept {
+    if (!ValidateQueryPoolRange(pool, firstQuery, queryCount) || outTimestamps.size() < queryCount) {
+        return false;
+    }
+    for (u32 i = 0; i < queryCount; ++i) {
+        outTimestamps[i] = static_cast<u64>(firstQuery + i + 1U) * 1000ULL;
+    }
+    return true;
+}
+
 IRhiCommandList* NullRhiDevice::BeginCommandList() noexcept {
     if (!m_commandList.Begin()) {
         return nullptr;
@@ -529,11 +831,18 @@ bool NullRhiDevice::SubmitCommandList(IRhiCommandList* cmdList,
 void NullRhiDevice::WaitIdle() noexcept {
 }
 
+bool NullRhiDevice::IsPipelineBindPoint(RhiPipelineHandle pipeline, RhiPipelineBindPoint expectedBindPoint) const noexcept {
+    const NullPipelineEntry* pipeEntry = m_pipelines.Get(pipeline);
+    return pipeEntry != nullptr && pipeEntry->bindPoint == expectedBindPoint;
+}
+
 bool NullRhiDevice::ValidateBindDescriptorSet(u32 setIndex,
                                               RhiPipelineHandle pipeline,
-                                              RhiDescriptorSetHandle set) const noexcept {
+                                              RhiDescriptorSetHandle set,
+                                              RhiPipelineBindPoint expectedBindPoint) const noexcept {
     const NullPipelineEntry* pipeEntry = m_pipelines.Get(pipeline);
-    if (pipeEntry == nullptr || setIndex >= pipeEntry->descriptorSetLayoutCount) {
+    if (pipeEntry == nullptr || pipeEntry->bindPoint != expectedBindPoint ||
+        setIndex >= pipeEntry->descriptorSetLayoutCount) {
         return false;
     }
 
@@ -578,6 +887,135 @@ bool NullRhiDevice::ValidatePushConstants(RhiPipelineHandle pipeline,
         }
     }
     return covered;
+}
+
+bool NullRhiDevice::ValidateOffscreenRenderPass(const RhiRenderPassBeginDesc& desc) const noexcept {
+    if (desc.renderWidth == 0U || desc.renderHeight == 0U || desc.colorAttachmentCount > kMaxColorAttachments) {
+        return false;
+    }
+    if (desc.colorAttachmentCount == 0U && !desc.depthAttachment.texture.IsValid()) {
+        return false;
+    }
+
+    for (u32 i = 0; i < desc.colorAttachmentCount; ++i) {
+        const RhiRenderPassColorAttachment& att = desc.colorAttachments[i];
+        const NullTextureEntry* tex = m_textures.Get(att.texture);
+        if (tex == nullptr || IsDepthFormat(tex->format) || !HasFlag(tex->usage, RhiTextureUsage::ColorAttachment)) {
+            return false;
+        }
+        if (att.mipLevel >= tex->mipLevels || att.arrayLayer >= tex->arrayLayers) {
+            return false;
+        }
+        if (MipDimension(tex->width, att.mipLevel) != desc.renderWidth ||
+            MipDimension(tex->height, att.mipLevel) != desc.renderHeight) {
+            return false;
+        }
+    }
+
+    if (desc.depthAttachment.texture.IsValid()) {
+        const NullTextureEntry* depthTex = m_textures.Get(desc.depthAttachment.texture);
+        if (depthTex == nullptr || !IsDepthFormat(depthTex->format) ||
+            !HasFlag(depthTex->usage, RhiTextureUsage::DepthStencil)) {
+            return false;
+        }
+        if (desc.depthAttachment.mipLevel >= depthTex->mipLevels ||
+            desc.depthAttachment.arrayLayer >= depthTex->arrayLayers) {
+            return false;
+        }
+        if (MipDimension(depthTex->width, desc.depthAttachment.mipLevel) != desc.renderWidth ||
+            MipDimension(depthTex->height, desc.depthAttachment.mipLevel) != desc.renderHeight) {
+            return false;
+        }
+    }
+
+    return true;
+}
+
+bool NullRhiDevice::ValidateBufferBarrier(const RhiBufferBarrier& barrier) const noexcept {
+    const NullBufferEntry* buf = m_buffers.Get(barrier.buffer);
+    if (buf == nullptr ||
+        barrier.srcStage == RhiPipelineStageFlags::None ||
+        barrier.dstStage == RhiPipelineStageFlags::None) {
+        return false;
+    }
+    if (barrier.offset >= buf->sizeBytes) {
+        return false;
+    }
+    if (barrier.size != 0U && barrier.size > (buf->sizeBytes - barrier.offset)) {
+        return false;
+    }
+    return true;
+}
+
+bool NullRhiDevice::ValidateTextureBarrier(const RhiTextureBarrier& barrier) const noexcept {
+    const NullTextureEntry* tex = m_textures.Get(barrier.texture);
+    if (tex == nullptr ||
+        barrier.srcStage == RhiPipelineStageFlags::None ||
+        barrier.dstStage == RhiPipelineStageFlags::None ||
+        barrier.newLayout == RhiTextureLayout::Undefined) {
+        return false;
+    }
+    const RhiTextureSubresourceRange& sub = barrier.subresource;
+    if (sub.baseMipLevel >= tex->mipLevels || sub.baseArrayLayer >= tex->arrayLayers) {
+        return false;
+    }
+    if (sub.mipLevelCount != kAllSubresources && sub.mipLevelCount > (tex->mipLevels - sub.baseMipLevel)) {
+        return false;
+    }
+    if (sub.arrayLayerCount != kAllSubresources && sub.arrayLayerCount > (tex->arrayLayers - sub.baseArrayLayer)) {
+        return false;
+    }
+    return true;
+}
+
+bool NullRhiDevice::ValidateFillBuffer(RhiBufferHandle buffer, usize offsetBytes, usize sizeBytes) const noexcept {
+    const NullBufferEntry* buf = m_buffers.Get(buffer);
+    if (buf == nullptr || !HasFlag(buf->usage, RhiBufferUsage::TransferDst)) {
+        return false;
+    }
+    if (sizeBytes == 0U || (offsetBytes % 4U) != 0U || (sizeBytes % 4U) != 0U) {
+        return false;
+    }
+    if (offsetBytes > buf->sizeBytes || sizeBytes > (buf->sizeBytes - offsetBytes)) {
+        return false;
+    }
+    return true;
+}
+
+bool NullRhiDevice::ValidateCopyBuffer(RhiBufferHandle src,
+                                       usize srcOffset,
+                                       RhiBufferHandle dst,
+                                       usize dstOffset,
+                                       usize sizeBytes) const noexcept {
+    const NullBufferEntry* srcBuf = m_buffers.Get(src);
+    const NullBufferEntry* dstBuf = m_buffers.Get(dst);
+    if (srcBuf == nullptr || dstBuf == nullptr || sizeBytes == 0U) {
+        return false;
+    }
+    if (!HasFlag(srcBuf->usage, RhiBufferUsage::TransferSrc) ||
+        !HasFlag(dstBuf->usage, RhiBufferUsage::TransferDst)) {
+        return false;
+    }
+    if (srcOffset > srcBuf->sizeBytes || sizeBytes > (srcBuf->sizeBytes - srcOffset)) {
+        return false;
+    }
+    if (dstOffset > dstBuf->sizeBytes || sizeBytes > (dstBuf->sizeBytes - dstOffset)) {
+        return false;
+    }
+    return true;
+}
+
+bool NullRhiDevice::ValidateQueryPoolRange(RhiQueryPoolHandle pool, u32 firstQuery, u32 queryCount) const noexcept {
+    const NullQueryPoolEntry* entry = m_queryPools.Get(pool);
+    if (entry == nullptr || queryCount == 0U || firstQuery >= entry->queryCount) {
+        return false;
+    }
+    return queryCount <= (entry->queryCount - firstQuery);
+}
+
+bool NullRhiDevice::ValidateWriteTimestamp(RhiQueryPoolHandle pool, u32 queryIndex) const noexcept {
+    const NullQueryPoolEntry* entry = m_queryPools.Get(pool);
+    return entry != nullptr && queryIndex < entry->queryCount;
 }
 
 } // namespace ixion

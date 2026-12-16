@@ -1,0 +1,89 @@
+#version 450
+
+layout(local_size_x = 4, local_size_y = 4, local_size_z = 4) in;
+
+layout(set = 0, binding = 0, std140) uniform ClusterParamsUBO {
+    mat4  invProj;
+    mat4  view;
+    uint  gridDimX;
+    uint  gridDimY;
+    uint  gridDimZ;
+    uint  totalClusters;
+    uint  screenWidth;
+    uint  screenHeight;
+    uint  lightCount;
+    uint  maxLightsPerCluster;
+    float zNear;
+    float zFar;
+    float sliceScale;
+    float sliceBias;
+    uint  debugMode;
+    uint  maxLightIndices;
+    uint  pad0;
+    uint  pad1;
+} uCluster;
+
+struct ClusterAabb {
+    vec4 minPoint;
+    vec4 maxPoint;
+};
+
+layout(set = 0, binding = 1, std430) writeonly buffer ClusterAabbBuffer {
+    ClusterAabb aabbs[];
+} uClusterAabbs;
+
+vec3 UnprojectNearVulkan(vec2 ndcXY) {
+    vec4 viewPos = uCluster.invProj * vec4(ndcXY, 0.0, 1.0);
+    return viewPos.xyz / viewPos.w;
+}
+
+vec3 IntersectRayWithNegativeZPlane(vec3 nearCorner, float positiveDepth) {
+    // Camera looks down -Z, so nearCorner.z == -zNear < 0 and (-positiveDepth / nearCorner.z) > 0.
+    return nearCorner * (-positiveDepth / nearCorner.z);
+}
+
+void main() {
+    uvec3 coord = gl_GlobalInvocationID;
+    if (coord.x >= uCluster.gridDimX ||
+        coord.y >= uCluster.gridDimY ||
+        coord.z >= uCluster.gridDimZ) {
+        return;
+    }
+
+    vec2 invGridXY = vec2(1.0) / vec2(float(uCluster.gridDimX), float(uCluster.gridDimY));
+    vec2 uvMin     = vec2(coord.xy) * invGridXY;
+    vec2 uvMax     = vec2(coord.xy + uvec2(1u)) * invGridXY;
+
+    // Vulkan NDC with PerspectiveVulkan (proj[1][1] < 0):
+    // uv.y == 0 (top) -> ndc.y == -1 -> +Y in view space.
+    vec2 ndcMin = uvMin * 2.0 - 1.0;
+    vec2 ndcMax = uvMax * 2.0 - 1.0;
+
+    vec3 c00 = UnprojectNearVulkan(vec2(ndcMin.x, ndcMin.y));
+    vec3 c10 = UnprojectNearVulkan(vec2(ndcMax.x, ndcMin.y));
+    vec3 c01 = UnprojectNearVulkan(vec2(ndcMin.x, ndcMax.y));
+    vec3 c11 = UnprojectNearVulkan(vec2(ndcMax.x, ndcMax.y));
+
+    float zRatio   = uCluster.zFar / max(uCluster.zNear, 1e-5);
+    float tileNear = uCluster.zNear * pow(zRatio, float(coord.z) / float(uCluster.gridDimZ));
+    float tileFar  = uCluster.zNear * pow(zRatio, float(coord.z + 1u) / float(uCluster.gridDimZ));
+
+    vec3 n00 = IntersectRayWithNegativeZPlane(c00, tileNear);
+    vec3 n10 = IntersectRayWithNegativeZPlane(c10, tileNear);
+    vec3 n01 = IntersectRayWithNegativeZPlane(c01, tileNear);
+    vec3 n11 = IntersectRayWithNegativeZPlane(c11, tileNear);
+
+    vec3 f00 = IntersectRayWithNegativeZPlane(c00, tileFar);
+    vec3 f10 = IntersectRayWithNegativeZPlane(c10, tileFar);
+    vec3 f01 = IntersectRayWithNegativeZPlane(c01, tileFar);
+    vec3 f11 = IntersectRayWithNegativeZPlane(c11, tileFar);
+
+    vec3 minP = min(min(min(n00, n10), min(n01, n11)), min(min(f00, f10), min(f01, f11)));
+    vec3 maxP = max(max(max(n00, n10), max(n01, n11)), max(max(f00, f10), max(f01, f11)));
+
+    uint clusterIdx = coord.x +
+                      coord.y * uCluster.gridDimX +
+                      coord.z * uCluster.gridDimX * uCluster.gridDimY;
+    uClusterAabbs.aabbs[clusterIdx].minPoint = vec4(minP, 0.0);
+    uClusterAabbs.aabbs[clusterIdx].maxPoint = vec4(maxP, 0.0);
+}

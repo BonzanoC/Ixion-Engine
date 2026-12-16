@@ -44,6 +44,22 @@ struct ImageData {
     }
 };
 
+struct HdrImageData {
+    u32              width    = 0;
+    u32              height   = 0;
+    u32              channels = 4; // Always RGBA32F linear (4 float channels)
+    std::vector<f32> pixels{};
+
+    bool IsValid() const noexcept {
+        return width > 0 &&
+               height > 0 &&
+               channels == 4U &&
+               pixels.size() == static_cast<usize>(width) * static_cast<usize>(height) * 4ULL;
+    }
+};
+
 MeshData CreateUnitCubeMesh() noexcept;
+MeshData CreateUvSphereMesh(u32 stacks = 24, u32 slices = 32, f32 radius = 0.5f) noexcept;
+MeshData CreatePlaneMesh(f32 width = 20.0f, f32 depth = 20.0f, f32 uvScale = 1.0f) noexcept;
 
 } // namespace ixion

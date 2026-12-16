@@ -1,0 +1,44 @@
+#version 450
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) uniform sampler2D uEquirectMap;
+layout(set = 0, binding = 1, rgba16f) uniform writeonly image2DArray uOutCube;
+
+layout(push_constant) uniform EquirectPush {
+    uint faceSize;
+    uint pad;
+} uPush;
+
+const float PI     = 3.14159265359;
+const float TWO_PI = 6.28318530718;
+
+vec3 CubeFaceDirection(uint face, vec2 uv) {
+    float s = uv.x * 2.0 - 1.0;
+    float t = uv.y * 2.0 - 1.0;
+    if (face == 0u) return normalize(vec3( 1.0, -t, -s)); // +X
+    if (face == 1u) return normalize(vec3(-1.0, -t,  s)); // -X
+    if (face == 2u) return normalize(vec3(   s,  1.0,  t)); // +Y
+    if (face == 3u) return normalize(vec3(   s, -1.0, -t)); // -Y
+    if (face == 4u) return normalize(vec3(   s, -t,  1.0)); // +Z
+    return normalize(vec3(-s, -t, -1.0));                   // -Z
+}
+
+void main() {
+    uvec3 coord = gl_GlobalInvocationID;
+    if (coord.x >= uPush.faceSize || coord.y >= uPush.faceSize || coord.z >= 6u) {
+        return;
+    }
+
+    vec2 uv  = (vec2(coord.xy) + vec2(0.5)) / float(uPush.faceSize);
+    vec3 dir = CubeFaceDirection(coord.z, uv);
+
+    // Top row (v = 0) is zenith (+Y), matching Radiance .hdr and CreateProceduralSkyHdrImage
+    vec2 eqUv = vec2(atan(dir.z, dir.x) / TWO_PI + 0.5,
+                     0.5 - asin(clamp(dir.y, -1.0, 1.0)) / PI);
+
+    vec3 radiance = textureLod(uEquirectMap, eqUv, 0.0).rgb;
+    radiance      = clamp(radiance, vec3(0.0), vec3(64.0));
+
+    imageStore(uOutCube, ivec3(coord), vec4(radiance, 1.0));
+}

@@ -31,7 +31,10 @@ enum class RhiFormat : u8 {
     D24_UNORM_S8_UINT,
     R32G32_FLOAT,
     R32G32B32_FLOAT,
-    R32G32B32A32_FLOAT
+    R32G32B32A32_FLOAT,
+    RGBA16_FLOAT,
+    R16G16_FLOAT,
+    RGBA32_FLOAT
 };
 
 enum class RhiBufferUsage : u32 {
@@ -41,7 +44,8 @@ enum class RhiBufferUsage : u32 {
     Uniform     = 1U << 2,
     Storage     = 1U << 3,
     TransferSrc = 1U << 4,
-    TransferDst = 1U << 5
+    TransferDst = 1U << 5,
+    Indirect    = 1U << 6
 };
 
 constexpr RhiBufferUsage operator|(RhiBufferUsage a, RhiBufferUsage b) noexcept {
@@ -119,10 +123,123 @@ enum class RhiAddressMode : u8 {
     ClampToEdge
 };
 
+enum class RhiTextureType : u8 {
+    Texture2D = 0,
+    Texture2DArray,
+    TextureCube
+};
+
+enum class RhiCompareOp : u8 {
+    Never = 0,
+    Less,
+    Equal,
+    LessOrEqual,
+    Greater,
+    NotEqual,
+    GreaterOrEqual,
+    Always
+};
+
+enum class RhiTextureLayout : u8 {
+    Undefined = 0,
+    General,
+    ColorAttachment,
+    DepthStencilAttachment,
+    DepthStencilReadOnly,
+    ShaderReadOnly,
+    TransferSrc,
+    TransferDst,
+    PresentSrc
+};
+
+enum class RhiPipelineStageFlags : u32 {
+    None                  = 0,
+    TopOfPipe             = 1U << 0,
+    DrawIndirect          = 1U << 1,
+    VertexInput           = 1U << 2,
+    VertexShader          = 1U << 3,
+    FragmentShader        = 1U << 4,
+    EarlyFragmentTests    = 1U << 5,
+    LateFragmentTests     = 1U << 6,
+    ColorAttachmentOutput = 1U << 7,
+    ComputeShader         = 1U << 8,
+    Transfer              = 1U << 9,
+    BottomOfPipe          = 1U << 10,
+    Host                  = 1U << 11,
+    AllGraphics           = 1U << 12,
+    AllCommands           = 1U << 13
+};
+
+constexpr RhiPipelineStageFlags operator|(RhiPipelineStageFlags a, RhiPipelineStageFlags b) noexcept {
+    return static_cast<RhiPipelineStageFlags>(static_cast<u32>(a) | static_cast<u32>(b));
+}
+
+constexpr RhiPipelineStageFlags operator&(RhiPipelineStageFlags a, RhiPipelineStageFlags b) noexcept {
+    return static_cast<RhiPipelineStageFlags>(static_cast<u32>(a) & static_cast<u32>(b));
+}
+
+constexpr bool HasFlag(RhiPipelineStageFlags mask, RhiPipelineStageFlags flag) noexcept {
+    return (static_cast<u32>(mask) & static_cast<u32>(flag)) != 0U;
+}
+
+enum class RhiAccessFlags : u32 {
+    None                        = 0,
+    IndirectCommandRead         = 1U << 0,
+    VertexAttributeRead         = 1U << 1,
+    IndexRead                   = 1U << 2,
+    UniformRead                 = 1U << 3,
+    ShaderRead                  = 1U << 4,
+    ShaderWrite                 = 1U << 5,
+    ColorAttachmentRead         = 1U << 6,
+    ColorAttachmentWrite        = 1U << 7,
+    DepthStencilAttachmentRead  = 1U << 8,
+    DepthStencilAttachmentWrite = 1U << 9,
+    TransferRead                = 1U << 10,
+    TransferWrite               = 1U << 11,
+    HostRead                    = 1U << 12,
+    HostWrite                   = 1U << 13
+};
+
+constexpr RhiAccessFlags operator|(RhiAccessFlags a, RhiAccessFlags b) noexcept {
+    return static_cast<RhiAccessFlags>(static_cast<u32>(a) | static_cast<u32>(b));
+}
+
+constexpr RhiAccessFlags operator&(RhiAccessFlags a, RhiAccessFlags b) noexcept {
+    return static_cast<RhiAccessFlags>(static_cast<u32>(a) & static_cast<u32>(b));
+}
+
+constexpr bool HasFlag(RhiAccessFlags mask, RhiAccessFlags flag) noexcept {
+    return (static_cast<u32>(mask) & static_cast<u32>(flag)) != 0U;
+}
+
 enum class RhiDescriptorType : u8 {
     UniformBuffer = 0,
     StorageBuffer,
-    CombinedImageSampler
+    CombinedImageSampler,
+    StorageImage
+};
+
+enum class RhiDescriptorBindingFlags : u32 {
+    None            = 0,
+    PartiallyBound  = 1U << 0,
+    UpdateAfterBind = 1U << 1
+};
+
+constexpr RhiDescriptorBindingFlags operator|(RhiDescriptorBindingFlags a, RhiDescriptorBindingFlags b) noexcept {
+    return static_cast<RhiDescriptorBindingFlags>(static_cast<u32>(a) | static_cast<u32>(b));
+}
+
+constexpr RhiDescriptorBindingFlags operator&(RhiDescriptorBindingFlags a, RhiDescriptorBindingFlags b) noexcept {
+    return static_cast<RhiDescriptorBindingFlags>(static_cast<u32>(a) & static_cast<u32>(b));
+}
+
+constexpr bool HasFlag(RhiDescriptorBindingFlags mask, RhiDescriptorBindingFlags flag) noexcept {
+    return (static_cast<u32>(mask) & static_cast<u32>(flag)) != 0U;
+}
+
+enum class RhiPipelineBindPoint : u8 {
+    Graphics = 0,
+    Compute
 };
 
 enum class RhiPrimitiveTopology : u8 {
@@ -175,6 +292,7 @@ struct PipelineTag {};
 struct SamplerTag {};
 struct DescriptorSetLayoutTag {};
 struct DescriptorSetTag {};
+struct QueryPoolTag {};
 
 using RhiBufferHandle              = RhiHandle<BufferTag>;
 using RhiTextureHandle             = RhiHandle<TextureTag>;
@@ -183,17 +301,22 @@ using RhiPipelineHandle            = RhiHandle<PipelineTag>;
 using RhiSamplerHandle             = RhiHandle<SamplerTag>;
 using RhiDescriptorSetLayoutHandle = RhiHandle<DescriptorSetLayoutTag>;
 using RhiDescriptorSetHandle       = RhiHandle<DescriptorSetTag>;
+using RhiQueryPoolHandle           = RhiHandle<QueryPoolTag>;
 
 static_assert(sizeof(RhiBufferHandle) == 8 && alignof(RhiBufferHandle) == 4, "Unexpected RhiHandle layout");
 static_assert(sizeof(RhiSamplerHandle) == 8 && alignof(RhiSamplerHandle) == 4, "Unexpected RhiSamplerHandle layout");
 static_assert(sizeof(RhiDescriptorSetLayoutHandle) == 8 && alignof(RhiDescriptorSetLayoutHandle) == 4, "Unexpected RhiDescriptorSetLayoutHandle layout");
 static_assert(sizeof(RhiDescriptorSetHandle) == 8 && alignof(RhiDescriptorSetHandle) == 4, "Unexpected RhiDescriptorSetHandle layout");
+static_assert(sizeof(RhiQueryPoolHandle) == 8 && alignof(RhiQueryPoolHandle) == 4, "Unexpected RhiQueryPoolHandle layout");
 
 constexpr u32 kMaxDescriptorBindingsPerSet      = 16U;
 constexpr u32 kMaxDescriptorSetsPerPipeline     = 4U;
 constexpr u32 kMaxPushConstantRangesPerPipeline = 4U;
 constexpr u32 kMaxPushConstantSizeBytes         = 128U;
 constexpr u32 kPushConstantAlignmentBytes       = 4U;
+constexpr u32 kMaxColorAttachments              = 4U;
+constexpr u32 kDefaultMaxBindlessTextures       = 1024U;
+constexpr u32 kAllSubresources                  = 0U;
 
 struct RhiDeviceDesc {
     RhiBackend  preferredBackend  = RhiBackend::Vulkan;
@@ -220,12 +343,42 @@ struct RhiBufferDesc {
 };
 
 struct RhiTextureDesc {
-    u32             width     = 0;
-    u32             height    = 0;
-    u32             mipLevels = 1;
-    RhiFormat       format    = RhiFormat::RGBA8_SRGB;
-    RhiTextureUsage usage     = RhiTextureUsage::Sampled;
-    const char*     debugName = nullptr;
+    u32             width       = 0;
+    u32             height      = 0;
+    u32             mipLevels   = 1;
+    RhiFormat       format      = RhiFormat::RGBA8_SRGB;
+    RhiTextureUsage usage       = RhiTextureUsage::Sampled;
+    const char*     debugName   = nullptr;
+    RhiTextureType  type        = RhiTextureType::Texture2D;
+    u32             arrayLayers = 1;
+};
+
+struct RhiTextureSubresourceRange {
+    u32 baseMipLevel    = 0;
+    u32 mipLevelCount   = 1; // 0 = kAllSubresources (remaining mip levels from baseMipLevel)
+    u32 baseArrayLayer  = 0;
+    u32 arrayLayerCount = 1; // 0 = kAllSubresources (remaining array layers from baseArrayLayer)
+};
+
+struct RhiBufferBarrier {
+    RhiBufferHandle       buffer{};
+    usize                 offset    = 0;
+    usize                 size      = 0; // 0 = remaining buffer from offset
+    RhiPipelineStageFlags srcStage  = RhiPipelineStageFlags::None;
+    RhiAccessFlags        srcAccess = RhiAccessFlags::None;
+    RhiPipelineStageFlags dstStage  = RhiPipelineStageFlags::None;
+    RhiAccessFlags        dstAccess = RhiAccessFlags::None;
+};
+
+struct RhiTextureBarrier {
+    RhiTextureHandle           texture{};
+    RhiTextureLayout           oldLayout = RhiTextureLayout::Undefined;
+    RhiTextureLayout           newLayout = RhiTextureLayout::Undefined;
+    RhiPipelineStageFlags      srcStage  = RhiPipelineStageFlags::None;
+    RhiAccessFlags             srcAccess = RhiAccessFlags::None;
+    RhiPipelineStageFlags      dstStage  = RhiPipelineStageFlags::None;
+    RhiAccessFlags             dstAccess = RhiAccessFlags::None;
+    RhiTextureSubresourceRange subresource{};
 };
 
 struct RhiSamplerDesc {
@@ -236,33 +389,40 @@ struct RhiSamplerDesc {
     RhiAddressMode addressW      = RhiAddressMode::Repeat;
     f32            maxAnisotropy = 0.0f; // 0.0 = disabled
     const char*    debugName     = nullptr;
+    bool           compareEnable = false;
+    RhiCompareOp   compareOp     = RhiCompareOp::LessOrEqual;
 };
 
 struct RhiDescriptorBinding {
-    u32                 binding = 0;
-    RhiDescriptorType   type    = RhiDescriptorType::UniformBuffer;
-    u32                 count   = 1;
-    RhiShaderStageFlags stages  = RhiShaderStageFlags::None;
+    u32                       binding = 0;
+    RhiDescriptorType         type    = RhiDescriptorType::UniformBuffer;
+    u32                       count   = 1;
+    RhiShaderStageFlags       stages  = RhiShaderStageFlags::None;
+    RhiDescriptorBindingFlags flags   = RhiDescriptorBindingFlags::None;
 };
 
 struct RhiDescriptorSetLayoutDesc {
     std::array<RhiDescriptorBinding, kMaxDescriptorBindingsPerSet> bindings{};
-    u32         bindingCount = 0;
-    const char* debugName    = nullptr;
+    u32         bindingCount        = 0;
+    const char* debugName           = nullptr;
+    bool        updateAfterBindPool = false;
 };
 
 struct RhiDescriptorWrite {
     RhiDescriptorSetHandle set{};
-    u32                    binding      = 0;
-    u32                    arrayElement = 0;
-    RhiDescriptorType      type         = RhiDescriptorType::UniformBuffer;
+    u32                    binding         = 0;
+    u32                    arrayElement    = 0;
+    RhiDescriptorType      type            = RhiDescriptorType::UniformBuffer;
 
     RhiBufferHandle        buffer{};
-    usize                  bufferOffset = 0;
-    usize                  bufferRange  = 0; // 0 = remaining buffer from bufferOffset
+    usize                  bufferOffset    = 0;
+    usize                  bufferRange     = 0; // 0 = remaining buffer from bufferOffset
 
     RhiTextureHandle       texture{};
     RhiSamplerHandle       sampler{};
+    u32                    mipLevel        = 0;
+    u32                    baseArrayLayer  = 0;
+    u32                    arrayLayerCount = 0; // 0 = remaining array layers from baseArrayLayer
 };
 
 struct RhiPushConstantRange {
@@ -306,6 +466,15 @@ struct RhiGraphicsPipelineDesc {
     bool                                          depthTestEnable  = false;
     bool                                          depthWriteEnable = false;
     const char*                                   debugName        = nullptr;
+    RhiCompareOp                                  depthCompareOp   = RhiCompareOp::Less;
+    bool                                          depthBiasEnable  = false;
+};
+
+struct RhiComputePipelineDesc {
+    RhiShaderHandle                               computeShader{};
+    std::span<const RhiDescriptorSetLayoutHandle> descriptorSetLayouts{};
+    std::span<const RhiPushConstantRange>         pushConstantRanges{};
+    const char*                                   debugName = nullptr;
 };
 
 struct RhiClearColor {
@@ -340,6 +509,25 @@ struct RhiDepthAttachmentDesc {
     f32        clearDepth   = 1.0f;
 };
 
+struct RhiRenderPassColorAttachment {
+    RhiTextureHandle texture{};
+    u32              mipLevel   = 0;
+    u32              arrayLayer = 0;
+    RhiLoadOp        loadOp     = RhiLoadOp::Clear;
+    RhiStoreOp       storeOp    = RhiStoreOp::Store;
+    RhiClearColor    clearColor{};
+};
+
+struct RhiRenderPassDepthTarget {
+    RhiTextureHandle texture{};
+    u32              mipLevel   = 0;
+    u32              arrayLayer = 0;
+    RhiLoadOp        loadOp     = RhiLoadOp::Clear;
+    RhiStoreOp       storeOp    = RhiStoreOp::DontCare;
+    f32              clearDepth = 1.0f;
+    bool             readOnly   = false;
+};
+
 struct RhiRenderPassBeginDesc {
     IRhiSwapchain*         swapchain           = nullptr;
     u32                    swapchainImageIndex = 0;
@@ -347,6 +535,16 @@ struct RhiRenderPassBeginDesc {
     RhiStoreOp             colorStoreOp        = RhiStoreOp::Store;
     RhiClearColor          clearColor{};
     RhiDepthAttachmentDesc depth{};
+    std::array<RhiRenderPassColorAttachment, kMaxColorAttachments> colorAttachments{};
+    u32                      colorAttachmentCount = 0;
+    RhiRenderPassDepthTarget depthAttachment{};
+    u32                      renderWidth          = 0;
+    u32                      renderHeight         = 0;
+};
+
+struct RhiQueryPoolDesc {
+    u32         queryCount = 0;
+    const char* debugName  = nullptr;
 };
 
 struct RhiResourceStats {
@@ -357,6 +555,7 @@ struct RhiResourceStats {
     u32   liveSamplers          = 0;
     u32   liveDescriptorLayouts = 0;
     u32   liveDescriptorSets    = 0;
+    u32   liveQueryPools        = 0;
     usize allocatedGpuBytes     = 0;
 
     bool HasLeaks() const noexcept {
@@ -366,7 +565,8 @@ struct RhiResourceStats {
                livePipelines != 0 ||
                liveSamplers != 0 ||
                liveDescriptorLayouts != 0 ||
-               liveDescriptorSets != 0;
+               liveDescriptorSets != 0 ||
+               liveQueryPools != 0;
     }
 };
 

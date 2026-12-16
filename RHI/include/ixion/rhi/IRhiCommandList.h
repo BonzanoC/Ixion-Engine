@@ -35,6 +35,29 @@ public:
                              u32 firstIndex = 0,
                              i32 vertexOffset = 0,
                              u32 firstInstance = 0) noexcept = 0;
+
+    virtual void SetDepthBias(f32 constantFactor, f32 clamp, f32 slopeFactor) noexcept = 0;
+
+    virtual bool BindComputePipeline(RhiPipelineHandle pipeline) noexcept = 0;
+    virtual bool BindComputeDescriptorSet(u32 setIndex,
+                                          RhiPipelineHandle pipeline,
+                                          RhiDescriptorSetHandle set) noexcept = 0;
+    virtual bool Dispatch(u32 groupCountX, u32 groupCountY = 1, u32 groupCountZ = 1) noexcept = 0;
+
+    virtual bool BufferBarrier(std::span<const RhiBufferBarrier> barriers) noexcept = 0;
+    virtual bool TextureBarrier(std::span<const RhiTextureBarrier> barriers) noexcept = 0;
+
+    virtual bool FillBuffer(RhiBufferHandle buffer, usize offsetBytes, usize sizeBytes, u32 value) noexcept = 0;
+    virtual bool CopyBuffer(RhiBufferHandle src,
+                            usize srcOffset,
+                            RhiBufferHandle dst,
+                            usize dstOffset,
+                            usize sizeBytes) noexcept = 0;
+
+    virtual bool ResetQueryPool(RhiQueryPoolHandle pool, u32 firstQuery, u32 queryCount) noexcept = 0;
+    virtual bool WriteTimestamp(RhiQueryPoolHandle pool,
+                                u32 queryIndex,
+                                RhiPipelineStageFlags stage) noexcept = 0;
 };
 
 } // namespace ixion

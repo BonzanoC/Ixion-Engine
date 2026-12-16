@@ -45,6 +45,44 @@ void TestHardwareProbeAndAutoTier() {
     const TierPolicy jetsonPolicy = BuildTierPolicy(TierLevel::Tier1, jetson);
     IX_TEST_CHECK(jetsonPolicy.renderBackend == RenderBackendType::Vulkan);
     IX_TEST_CHECK(jetsonPolicy.allowMeshShaders);
+    IX_TEST_CHECK(jetsonPolicy.clusterGridX == 12U && jetsonPolicy.clusterGridY == 8U && jetsonPolicy.clusterGridZ == 16U);
+    IX_TEST_CHECK(jetsonPolicy.maxLightsPerCluster == 64U);
+    IX_TEST_CHECK(jetsonPolicy.shadowMapResolution == 1024U && jetsonPolicy.shadowCascadeCount == 2U);
+    IX_TEST_CHECK(!jetsonPolicy.enableDepthPrepass); // TBDR GPU disables Z-prepass
+    IX_TEST_CHECK(jetsonPolicy.enableHdr && jetsonPolicy.enableBloom);
+
+    // Tier 1 IMR GPU must enable Z-prepass
+    HardwareCapabilities imrEmbedded = jetson;
+    imrEmbedded.gpu.isTbdr           = false;
+    const TierPolicy imrTier1 = BuildTierPolicy(TierLevel::Tier1, imrEmbedded);
+    IX_TEST_CHECK(imrTier1.enableDepthPrepass);
+
+    // Tier 0 constrained profile
+    const TierPolicy tier0Policy = BuildTierPolicy(TierLevel::Tier0, v710);
+    IX_TEST_CHECK(tier0Policy.clusterGridX == 8U && tier0Policy.clusterGridY == 4U && tier0Policy.clusterGridZ == 8U);
+    IX_TEST_CHECK(tier0Policy.maxLightsPerCluster == 8U);
+    IX_TEST_CHECK(tier0Policy.shadowMapResolution == 0U && tier0Policy.shadowCascadeCount == 0U);
+    IX_TEST_CHECK(!tier0Policy.enableDepthPrepass && !tier0Policy.enableHdr && !tier0Policy.enableBloom);
+
+    // Tier 2 workstation IMR vs TBDR
+    HardwareCapabilities desktopImr{};
+    desktopImr.cpuArch            = CpuArch::X86_64;
+    desktopImr.totalRamBytes      = 32ULL * 1024ULL * 1024ULL * 1024ULL;
+    desktopImr.gpu.probed         = true;
+    desktopImr.gpu.supportsVulkan = true;
+    desktopImr.gpu.isTbdr         = false;
+    desktopImr.gpu.vramBytes      = 8ULL * 1024ULL * 1024ULL * 1024ULL;
+    const TierPolicy tier2Imr = BuildTierPolicy(TierLevel::Tier2, desktopImr);
+    IX_TEST_CHECK(tier2Imr.clusterGridX == 16U && tier2Imr.clusterGridY == 9U && tier2Imr.clusterGridZ == 24U);
+    IX_TEST_CHECK(tier2Imr.maxLightsPerCluster == 128U);
+    IX_TEST_CHECK(tier2Imr.shadowMapResolution == 2048U && tier2Imr.shadowCascadeCount == 4U);
+    IX_TEST_CHECK(tier2Imr.enableDepthPrepass);
+    IX_TEST_CHECK(tier2Imr.enableHdr && tier2Imr.enableBloom);
+
+    HardwareCapabilities desktopTbdr = desktopImr;
+    desktopTbdr.gpu.isTbdr           = true;
+    const TierPolicy tier2Tbdr = BuildTierPolicy(TierLevel::Tier2, desktopTbdr);
+    IX_TEST_CHECK(!tier2Tbdr.enableDepthPrepass);
 }
 
 void TestCliAndConfigOverrides() {

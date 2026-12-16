@@ -1,0 +1,43 @@
+#version 450
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) uniform sampler2D uLowResTex;
+layout(set = 0, binding = 1) uniform sampler2D uHighResTex;
+layout(set = 0, binding = 2, rgba16f) uniform writeonly image2D uOutMip;
+
+layout(push_constant) uniform UpsamplePush {
+    uvec2 dstSize;
+    vec2  invLowResSize;
+    float filterRadius;
+    uint  pad;
+} uPush;
+
+void main() {
+    uvec2 coord = gl_GlobalInvocationID.xy;
+    if (coord.x >= uPush.dstSize.x || coord.y >= uPush.dstSize.y) {
+        return;
+    }
+
+    vec2 uv = (vec2(coord) + vec2(0.5)) / vec2(uPush.dstSize);
+    vec2 d  = uPush.invLowResSize * max(uPush.filterRadius, 0.25);
+
+    // 3x3 tent filter (weights sum to 16)
+    vec3 a = textureLod(uLowResTex, uv + vec2(-d.x,  d.y), 0.0).rgb;
+    vec3 b = textureLod(uLowResTex, uv + vec2( 0.0,  d.y), 0.0).rgb;
+    vec3 c = textureLod(uLowResTex, uv + vec2( d.x,  d.y), 0.0).rgb;
+
+    vec3 d0 = textureLod(uLowResTex, uv + vec2(-d.x, 0.0), 0.0).rgb;
+    vec3 e  = textureLod(uLowResTex, uv, 0.0).rgb;
+    vec3 f  = textureLod(uLowResTex, uv + vec2( d.x, 0.0), 0.0).rgb;
+
+    vec3 g = textureLod(uLowResTex, uv + vec2(-d.x, -d.y), 0.0).rgb;
+    vec3 h = textureLod(uLowResTex, uv + vec2( 0.0, -d.y), 0.0).rgb;
+    vec3 i = textureLod(uLowResTex, uv + vec2( d.x, -d.y), 0.0).rgb;
+
+    vec3 upsampled = (e * 4.0 + (b + d0 + f + h) * 2.0 + (a + c + g + i)) * (1.0 / 16.0);
+    vec3 highRes   = textureLod(uHighResTex, uv, 0.0).rgb;
+
+    vec3 combined = clamp(max(upsampled, vec3(0.0)) + max(highRes, vec3(0.0)), vec3(0.0), vec3(64.0));
+    imageStore(uOutMip, ivec2(coord), vec4(combined, 1.0));
+}

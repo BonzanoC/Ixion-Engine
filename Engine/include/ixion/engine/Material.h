@@ -24,7 +24,8 @@ enum class MaterialFlags : u32 {
     HasEmissiveMap          = 1U << 3,
     DoubleSided             = 1U << 4,
     AlphaMask               = 1U << 5,
-    DebugLambert            = 1U << 6
+    DebugLambert            = 1U << 6,
+    HasOcclusionMap         = 1U << 7
 };
 
 constexpr MaterialFlags operator|(MaterialFlags a, MaterialFlags b) noexcept {
@@ -61,6 +62,10 @@ struct MaterialData {
     u32 normalTextureId            = 0;
     u32 metallicRoughnessTextureId = 0;
     u32 emissiveTextureId          = 0;
+
+    f32         occlusionStrength  = 1.0f;
+    std::string occlusionTexturePath{};
+    u32         occlusionTextureId = 0;
 
     void Sanitize() noexcept;
 };
@@ -113,6 +118,9 @@ ImageData CreateSolidColorImage(u8 r, u8 g, u8 b, u8 a) noexcept;
 ImageData CreateDefaultWhiteImage() noexcept;
 ImageData CreateDefaultFlatNormalImage() noexcept;
 ImageData CreateDefaultMetallicRoughnessImage() noexcept;
-ImageData CreateCheckerboardImage(u32 width, u32 height, u32 cellSize) noexcept;
+ImageData    CreateCheckerboardImage(u32 width, u32 height, u32 cellSize) noexcept;
+HdrImageData CreateProceduralSkyHdrImage(u32 width = 256,
+                                         u32 height = 128,
+                                         const Vec3& sunDirection = {0.4f, 0.8f, 0.4f}) noexcept;
 
 } // namespace ixion
