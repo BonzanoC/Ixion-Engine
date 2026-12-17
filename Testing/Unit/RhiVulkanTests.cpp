@@ -1671,6 +1671,171 @@ void TestRenderGraphEndToEndVulkan(IRhiDevice& device) {
     IX_TEST_CHECK(rgFinalStats.allocatedGpuBytes == 0U);
 }
 
+void TestAlphaBlendWireframeAndDebugLabelsVulkan(IRhiDevice& device) {
+    std::vector<u32> vertSpirv{};
+    std::vector<u32> fragSpirv{};
+    const std::string shaderDir = IXION_TEST_SHADER_DIR;
+    IX_TEST_CHECK(LoadSpirvFile(shaderDir + "/rhi_test.vert.spv", vertSpirv));
+    IX_TEST_CHECK(LoadSpirvFile(shaderDir + "/rhi_test.frag.spv", fragSpirv));
+
+    const RhiShaderHandle vs = device.CreateShader(RhiShaderDesc{RhiShaderStage::Vertex, vertSpirv, "main", "M6AlphaVS"});
+    const RhiShaderHandle fs = device.CreateShader(RhiShaderDesc{RhiShaderStage::Fragment, fragSpirv, "main", "M6AlphaFS"});
+    IX_TEST_CHECK(vs.IsValid());
+    IX_TEST_CHECK(fs.IsValid());
+
+    const std::array<RhiVertexBinding, 1> bindings{{
+        {0, static_cast<u32>(sizeof(TestVertex)), false}
+    }};
+    const std::array<RhiVertexAttribute, 2> attributes{{
+        {0, 0, RhiFormat::R32G32_FLOAT, 0},
+        {1, 0, RhiFormat::R32G32B32_FLOAT, static_cast<u32>(offsetof(TestVertex, color))}
+    }};
+
+    RhiGraphicsPipelineDesc alphaDesc{};
+    alphaDesc.vertexShader     = vs;
+    alphaDesc.fragmentShader   = fs;
+    alphaDesc.vertexBindings   = bindings;
+    alphaDesc.vertexAttributes = attributes;
+    alphaDesc.cullMode         = RhiCullMode::None;
+    alphaDesc.colorFormat      = RhiFormat::BGRA8_SRGB;
+    alphaDesc.blendMode        = RhiBlendMode::Alpha;
+    alphaDesc.polygonMode      = RhiPolygonMode::Fill;
+    alphaDesc.debugName        = "AlphaBlendPipeline";
+
+    const RhiPipelineHandle alphaPipe = device.CreateGraphicsPipeline(alphaDesc);
+    IX_TEST_CHECK(alphaPipe.IsValid());
+
+    RhiPipelineHandle wirePipe{};
+    const GpuCapabilities caps = device.GetGpuCapabilities();
+    RhiGraphicsPipelineDesc wireDesc = alphaDesc;
+    wireDesc.blendMode               = RhiBlendMode::None;
+    wireDesc.polygonMode             = RhiPolygonMode::Line;
+    wireDesc.debugName               = "WireframePipeline";
+    wirePipe = device.CreateGraphicsPipeline(wireDesc);
+    if (caps.supportsWireframe) {
+        IX_TEST_CHECK(wirePipe.IsValid());
+    } else {
+        IX_TEST_CHECK(!wirePipe.IsValid());
+    }
+
+    // Exercise BeginDebugLabel / EndDebugLabel on VulkanCommandList inside & outside render pass
+    const RhiTextureHandle targetTex = device.CreateTexture(RhiTextureDesc{
+        64, 64, 1, RhiFormat::BGRA8_SRGB,
+        RhiTextureUsage::ColorAttachment | RhiTextureUsage::Sampled,
+        "DebugLabelTarget"
+    });
+    IX_TEST_CHECK(targetTex.IsValid());
+
+    IRhiCommandList* cmd = device.BeginCommandList();
+    IX_TEST_CHECK(cmd != nullptr);
+    cmd->BeginDebugLabel(nullptr);
+    cmd->BeginDebugLabel("VulkanM6DebugGroup", 0.2f, 0.7f, 1.0f, 1.0f);
+
+    RhiRenderPassBeginDesc rp{};
+    rp.colorAttachmentCount           = 1U;
+    rp.colorAttachments[0].texture    = targetTex;
+    rp.colorAttachments[0].loadOp     = RhiLoadOp::Clear;
+    rp.colorAttachments[0].storeOp    = RhiStoreOp::Store;
+    rp.colorAttachments[0].clearColor = RhiClearColor{0.1f, 0.1f, 0.1f, 1.0f};
+    rp.renderWidth                    = 64U;
+    rp.renderHeight                   = 64U;
+    cmd->BeginRenderPass(rp);
+    cmd->BeginDebugLabel("AlphaSubLabel", 0.9f, 0.4f, 0.8f, 1.0f);
+    cmd->BindPipeline(alphaPipe);
+    if (wirePipe.IsValid()) {
+        cmd->BindPipeline(wirePipe);
+    }
+    cmd->EndDebugLabel();
+    cmd->EndRenderPass();
+    cmd->EndDebugLabel();
+    cmd->EndDebugLabel(); // Extra close must be safe no-op
+
+    IX_TEST_CHECK(cmd->End());
+    IX_TEST_CHECK(device.SubmitCommandList(cmd, nullptr, 0U));
+    device.WaitIdle();
+
+    device.DestroyTexture(targetTex);
+    if (wirePipe.IsValid()) {
+        device.DestroyPipeline(wirePipe);
+    }
+    device.DestroyPipeline(alphaPipe);
+    device.DestroyShader(fs);
+    device.DestroyShader(vs);
+
+    const RhiResourceStats finalStats = device.GetResourceStats();
+    IX_TEST_CHECK(!finalStats.HasLeaks());
+    IX_TEST_CHECK(finalStats.allocatedGpuBytes == 0U);
+}
+
+void TestCompressedTexturesAndMultiMipUploadVulkan(IRhiDevice& device) {
+    const GpuCapabilities gpu = device.GetGpuCapabilities();
+
+    // 1. Multi-mip RGBA8_SRGB (16x16, 5 mips) via UploadTextureMipData
+    {
+        RhiTextureDesc rgbaDesc{};
+        rgbaDesc.width     = 16U;
+        rgbaDesc.height    = 16U;
+        rgbaDesc.mipLevels = 5U;
+        rgbaDesc.format    = RhiFormat::RGBA8_SRGB;
+        rgbaDesc.usage     = RhiTextureUsage::Sampled | RhiTextureUsage::TransferDst;
+        rgbaDesc.debugName = "VkMultiMipRgba";
+
+        const RhiTextureHandle tex = device.CreateTexture(rgbaDesc);
+        IX_TEST_CHECK(tex.IsValid());
+        for (u32 m = 0U; m < 5U; ++m) {
+            const u32   mw  = (16U >> m) > 0U ? (16U >> m) : 1U;
+            const usize sz  = ComputeTextureMipSizeBytes(RhiFormat::RGBA8_SRGB, mw, mw);
+            std::vector<u8> pixels(sz, static_cast<u8>(40U + m * 30U));
+            IX_TEST_CHECK(device.UploadTextureMipData(tex, m, 0U, pixels.data(), pixels.size()));
+        }
+        // Invalid byte size must be rejected cleanly
+        const std::array<u8, 4> badData{0U, 0U, 0U, 0U};
+        IX_TEST_CHECK(!device.UploadTextureMipData(tex, 0U, 0U, badData.data(), badData.size()));
+        device.WaitIdle();
+        device.DestroyTexture(tex);
+    }
+
+    // 2. Multi-mip BC7_SRGB (16x16, 5 mips) when GPU supports textureCompressionBC
+    if (gpu.supportsBcCompression) {
+        RhiTextureDesc bc7Desc{};
+        bc7Desc.width     = 16U;
+        bc7Desc.height    = 16U;
+        bc7Desc.mipLevels = 5U;
+        bc7Desc.format    = RhiFormat::BC7_SRGB;
+        bc7Desc.usage     = RhiTextureUsage::Sampled | RhiTextureUsage::TransferDst;
+        bc7Desc.debugName = "VkMultiMipBc7";
+
+        const RhiTextureHandle bc7Tex = device.CreateTexture(bc7Desc);
+        IX_TEST_CHECK(bc7Tex.IsValid());
+        for (u32 m = 0U; m < 5U; ++m) {
+            const u32   mw = (16U >> m) > 0U ? (16U >> m) : 1U;
+            const usize sz = ComputeTextureMipSizeBytes(RhiFormat::BC7_SRGB, mw, mw);
+            std::vector<u8> blocks(sz, 0U);
+            IX_TEST_CHECK(device.UploadTextureMipData(bc7Tex, m, 0U, blocks.data(), blocks.size()));
+        }
+        device.WaitIdle();
+        device.DestroyTexture(bc7Tex);
+    }
+
+    // 3. Clean rejection without Validation Layer errors when requesting ASTC on desktop GPU lacking ASTC LDR
+    if (!gpu.supportsAstcLdr) {
+        RhiTextureDesc astcDesc{};
+        astcDesc.width     = 16U;
+        astcDesc.height    = 16U;
+        astcDesc.mipLevels = 1U;
+        astcDesc.format    = RhiFormat::ASTC_6x6_SRGB;
+        astcDesc.usage     = RhiTextureUsage::Sampled | RhiTextureUsage::TransferDst;
+        astcDesc.debugName = "VkUnsupportedAstc";
+
+        const RhiTextureHandle astcTex = device.CreateTexture(astcDesc);
+        IX_TEST_CHECK(!astcTex.IsValid());
+    }
+
+    const RhiResourceStats stats = device.GetResourceStats();
+    IX_TEST_CHECK(!stats.HasLeaks());
+    IX_TEST_CHECK(stats.allocatedGpuBytes == 0U);
+}
+
 } // namespace
 
 int main() {
@@ -1703,6 +1868,8 @@ int main() {
         TestComputeBarriersTransfersReadbackAndTimestamps(*device);
         TestOffscreenPassesDepthOnlyBindlessAndInvalidation(*device);
         TestRenderGraphEndToEndVulkan(*device);
+        TestAlphaBlendWireframeAndDebugLabelsVulkan(*device);
+        TestCompressedTexturesAndMultiMipUploadVulkan(*device);
     }
 
     if (g_failedChecks == 0) {

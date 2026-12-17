@@ -25,29 +25,6 @@ bool IsValidPushConstantRange(RhiShaderStageFlags stages, u32 offset, u32 size) 
     return true;
 }
 
-usize BytesPerPixel(RhiFormat format) noexcept {
-    switch (format) {
-        case RhiFormat::BGRA8_SRGB:
-        case RhiFormat::RGBA8_SRGB:
-        case RhiFormat::RGBA8_UNORM:
-        case RhiFormat::D32_FLOAT:
-        case RhiFormat::D24_UNORM_S8_UINT:
-        case RhiFormat::R16G16_FLOAT:
-            return 4;
-        case RhiFormat::R32G32_FLOAT:
-        case RhiFormat::RGBA16_FLOAT:
-            return 8;
-        case RhiFormat::R32G32B32_FLOAT:
-            return 12;
-        case RhiFormat::R32G32B32A32_FLOAT:
-        case RhiFormat::RGBA32_FLOAT:
-            return 16;
-        case RhiFormat::Unknown:
-            return 0;
-    }
-    return 0;
-}
-
 u32 MaxPossibleMips(u32 width, u32 height) noexcept {
     u32 dim  = (width > height) ? width : height;
     u32 mips = 1U;
@@ -74,12 +51,14 @@ bool NullRhiCommandList::Begin() noexcept {
     if (m_recording) {
         return false;
     }
-    m_recording             = true;
-    m_closed                = false;
-    m_inRenderPass          = false;
-    m_drawCount             = 0;
-    m_boundGraphicsPipeline = {};
-    m_boundComputePipeline  = {};
+    m_recording               = true;
+    m_closed                  = false;
+    m_inRenderPass            = false;
+    m_drawCount               = 0;
+    m_debugLabelDepth         = 0;
+    m_recordedDebugLabelCount = 0;
+    m_boundGraphicsPipeline   = {};
+    m_boundComputePipeline    = {};
     return true;
 }
 
@@ -87,8 +66,9 @@ bool NullRhiCommandList::End() noexcept {
     if (!m_recording || m_inRenderPass) {
         return false;
     }
-    m_recording = false;
-    m_closed    = true;
+    m_debugLabelDepth = 0;
+    m_recording       = false;
+    m_closed          = true;
     return true;
 }
 
@@ -300,6 +280,29 @@ bool NullRhiCommandList::WriteTimestamp(RhiQueryPoolHandle pool,
     return m_device->ValidateWriteTimestamp(pool, queryIndex);
 }
 
+void NullRhiCommandList::BeginDebugLabel(const char* name,
+                                         f32 r,
+                                         f32 g,
+                                         f32 b,
+                                         f32 a) noexcept {
+    (void)r;
+    (void)g;
+    (void)b;
+    (void)a;
+    if (!m_recording || name == nullptr || name[0] == '\0') {
+        return;
+    }
+    ++m_debugLabelDepth;
+    ++m_recordedDebugLabelCount;
+}
+
+void NullRhiCommandList::EndDebugLabel() noexcept {
+    if (!m_recording || m_debugLabelDepth == 0U) {
+        return;
+    }
+    --m_debugLabelDepth;
+}
+
 // --- NullRhiSwapchain ---
 
 NullRhiSwapchain::NullRhiSwapchain(const RhiSwapchainDesc& desc) noexcept
@@ -350,7 +353,10 @@ NullRhiDevice::NullRhiDevice(const RhiDeviceDesc& desc) noexcept
     : m_commandList(this)
 {
     (void)desc;
-    m_gpuCaps.probed = false;
+    m_gpuCaps.probed                = false;
+    m_gpuCaps.supportsWireframe     = true;
+    m_gpuCaps.supportsBcCompression = true;
+    m_gpuCaps.supportsAstcLdr       = true;
     IX_LOG_INFO("RHI", "NullRhiDevice initialized (headless / validation backend).");
 }
 
@@ -442,9 +448,9 @@ bool NullRhiDevice::ReadbackBufferData(RhiBufferHandle handle,
 }
 
 RhiTextureHandle NullRhiDevice::CreateTexture(const RhiTextureDesc& desc) noexcept {
-    const usize bpp = BytesPerPixel(desc.format);
     if (desc.width == 0U || desc.height == 0U || desc.mipLevels == 0U ||
-        desc.arrayLayers == 0U || desc.usage == RhiTextureUsage::None || bpp == 0U) {
+        desc.arrayLayers == 0U || desc.usage == RhiTextureUsage::None ||
+        desc.format == RhiFormat::Unknown) {
         return {};
     }
     if (desc.type == RhiTextureType::TextureCube) {
@@ -460,11 +466,11 @@ RhiTextureHandle NullRhiDevice::CreateTexture(const RhiTextureDesc& desc) noexce
     for (u32 mip = 0; mip < desc.mipLevels; ++mip) {
         const u32 mw = MipDimension(desc.width, mip);
         const u32 mh = MipDimension(desc.height, mip);
-        const u64 mipPixels = static_cast<u64>(mw) * static_cast<u64>(mh);
-        if (mipPixels > (static_cast<u64>(std::numeric_limits<usize>::max()) / static_cast<u64>(bpp))) {
+        const usize mipBytesSz = ComputeTextureMipSizeBytes(desc.format, mw, mh);
+        if (mipBytesSz == 0U) {
             return {};
         }
-        const u64 mipBytes = mipPixels * static_cast<u64>(bpp);
+        const u64 mipBytes = static_cast<u64>(mipBytesSz);
         if (mipBytes > (static_cast<u64>(std::numeric_limits<usize>::max()) / static_cast<u64>(desc.arrayLayers))) {
             return {};
         }
@@ -498,6 +504,34 @@ void NullRhiDevice::DestroyTexture(RhiTextureHandle handle) noexcept {
     }
 }
 
+bool NullRhiDevice::UploadTextureMipData(RhiTextureHandle handle,
+                                         u32 mipLevel,
+                                         u32 arrayLayer,
+                                         const void* data,
+                                         usize sizeBytes) noexcept {
+    const NullTextureEntry* entry = m_textures.Get(handle);
+    if (entry == nullptr || data == nullptr || sizeBytes == 0U) {
+        return false;
+    }
+    if (entry->format == RhiFormat::Unknown || IsDepthFormat(entry->format)) {
+        return false;
+    }
+    if (!HasFlag(entry->usage, RhiTextureUsage::TransferDst)) {
+        return false;
+    }
+    if (mipLevel >= entry->mipLevels || arrayLayer >= entry->arrayLayers) {
+        return false;
+    }
+    const u32   mipW          = MipDimension(entry->width, mipLevel);
+    const u32   mipH          = MipDimension(entry->height, mipLevel);
+    const usize expectedBytes = ComputeTextureMipSizeBytes(entry->format, mipW, mipH);
+    if (expectedBytes == 0U || sizeBytes != expectedBytes) {
+        return false;
+    }
+    // Estimated GPU memory is already accounted for in CreateTexture / DestroyTexture.
+    return true;
+}
+
 bool NullRhiDevice::UploadTextureData(RhiTextureHandle handle,
                                       const void* data,
                                       usize sizeBytes,
@@ -505,32 +539,16 @@ bool NullRhiDevice::UploadTextureData(RhiTextureHandle handle,
                                       u32 height,
                                       RhiFormat format) noexcept {
     const NullTextureEntry* entry = m_textures.Get(handle);
-    if (entry == nullptr || data == nullptr || sizeBytes == 0 || width == 0 || height == 0) {
+    if (entry == nullptr || width == 0U || height == 0U) {
         return false;
     }
-    if (format == RhiFormat::Unknown || format != entry->format || IsDepthFormat(entry->format)) {
+    if (format == RhiFormat::Unknown || format != entry->format) {
         return false;
     }
     if (width != entry->width || height != entry->height) {
         return false;
     }
-    if (!HasFlag(entry->usage, RhiTextureUsage::TransferDst)) {
-        return false;
-    }
-    const usize bpp = BytesPerPixel(format);
-    if (bpp == 0) {
-        return false;
-    }
-    const u64 pixelCount = static_cast<u64>(width) * static_cast<u64>(height);
-    if (pixelCount > (static_cast<u64>(std::numeric_limits<usize>::max()) / static_cast<u64>(bpp))) {
-        return false;
-    }
-    const usize expectedBytes = static_cast<usize>(pixelCount) * bpp;
-    if (sizeBytes != expectedBytes) {
-        return false;
-    }
-    // Estimated GPU memory is already accounted for in CreateTexture / DestroyTexture.
-    return true;
+    return UploadTextureMipData(handle, 0U, 0U, data, sizeBytes);
 }
 
 RhiSamplerHandle NullRhiDevice::CreateSampler(const RhiSamplerDesc& desc) noexcept {
@@ -719,6 +737,15 @@ RhiPipelineHandle NullRhiDevice::CreateGraphicsPipeline(const RhiGraphicsPipelin
     }
     if (desc.descriptorSetLayouts.size() > kMaxDescriptorSetsPerPipeline ||
         desc.pushConstantRanges.size() > kMaxPushConstantRangesPerPipeline) {
+        return {};
+    }
+    if (desc.blendMode != RhiBlendMode::None && desc.blendMode != RhiBlendMode::Alpha) {
+        return {};
+    }
+    if (desc.polygonMode != RhiPolygonMode::Fill && desc.polygonMode != RhiPolygonMode::Line) {
+        return {};
+    }
+    if (desc.polygonMode == RhiPolygonMode::Line && !m_gpuCaps.supportsWireframe) {
         return {};
     }
 

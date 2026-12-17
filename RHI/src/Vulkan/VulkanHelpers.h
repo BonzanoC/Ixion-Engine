@@ -18,6 +18,14 @@ constexpr VkFormat ToVkFormat(RhiFormat format) noexcept {
         case RhiFormat::RGBA16_FLOAT:       return VK_FORMAT_R16G16B16A16_SFLOAT;
         case RhiFormat::R16G16_FLOAT:       return VK_FORMAT_R16G16_SFLOAT;
         case RhiFormat::RGBA32_FLOAT:       return VK_FORMAT_R32G32B32A32_SFLOAT;
+        case RhiFormat::BC7_SRGB:           return VK_FORMAT_BC7_SRGB_BLOCK;
+        case RhiFormat::BC7_UNORM:          return VK_FORMAT_BC7_UNORM_BLOCK;
+        case RhiFormat::ASTC_4x4_SRGB:      return VK_FORMAT_ASTC_4x4_SRGB_BLOCK;
+        case RhiFormat::ASTC_4x4_UNORM:     return VK_FORMAT_ASTC_4x4_UNORM_BLOCK;
+        case RhiFormat::ASTC_6x6_SRGB:      return VK_FORMAT_ASTC_6x6_SRGB_BLOCK;
+        case RhiFormat::ASTC_6x6_UNORM:     return VK_FORMAT_ASTC_6x6_UNORM_BLOCK;
+        case RhiFormat::ASTC_8x8_SRGB:      return VK_FORMAT_ASTC_8x8_SRGB_BLOCK;
+        case RhiFormat::ASTC_8x8_UNORM:     return VK_FORMAT_ASTC_8x8_UNORM_BLOCK;
         case RhiFormat::Unknown:            return VK_FORMAT_UNDEFINED;
     }
     return VK_FORMAT_UNDEFINED;
@@ -67,6 +75,14 @@ constexpr VkFrontFace ToVkFrontFace(RhiFrontFace face) noexcept {
         case RhiFrontFace::Clockwise:        return VK_FRONT_FACE_CLOCKWISE;
     }
     return VK_FRONT_FACE_COUNTER_CLOCKWISE;
+}
+
+constexpr VkPolygonMode ToVkPolygonMode(RhiPolygonMode mode) noexcept {
+    switch (mode) {
+        case RhiPolygonMode::Fill: return VK_POLYGON_MODE_FILL;
+        case RhiPolygonMode::Line: return VK_POLYGON_MODE_LINE;
+    }
+    return VK_POLYGON_MODE_FILL;
 }
 
 constexpr VkShaderStageFlagBits ToVkShaderStage(RhiShaderStage stage) noexcept {
@@ -152,6 +168,14 @@ constexpr usize BytesPerPixel(RhiFormat format) noexcept {
         case RhiFormat::R32G32B32A32_FLOAT:
         case RhiFormat::RGBA32_FLOAT:
             return 16;
+        case RhiFormat::BC7_SRGB:
+        case RhiFormat::BC7_UNORM:
+        case RhiFormat::ASTC_4x4_SRGB:
+        case RhiFormat::ASTC_4x4_UNORM:
+        case RhiFormat::ASTC_6x6_SRGB:
+        case RhiFormat::ASTC_6x6_UNORM:
+        case RhiFormat::ASTC_8x8_SRGB:
+        case RhiFormat::ASTC_8x8_UNORM:
         case RhiFormat::Unknown:
             return 0;
     }

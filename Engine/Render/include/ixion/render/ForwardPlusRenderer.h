@@ -8,6 +8,7 @@
 #include <ixion/engine/Light.h>
 #include <ixion/engine/Material.h>
 #include <ixion/engine/MeshData.h>
+#include <ixion/engine/PakArchive.h>
 #include <ixion/engine/Scene.h>
 #include <ixion/render/BindlessMaterialRegistry.h>
 #include <ixion/render/ClusteredLightSystem.h>
@@ -113,6 +114,13 @@ bool LoadForwardPlusShadersFromDirectory(const std::filesystem::path& shaderDir,
                                          ForwardPlusShaderStorage& outStorage,
                                          std::string* outError = nullptr) noexcept;
 
+RhiFormat ToRhiFormat(IxTexPixelFormat format) noexcept;
+
+enum class ProceduralTextureKind : u8 {
+    None = 0,
+    Checkerboard
+};
+
 struct ForwardPlusRendererConfig {
     u32          width               = 1280U;
     u32          height              = 720U;
@@ -138,6 +146,7 @@ struct ForwardPlusFrameConfig {
     bool                 enableFrustumCulling = true;
     f32                  timeSeconds          = 0.0f;
     RhiClearColor        clearColor{0.02f, 0.025f, 0.035f, 1.0f};
+    bool                 wireframe            = false;
 };
 
 struct ForwardPlusFrameMetrics {
@@ -177,10 +186,16 @@ public:
     bool OnResize(u32 newWidth, u32 newHeight) noexcept;
 
     u32 RegisterMesh(const MeshData& mesh) noexcept;
+    u32 RegisterBakedMesh(const BakedMeshView& meshView) noexcept;
 
     u32 RegisterTexture(const ImageData& image,
                         RhiFormat format,
                         const char* debugName = nullptr) noexcept;
+
+    u32 RegisterBakedTexture(const BakedTextureView& texView,
+                             const TierPolicy& policy,
+                             const char* debugName = nullptr,
+                             u32* outAppliedMipSkip = nullptr) noexcept;
 
     u32 RegisterMaterial(const MaterialData& material,
                          u32 baseColorSlot = BindlessMaterialRegistry::kDefaultWhiteSlot,
@@ -189,7 +204,15 @@ public:
                          u32 emissiveSlot  = BindlessMaterialRegistry::kDefaultWhiteSlot,
                          u32 occlusionSlot = BindlessMaterialRegistry::kDefaultWhiteSlot) noexcept;
 
+    const MaterialData*   GetMaterialData(u32 materialAssetId) const noexcept;
+    bool                  UpdateMaterial(u32 materialAssetId, const MaterialData& material) noexcept;
+    bool                  SetMaterialProceduralTexture(u32 materialAssetId, ProceduralTextureKind kind) noexcept;
+    ProceduralTextureKind GetMaterialProceduralTexture(u32 materialAssetId) const noexcept;
+
     GltfUploadResult UploadGltfSceneAssets(const GltfSceneData& gltfScene) noexcept;
+    GltfUploadResult UploadBakedPakScene(const PakArchive& pak,
+                                         const TierPolicy& policy,
+                                         u32* outTotalMipSkips = nullptr) noexcept;
 
     bool SetEnvironmentHdr(const HdrImageData& hdrImage) noexcept;
 
@@ -214,6 +237,7 @@ public:
                              ForwardPlusFrameMetrics& outMetrics) noexcept;
 
     bool              IsInitialized() const noexcept { return m_initialized; }
+    bool              SupportsWireframe() const noexcept { return m_forwardPlusPass.SupportsWireframe(); }
     u32               GetWidth() const noexcept { return m_width; }
     u32               GetHeight() const noexcept { return m_height; }
     u32               GetMeshCount() const noexcept { return static_cast<u32>(m_meshes.size()); }
@@ -287,8 +311,18 @@ private:
     std::array<RhiTextureHandle, kRgMaxFramesInFlight> m_hdrColor{};
     std::array<FrameCpuStats, kRgMaxFramesInFlight>    m_frameCpuStats{};
 
-    std::vector<GpuMeshEntry> m_meshes{};
-    std::vector<bool>         m_materialDoubleSided{};
+    struct RegisteredMaterialRecord {
+        MaterialData          data{};
+        u32                   baseColorSlot     = BindlessMaterialRegistry::kDefaultWhiteSlot;
+        u32                   normalSlot        = BindlessMaterialRegistry::kDefaultFlatNormalSlot;
+        u32                   mrSlot            = BindlessMaterialRegistry::kDefaultMetallicRoughnessSlot;
+        u32                   emissiveSlot      = BindlessMaterialRegistry::kDefaultWhiteSlot;
+        u32                   occlusionSlot     = BindlessMaterialRegistry::kDefaultWhiteSlot;
+        ProceduralTextureKind proceduralTexture = ProceduralTextureKind::None;
+    };
+
+    std::vector<GpuMeshEntry>             m_meshes{};
+    std::vector<RegisteredMaterialRecord> m_materialRecords{};
 
     // Reusable per-frame scratch vectors (zero heap allocations in steady state)
     std::vector<GpuLightData>                m_localLightsScratch{};

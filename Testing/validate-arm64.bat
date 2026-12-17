@@ -39,8 +39,8 @@ if errorlevel 1 (
 )
 del /q "%TEMP%\ixion_arm64_file.log" >nul 2>&1
 
-echo [4/5] Ejecutando las 16 suites unitarias bajo emulacion linux/arm64...
-docker run --rm --platform linux/arm64 -v "%REPO_ROOT%:/work" -w /work/build-arm64 debian:bookworm-slim sh -ec "for t in IxionMemoryTests IxionMathTests IxionPlatformTests IxionCapabilitiesTests IxionConcurrencyTests IxionSceneTests IxionModuleHostTests IxionRhiNullTests IxionAssetLoaderTests IxionCameraTests IxionMaterialTests IxionRenderGraphTests IxionLightTests IxionBindlessMaterialTests IxionShadowPostTests IxionForwardPlusRendererTests; do echo '=== ARM64 UNIT:' $t '==='; ./Testing/$t; done"
+echo [4/5] Ejecutando las 18 suites unitarias bajo emulacion linux/arm64...
+docker run --rm --platform linux/arm64 -v "%REPO_ROOT%:/work" -w /work/build-arm64 debian:bookworm-slim sh -ec "for t in IxionMemoryTests IxionMathTests IxionPlatformTests IxionCapabilitiesTests IxionConcurrencyTests IxionSceneTests IxionModuleHostTests IxionRhiNullTests IxionAssetLoaderTests IxionCameraTests IxionMaterialTests IxionRenderGraphTests IxionLightTests IxionBindlessMaterialTests IxionShadowPostTests IxionForwardPlusRendererTests IxionSceneSerializerTests IxionPakTests; do echo '=== ARM64 UNIT:' $t '==='; ./Testing/$t; done"
 if errorlevel 1 goto :fail
 
 echo [5/5] Ejecutando IxionRuntime (aarch64) en Tiers 0, 1 y 2...

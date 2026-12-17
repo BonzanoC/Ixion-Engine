@@ -58,6 +58,13 @@ public:
     virtual bool WriteTimestamp(RhiQueryPoolHandle pool,
                                 u32 queryIndex,
                                 RhiPipelineStageFlags stage) noexcept = 0;
+
+    virtual void BeginDebugLabel(const char* name,
+                                 f32 r = 0.2f,
+                                 f32 g = 0.6f,
+                                 f32 b = 1.0f,
+                                 f32 a = 1.0f) noexcept = 0;
+    virtual void EndDebugLabel() noexcept = 0;
 };
 
 } // namespace ixion

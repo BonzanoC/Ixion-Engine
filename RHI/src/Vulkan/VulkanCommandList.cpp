@@ -94,6 +94,7 @@ bool VulkanCommandList::Begin() noexcept {
     m_recording             = true;
     m_closed                = false;
     m_inRenderPass          = false;
+    m_debugLabelDepth       = 0;
     m_boundGraphicsPipeline = {};
     m_boundComputePipeline  = {};
     return true;
@@ -102,6 +103,17 @@ bool VulkanCommandList::Begin() noexcept {
 bool VulkanCommandList::End() noexcept {
     if (!m_recording || m_inRenderPass) {
         return false;
+    }
+
+    if (m_debugLabelDepth > 0U) {
+        IX_LOG_WARN("Vulkan", "VulkanCommandList::End() closing %u unclosed debug label(s).", m_debugLabelDepth);
+        auto endFn = m_device.GetCmdEndDebugUtilsLabelFn();
+        while (m_debugLabelDepth > 0U) {
+            if (endFn != nullptr) {
+                endFn(m_commandBuffers[m_currentSlot]);
+            }
+            --m_debugLabelDepth;
+        }
     }
 
     VkCommandBuffer cmd = m_commandBuffers[m_currentSlot];
@@ -792,6 +804,41 @@ bool VulkanCommandList::WriteTimestamp(RhiQueryPoolHandle pool,
 
     vkCmdWriteTimestamp(m_commandBuffers[m_currentSlot], vkStage, entry->pool, queryIndex);
     return true;
+}
+
+void VulkanCommandList::BeginDebugLabel(const char* name,
+                                        f32 r,
+                                        f32 g,
+                                        f32 b,
+                                        f32 a) noexcept {
+    if (!m_recording || name == nullptr || name[0] == '\0') {
+        return;
+    }
+
+    auto beginFn = m_device.GetCmdBeginDebugUtilsLabelFn();
+    if (beginFn != nullptr) {
+        VkDebugUtilsLabelEXT labelInfo{};
+        labelInfo.sType      = VK_STRUCTURE_TYPE_DEBUG_UTILS_LABEL_EXT;
+        labelInfo.pLabelName = name;
+        labelInfo.color[0]   = r;
+        labelInfo.color[1]   = g;
+        labelInfo.color[2]   = b;
+        labelInfo.color[3]   = a;
+        beginFn(m_commandBuffers[m_currentSlot], &labelInfo);
+    }
+    ++m_debugLabelDepth;
+}
+
+void VulkanCommandList::EndDebugLabel() noexcept {
+    if (!m_recording || m_debugLabelDepth == 0U) {
+        return;
+    }
+
+    --m_debugLabelDepth;
+    auto endFn = m_device.GetCmdEndDebugUtilsLabelFn();
+    if (endFn != nullptr) {
+        endFn(m_commandBuffers[m_currentSlot]);
+    }
 }
 
 } // namespace ixion

@@ -63,17 +63,28 @@ public:
                         u32 queryIndex,
                         RhiPipelineStageFlags stage) noexcept override;
 
+    void BeginDebugLabel(const char* name,
+                         f32 r,
+                         f32 g,
+                         f32 b,
+                         f32 a) noexcept override;
+    void EndDebugLabel() noexcept override;
+
     bool IsRecording() const noexcept { return m_recording; }
     bool IsSubmittedReady() const noexcept { return m_closed && !m_inRenderPass; }
     u32  GetRecordedDrawCount() const noexcept { return m_drawCount; }
+    u32  GetDebugLabelDepth() const noexcept { return m_debugLabelDepth; }
+    u32  GetRecordedDebugLabelCount() const noexcept { return m_recordedDebugLabelCount; }
     void MarkSubmitted() noexcept { m_closed = false; }
 
 private:
-    const NullRhiDevice* m_device                = nullptr;
-    bool                 m_recording             = false;
-    bool                 m_closed                = false;
-    bool                 m_inRenderPass          = false;
-    u32                  m_drawCount             = 0;
+    const NullRhiDevice* m_device                  = nullptr;
+    bool                 m_recording               = false;
+    bool                 m_closed                  = false;
+    bool                 m_inRenderPass            = false;
+    u32                  m_drawCount               = 0;
+    u32                  m_debugLabelDepth         = 0;
+    u32                  m_recordedDebugLabelCount = 0;
     RhiPipelineHandle    m_boundGraphicsPipeline{};
     RhiPipelineHandle    m_boundComputePipeline{};
 };
@@ -138,6 +149,11 @@ public:
                                         u32 width,
                                         u32 height,
                                         RhiFormat format) noexcept override;
+    bool              UploadTextureMipData(RhiTextureHandle handle,
+                                           u32 mipLevel,
+                                           u32 arrayLayer,
+                                           const void* data,
+                                           usize sizeBytes) noexcept override;
 
     RhiSamplerHandle             CreateSampler(const RhiSamplerDesc& desc) noexcept override;
     void                         DestroySampler(RhiSamplerHandle handle) noexcept override;

@@ -1701,18 +1701,33 @@ bool RenderGraph::Execute(IRhiCommandList& cmd, u32 frameIndex) noexcept {
 
     for (u32 execIdx = 0U; execIdx < m_executedPassCount; ++execIdx) {
         const PassNode& pass = m_passes[m_executionOrder[execIdx]];
+        const char* passName = (pass.name != nullptr && pass.name[0] != '\0') ? pass.name : "RenderGraphPass";
+
+        f32 labelR = 0.20f;
+        f32 labelG = 0.65f;
+        f32 labelB = 1.00f;
+        if (pass.type == RgPassType::Compute) {
+            labelR = 0.25f;
+            labelG = 0.85f;
+            labelB = 0.45f;
+        } else if (pass.type == RgPassType::Transfer) {
+            labelR = 1.00f;
+            labelG = 0.70f;
+            labelB = 0.20f;
+        }
+        cmd.BeginDebugLabel(passName, labelR, labelG, labelB, 1.0f);
 
         if (pass.bufferBarrierCount > 0U) {
             if (!cmd.BufferBarrier(std::span<const RhiBufferBarrier>(pass.bufferBarriers, pass.bufferBarrierCount))) {
-                IX_LOG_ERROR("RenderGraph", "BufferBarrier failed before pass '%s'.",
-                             pass.name ? pass.name : "<unnamed>");
+                IX_LOG_ERROR("RenderGraph", "BufferBarrier failed before pass '%s'.", passName);
+                cmd.EndDebugLabel();
                 return false;
             }
         }
         if (pass.textureBarrierCount > 0U) {
             if (!cmd.TextureBarrier(std::span<const RhiTextureBarrier>(pass.textureBarriers, pass.textureBarrierCount))) {
-                IX_LOG_ERROR("RenderGraph", "TextureBarrier failed before pass '%s'.",
-                             pass.name ? pass.name : "<unnamed>");
+                IX_LOG_ERROR("RenderGraph", "TextureBarrier failed before pass '%s'.", passName);
+                cmd.EndDebugLabel();
                 return false;
             }
         }
@@ -1812,6 +1827,8 @@ bool RenderGraph::Execute(IRhiCommandList& cmd, u32 frameIndex) noexcept {
         if (activePool.IsValid()) {
             cmd.WriteTimestamp(activePool, execIdx * 2U + 1U, RhiPipelineStageFlags::BottomOfPipe);
         }
+
+        cmd.EndDebugLabel();
     }
 
     if (m_epilogueTextureBarrierCount > 0U) {

@@ -6,6 +6,7 @@ add_library(IxionCore STATIC
     src/LinearAllocator.cpp
     src/StackAllocator.cpp
     src/PoolAllocator.cpp
+    src/MappedFile.cpp
 )
 
 add_library(Ixion::Core ALIAS IxionCore)

@@ -34,7 +34,15 @@ enum class RhiFormat : u8 {
     R32G32B32A32_FLOAT,
     RGBA16_FLOAT,
     R16G16_FLOAT,
-    RGBA32_FLOAT
+    RGBA32_FLOAT,
+    BC7_SRGB,
+    BC7_UNORM,
+    ASTC_4x4_SRGB,
+    ASTC_4x4_UNORM,
+    ASTC_6x6_SRGB,
+    ASTC_6x6_UNORM,
+    ASTC_8x8_SRGB,
+    ASTC_8x8_UNORM
 };
 
 enum class RhiBufferUsage : u32 {
@@ -258,6 +266,16 @@ enum class RhiFrontFace : u8 {
     Clockwise
 };
 
+enum class RhiBlendMode : u8 {
+    None = 0,
+    Alpha
+};
+
+enum class RhiPolygonMode : u8 {
+    Fill = 0,
+    Line
+};
+
 // Explicit Load/Store ops from day one to preserve TBDR bandwidth on Jetson/Quest 2/V710
 enum class RhiLoadOp : u8 {
     Load = 0,
@@ -468,6 +486,8 @@ struct RhiGraphicsPipelineDesc {
     const char*                                   debugName        = nullptr;
     RhiCompareOp                                  depthCompareOp   = RhiCompareOp::Less;
     bool                                          depthBiasEnable  = false;
+    RhiBlendMode                                  blendMode        = RhiBlendMode::None;
+    RhiPolygonMode                                polygonMode      = RhiPolygonMode::Fill;
 };
 
 struct RhiComputePipelineDesc {
@@ -575,5 +595,10 @@ constexpr u32 kSpirvMagicNumber = 0x07230203U;
 const char* ToString(RhiBackend backend) noexcept;
 const char* ToString(RhiResult result) noexcept;
 const char* ToString(RhiFormat format) noexcept;
+
+bool  IsCompressedFormat(RhiFormat format) noexcept;
+bool  IsBcCompressedFormat(RhiFormat format) noexcept;
+bool  IsAstcCompressedFormat(RhiFormat format) noexcept;
+usize ComputeTextureMipSizeBytes(RhiFormat format, u32 width, u32 height) noexcept;
 
 } // namespace ixion

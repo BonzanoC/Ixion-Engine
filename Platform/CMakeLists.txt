@@ -3,6 +3,7 @@ set(IXION_PLATFORM_SOURCES
     src/Input.cpp
     src/NullWindow.cpp
     src/WindowFactory.cpp
+    src/Process.cpp
 )
 
 if (NOT IXION_HEADLESS_ONLY)

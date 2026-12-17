@@ -38,6 +38,11 @@ public:
                                                 u32 width,
                                                 u32 height,
                                                 RhiFormat format) noexcept = 0;
+    virtual bool              UploadTextureMipData(RhiTextureHandle handle,
+                                                   u32 mipLevel,
+                                                   u32 arrayLayer,
+                                                   const void* data,
+                                                   usize sizeBytes) noexcept = 0;
 
     virtual RhiSamplerHandle             CreateSampler(const RhiSamplerDesc& desc) noexcept = 0;
     virtual void                         DestroySampler(RhiSamplerHandle handle) noexcept = 0;

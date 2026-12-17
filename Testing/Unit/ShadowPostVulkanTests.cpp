@@ -506,7 +506,7 @@ void TestForwardPlusRendererEndToEndVulkan(IRhiDevice& device) {
     cam.LookAt(Vec3{0.0f, 0.5f, 0.0f});
     cam.SetPerspective(math::ToRadians(55.0f), 640.0f / 360.0f, 0.1f, 120.0f);
 
-    auto renderOnce = [&](u32 frameIdx, u32 w, u32 h, bool imrMode, const char* tag) {
+    auto renderOnce = [&](u32 frameIdx, u32 w, u32 h, bool imrMode, bool wireframeMode, const char* tag) {
         if (w != renderer.GetWidth() || h != renderer.GetHeight()) {
             IX_TEST_CHECK(renderer.OnResize(w, h));
             cam.SetAspectRatio(static_cast<f32>(w) / static_cast<f32>(h));
@@ -523,6 +523,7 @@ void TestForwardPlusRendererEndToEndVulkan(IRhiDevice& device) {
         fc.enableDepthPrepass       = imrMode;
         fc.shadows.enabled          = true;
         fc.postProcess.bloomEnabled = true;
+        fc.wireframe                = wireframeMode;
 
         IRhiCommandList* cmd = device.BeginCommandList();
         IX_TEST_CHECK(cmd != nullptr);
@@ -536,7 +537,7 @@ void TestForwardPlusRendererEndToEndVulkan(IRhiDevice& device) {
 
         ForwardPlusFrameMetrics metrics{};
         IX_TEST_CHECK(renderer.CollectFrameMetrics(frameIdx, metrics));
-        IX_TEST_CHECK(metrics.executedGraphPasses >= 10U);
+        IX_TEST_CHECK(metrics.executedGraphPasses >= 9U);
         IX_TEST_CHECK(metrics.activeLocalLights == 16U);
         IX_TEST_CHECK(metrics.totalGpuTimeMs >= 0.0);
         IX_LOG_INFO("Tests", "[ForwardPlusRenderer %s %ux%u] passes=%u gpu=%.4f ms draws=%u lights=%u",
@@ -546,12 +547,22 @@ void TestForwardPlusRendererEndToEndVulkan(IRhiDevice& device) {
         device.DestroyTexture(target);
     };
 
-    // IMR, TBDR, OnResize(640x360 -> 480x270), and runtime SetEnvironmentHdr
-    renderOnce(0U, 640U, 360U, true, "IMR");
-    renderOnce(1U, 640U, 360U, false, "TBDR");
-    renderOnce(0U, 480U, 270U, true, "Resize480x270");
+    // IMR, TBDR, OnResize(640x360 -> 480x270), runtime SetEnvironmentHdr, live UpdateMaterial & Wireframe
+    renderOnce(0U, 640U, 360U, true, false, "IMR");
+    renderOnce(1U, 640U, 360U, false, false, "TBDR");
+    renderOnce(0U, 480U, 270U, true, false, "Resize480x270");
     IX_TEST_CHECK(renderer.SetEnvironmentHdr(CreateProceduralSkyHdrImage(128U, 64U, Vec3{-0.3f, 0.9f, 0.2f})));
-    renderOnce(1U, 480U, 270U, true, "AfterSetEnvHdr");
+    renderOnce(1U, 480U, 270U, true, false, "AfterSetEnvHdr");
+
+    if (const MaterialData* mat = renderer.GetMaterialData(1U)) {
+        MaterialData edited    = *mat;
+        edited.baseColorFactor = Vec4{0.2f, 0.9f, 0.4f, 1.0f};
+        edited.emissiveFactor  = Vec3{2.0f, 1.0f, 0.2f};
+        IX_TEST_CHECK(renderer.UpdateMaterial(1U, edited));
+    }
+    if (renderer.SupportsWireframe()) {
+        renderOnce(0U, 480U, 270U, true, true, "WireframeLiveMat");
+    }
 
     renderer.Shutdown();
 

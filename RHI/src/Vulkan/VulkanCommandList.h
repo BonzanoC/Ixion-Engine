@@ -76,17 +76,25 @@ public:
                         u32 queryIndex,
                         RhiPipelineStageFlags stage) noexcept override;
 
+    void BeginDebugLabel(const char* name,
+                         f32 r,
+                         f32 g,
+                         f32 b,
+                         f32 a) noexcept override;
+    void EndDebugLabel() noexcept override;
+
 private:
     static constexpr u32 kSlotCount = VulkanSwapchain::kMaxFramesInFlight;
 
     VulkanDevice&                       m_device;
     VkCommandPool                       m_commandPool = VK_NULL_HANDLE;
     std::array<VkCommandBuffer, kSlotCount> m_commandBuffers{};
-    VkFence                             m_immediateFence = VK_NULL_HANDLE;
-    u32                                 m_currentSlot    = 0;
-    bool                                m_recording      = false;
-    bool                                m_closed         = false;
-    bool                                m_inRenderPass   = false;
+    VkFence                             m_immediateFence  = VK_NULL_HANDLE;
+    u32                                 m_currentSlot     = 0;
+    bool                                m_recording       = false;
+    bool                                m_closed          = false;
+    bool                                m_inRenderPass    = false;
+    u32                                 m_debugLabelDepth = 0;
     RhiPipelineHandle                   m_boundGraphicsPipeline{};
     RhiPipelineHandle                   m_boundComputePipeline{};
 };

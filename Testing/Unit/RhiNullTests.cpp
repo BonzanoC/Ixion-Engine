@@ -1306,6 +1306,110 @@ void TestOffscreenPassesBarriersTransfersAndTimestamps(IRhiDevice& device) {
     IX_TEST_CHECK(!finalStats.HasLeaks());
 }
 
+void TestBlendWireframeAndDebugLabels(IRhiDevice& device) {
+    IX_TEST_CHECK(device.GetGpuCapabilities().supportsWireframe);
+
+    const std::array<u32, 4> fakeSpirv{kSpirvMagicNumber, 0x00010300U, 0U, 0U};
+    const RhiShaderHandle vs = device.CreateShader(RhiShaderDesc{RhiShaderStage::Vertex, fakeSpirv, "main", "BlendVS"});
+    const RhiShaderHandle fs = device.CreateShader(RhiShaderDesc{RhiShaderStage::Fragment, fakeSpirv, "main", "BlendFS"});
+    IX_TEST_CHECK(vs.IsValid());
+    IX_TEST_CHECK(fs.IsValid());
+
+    RhiGraphicsPipelineDesc alphaDesc{};
+    alphaDesc.vertexShader   = vs;
+    alphaDesc.fragmentShader = fs;
+    alphaDesc.colorFormat    = RhiFormat::BGRA8_SRGB;
+    alphaDesc.blendMode      = RhiBlendMode::Alpha;
+    alphaDesc.polygonMode    = RhiPolygonMode::Fill;
+    const RhiPipelineHandle alphaPipe = device.CreateGraphicsPipeline(alphaDesc);
+    IX_TEST_CHECK(alphaPipe.IsValid());
+
+    RhiGraphicsPipelineDesc wireDesc = alphaDesc;
+    wireDesc.blendMode               = RhiBlendMode::None;
+    wireDesc.polygonMode             = RhiPolygonMode::Line;
+    const RhiPipelineHandle wirePipe = device.CreateGraphicsPipeline(wireDesc);
+    IX_TEST_CHECK(wirePipe.IsValid());
+
+    IRhiCommandList* cmd = device.BeginCommandList();
+    IX_TEST_CHECK(cmd != nullptr);
+    // Safe handling of nullptr, empty name, nested labels, and extra EndDebugLabel
+    cmd->BeginDebugLabel(nullptr);
+    cmd->BeginDebugLabel("");
+    cmd->EndDebugLabel();
+    cmd->BeginDebugLabel("OuterPass", 0.2f, 0.6f, 1.0f, 1.0f);
+    cmd->BeginDebugLabel("InnerOverlay", 0.9f, 0.4f, 0.8f, 1.0f);
+    cmd->EndDebugLabel();
+    cmd->EndDebugLabel();
+    cmd->EndDebugLabel(); // Extra close must be safe no-op
+    IX_TEST_CHECK(cmd->End());
+    IX_TEST_CHECK(device.SubmitCommandList(cmd));
+
+    // Calls outside recording must be safe no-ops
+    cmd->BeginDebugLabel("OutsideRecording");
+    cmd->EndDebugLabel();
+
+    device.DestroyPipeline(wirePipe);
+    device.DestroyPipeline(alphaPipe);
+    device.DestroyShader(fs);
+    device.DestroyShader(vs);
+    IX_TEST_CHECK(!device.GetResourceStats().HasLeaks());
+    IX_TEST_CHECK(device.GetResourceStats().allocatedGpuBytes == 0U);
+}
+
+void TestCompressedFormatsAndMipUploads(IRhiDevice& device) {
+    // 1. Format predicates and block-rounded ComputeTextureMipSizeBytes
+    IX_TEST_CHECK(!IsCompressedFormat(RhiFormat::RGBA8_SRGB));
+    IX_TEST_CHECK(IsCompressedFormat(RhiFormat::BC7_SRGB));
+    IX_TEST_CHECK(IsBcCompressedFormat(RhiFormat::BC7_UNORM));
+    IX_TEST_CHECK(!IsAstcCompressedFormat(RhiFormat::BC7_SRGB));
+    IX_TEST_CHECK(IsAstcCompressedFormat(RhiFormat::ASTC_4x4_SRGB));
+    IX_TEST_CHECK(IsAstcCompressedFormat(RhiFormat::ASTC_6x6_UNORM));
+    IX_TEST_CHECK(IsAstcCompressedFormat(RhiFormat::ASTC_8x8_SRGB));
+
+    IX_TEST_CHECK(ComputeTextureMipSizeBytes(RhiFormat::Unknown, 16U, 16U) == 0U);
+    IX_TEST_CHECK(ComputeTextureMipSizeBytes(RhiFormat::RGBA8_SRGB, 0U, 16U) == 0U);
+    IX_TEST_CHECK(ComputeTextureMipSizeBytes(RhiFormat::RGBA8_SRGB, 16U, 16U) == 1024U);
+    IX_TEST_CHECK(ComputeTextureMipSizeBytes(RhiFormat::BC7_SRGB, 16U, 16U) == 256U);
+    IX_TEST_CHECK(ComputeTextureMipSizeBytes(RhiFormat::BC7_UNORM, 6U, 6U) == 64U);  // 2x2 blocks * 16 B
+    IX_TEST_CHECK(ComputeTextureMipSizeBytes(RhiFormat::BC7_SRGB, 1U, 1U) == 16U);   // 1x1 block * 16 B
+    IX_TEST_CHECK(ComputeTextureMipSizeBytes(RhiFormat::ASTC_4x4_SRGB, 8U, 8U) == 64U);
+    IX_TEST_CHECK(ComputeTextureMipSizeBytes(RhiFormat::ASTC_6x6_UNORM, 12U, 12U) == 64U);
+    IX_TEST_CHECK(ComputeTextureMipSizeBytes(RhiFormat::ASTC_6x6_SRGB, 7U, 7U) == 64U);  // 2x2 blocks * 16 B
+    IX_TEST_CHECK(ComputeTextureMipSizeBytes(RhiFormat::ASTC_8x8_SRGB, 16U, 16U) == 64U);
+    IX_TEST_CHECK(ComputeTextureMipSizeBytes(RhiFormat::ASTC_8x8_UNORM, 1U, 1U) == 16U);
+
+    // 2. Multi-mip BC7 & ASTC texture creation and UploadTextureMipData validation on NullRHI
+    RhiTextureDesc bc7Desc{};
+    bc7Desc.width       = 16U;
+    bc7Desc.height      = 16U;
+    bc7Desc.mipLevels   = 5U;
+    bc7Desc.format      = RhiFormat::BC7_SRGB;
+    bc7Desc.usage       = RhiTextureUsage::Sampled | RhiTextureUsage::TransferDst;
+    bc7Desc.debugName   = "NullBc7MultiMip";
+    const RhiTextureHandle bc7Tex = device.CreateTexture(bc7Desc);
+    IX_TEST_CHECK(bc7Tex.IsValid());
+
+    const usize gpuBytesBeforeUpload = device.GetResourceStats().allocatedGpuBytes;
+    IX_TEST_CHECK(gpuBytesBeforeUpload == (256U + 64U + 16U + 16U + 16U));
+
+    std::vector<u8> buf(256U, 0x5AU);
+    IX_TEST_CHECK(device.UploadTextureMipData(bc7Tex, 0U, 0U, buf.data(), 256U));
+    IX_TEST_CHECK(device.UploadTextureMipData(bc7Tex, 1U, 0U, buf.data(), 64U));
+    IX_TEST_CHECK(device.UploadTextureMipData(bc7Tex, 2U, 0U, buf.data(), 16U));
+    IX_TEST_CHECK(device.UploadTextureMipData(bc7Tex, 3U, 0U, buf.data(), 16U));
+    IX_TEST_CHECK(device.UploadTextureMipData(bc7Tex, 4U, 0U, buf.data(), 16U));
+    // Reject wrong byte count, out-of-range mip/layer, null data
+    IX_TEST_CHECK(!device.UploadTextureMipData(bc7Tex, 0U, 0U, buf.data(), 64U));
+    IX_TEST_CHECK(!device.UploadTextureMipData(bc7Tex, 5U, 0U, buf.data(), 16U));
+    IX_TEST_CHECK(!device.UploadTextureMipData(bc7Tex, 0U, 1U, buf.data(), 256U));
+    IX_TEST_CHECK(!device.UploadTextureMipData(bc7Tex, 0U, 0U, nullptr, 256U));
+    IX_TEST_CHECK(device.GetResourceStats().allocatedGpuBytes == gpuBytesBeforeUpload);
+
+    device.DestroyTexture(bc7Tex);
+    IX_TEST_CHECK(!device.GetResourceStats().HasLeaks());
+    IX_TEST_CHECK(device.GetResourceStats().allocatedGpuBytes == 0U);
+}
+
 } // namespace
 
 int main() {
@@ -1329,6 +1433,8 @@ int main() {
         TestReadbackBindlessAndStorageImages(*device);
         TestDepthOnlyAndComputePipelines(*device);
         TestOffscreenPassesBarriersTransfersAndTimestamps(*device);
+        TestBlendWireframeAndDebugLabels(*device);
+        TestCompressedFormatsAndMipUploads(*device);
     }
 
     if (g_failedChecks == 0) {

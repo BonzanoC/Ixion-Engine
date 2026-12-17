@@ -161,6 +161,8 @@ TierPolicy BuildTierPolicy(TierLevel tier, const HardwareCapabilities& hw) noexc
             policy.enableDepthPrepass   = false;
             policy.enableHdr            = false;
             policy.enableBloom          = false;
+            policy.maxTextureDimension  = 512U;
+            policy.textureMipSkip       = 0U;
             break;
 
         case TierLevel::Tier1:
@@ -179,6 +181,8 @@ TierPolicy BuildTierPolicy(TierLevel tier, const HardwareCapabilities& hw) noexc
             policy.enableDepthPrepass   = !(hw.gpu.probed && hw.gpu.isTbdr);
             policy.enableHdr            = true;
             policy.enableBloom          = true;
+            policy.maxTextureDimension  = 1024U;
+            policy.textureMipSkip       = 0U;
             break;
 
         case TierLevel::Tier2:
@@ -197,6 +201,8 @@ TierPolicy BuildTierPolicy(TierLevel tier, const HardwareCapabilities& hw) noexc
             policy.enableDepthPrepass   = !(hw.gpu.probed && hw.gpu.isTbdr);
             policy.enableHdr            = true;
             policy.enableBloom          = true;
+            policy.maxTextureDimension  = 4096U;
+            policy.textureMipSkip       = 0U;
             break;
     }
 

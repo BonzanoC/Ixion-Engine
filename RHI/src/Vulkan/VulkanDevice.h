@@ -49,6 +49,7 @@ struct VulkanTextureEntry {
     u32                                                        arrayLayers = 1;
     usize                                                      allocBytes  = 0;
     bool                                                       isDepth     = false;
+    std::vector<VkImageLayout>                                 subresourceLayouts{};
     std::vector<std::pair<VulkanSubresourceViewKey, VkImageView>> subresourceViews{};
 };
 
@@ -156,6 +157,11 @@ public:
                                         u32 width,
                                         u32 height,
                                         RhiFormat format) noexcept override;
+    bool              UploadTextureMipData(RhiTextureHandle handle,
+                                           u32 mipLevel,
+                                           u32 arrayLayer,
+                                           const void* data,
+                                           usize sizeBytes) noexcept override;
 
     RhiSamplerHandle             CreateSampler(const RhiSamplerDesc& desc) noexcept override;
     void                         DestroySampler(RhiSamplerHandle handle) noexcept override;
@@ -194,6 +200,9 @@ public:
     VmaAllocator               GetVmaAllocator() const noexcept { return m_allocator; }
     VkQueue                    GetGraphicsQueue() const noexcept { return m_graphicsQueue; }
     u32                        GetGraphicsQueueFamily() const noexcept { return m_graphicsQueueFamily; }
+
+    PFN_vkCmdBeginDebugUtilsLabelEXT GetCmdBeginDebugUtilsLabelFn() const noexcept { return m_vkCmdBeginDebugUtilsLabelEXT; }
+    PFN_vkCmdEndDebugUtilsLabelEXT   GetCmdEndDebugUtilsLabelFn() const noexcept { return m_vkCmdEndDebugUtilsLabelEXT; }
 
     const VulkanBufferEntry*              GetBufferEntry(RhiBufferHandle handle) const noexcept { return m_buffers.Get(handle); }
     const VulkanTextureEntry*             GetTextureEntry(RhiTextureHandle handle) const noexcept { return m_textures.Get(handle); }
@@ -253,9 +262,12 @@ private:
     u32                      m_graphicsQueueFamily       = UINT32_MAX;
     u32                      m_physicalApiVersion        = 0;
     bool                     m_validationEnabled         = false;
+    bool                     m_debugUtilsEnabled         = false;
     bool                     m_supportsSamplerAnisotropy = false;
     bool                     m_supportsImageCubeArray    = false;
     f32                      m_maxSamplerAnisotropy      = 0.0f;
+    PFN_vkCmdBeginDebugUtilsLabelEXT m_vkCmdBeginDebugUtilsLabelEXT = nullptr;
+    PFN_vkCmdEndDebugUtilsLabelEXT   m_vkCmdEndDebugUtilsLabelEXT   = nullptr;
     GpuCapabilities          m_gpuCaps{};
     usize                    m_allocatedGpuBytes         = 0;
 

@@ -1,0 +1,80 @@
+# SPDX-License-Identifier: Apache-2.0
+# -----------------------------------------------------------------------------
+# Copyright 2026 Arm Limited
+#
+# Licensed under the Apache License, Version 2.0 (the "License"); you may not
+# use this file except in compliance with the License. You may obtain a copy
+# of the License at:
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS, WITHOUT
+# WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied. See the
+# License for the specific language governing permissions and limitations
+# under the License.
+# -----------------------------------------------------------------------------
+'''
+Console reporting for profiling comparisons.
+'''
+
+import statistics
+
+from .profile import CodecResult, QUALITY_METRICS, select_quality_metrics
+
+
+def report_quality(arguments: list[str], samples_a: list[CodecResult],
+                   samples_b: list[CodecResult]) -> None:
+    '''
+    Report mean image quality for each binary and the signed change.
+
+    Args:
+        arguments: The codec command-line arguments.
+        samples_a: The measured results for binary A.
+        samples_b: The measured results for binary B.
+
+    Raises:
+        ValueError: A test-mode run did not report a required quality score.
+    '''
+    if arguments[0] not in ('-tl', '-ts', '-th', '-tH'):
+        print('Quality: unavailable (use -tl, -ts, -th, or -tH test mode)')
+
+        return
+
+    metrics = select_quality_metrics(arguments, samples_a[0].quality)
+
+    if not metrics:
+        raise ValueError('Codec did not report image quality scores')
+
+    # Older binaries do not report SSIM; compare it when both sides support it
+    ssim_metrics = {
+        'PSNR (LDR-RGB)': 'SSIM (LDR-RGB)',
+        'PSNR (LDR-RGBA)': 'SSIM (LDR-RGBA)',
+        'Alpha-weighted PSNR': 'SSIM (LDR-RGBA)',
+        'mPSNR (RGB)': 'mSSIM (RGB)',
+    }
+
+    for metric in list(metrics):
+        ssim = ssim_metrics.get(metric)
+
+        if ssim and all(ssim in samples[0].quality for samples in (samples_a, samples_b)):
+            metrics.append(ssim)
+
+    print('Image quality (mean over measured runs; B - A):')
+
+    for metric in metrics:
+        if any(metric not in sample.quality for sample in samples_a + samples_b):
+            raise ValueError(f'Codec did not report {metric} in every run')
+
+        mean_a = statistics.mean(sample.quality[metric] for sample in samples_a)
+        mean_b = statistics.mean(sample.quality[metric] for sample in samples_b)
+        unit, direction = QUALITY_METRICS[metric]
+        precision = 4
+
+        if not unit:
+            precision = 6
+
+        print(f'  {metric}: A {mean_a:.{precision}f}, '
+              f'B {mean_b:.{precision}f}, '
+              f'change {mean_b - mean_a:+.{precision}f} {unit} '
+              f'({direction} is better)')

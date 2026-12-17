@@ -36,6 +36,12 @@ add_executable(IxionSceneTests
 target_link_libraries(IxionSceneTests PRIVATE Ixion::Engine IxionBuildOptions)
 add_test(NAME IxionSceneTests COMMAND IxionSceneTests)
 
+add_executable(IxionSceneSerializerTests
+    Unit/SceneSerializerTests.cpp
+)
+target_link_libraries(IxionSceneSerializerTests PRIVATE Ixion::Engine IxionBuildOptions)
+add_test(NAME IxionSceneSerializerTests COMMAND IxionSceneSerializerTests)
+
 add_executable(IxionAssetLoaderTests
     Unit/AssetLoaderTests.cpp
 )
@@ -122,6 +128,15 @@ target_link_libraries(IxionForwardPlusRendererTests PRIVATE
     IxionBuildOptions
 )
 add_test(NAME IxionForwardPlusRendererTests COMMAND IxionForwardPlusRendererTests)
+
+add_executable(IxionPakTests
+    Unit/PakTests.cpp
+)
+target_link_libraries(IxionPakTests PRIVATE
+    Ixion::Render
+    IxionBuildOptions
+)
+add_test(NAME IxionPakTests COMMAND IxionPakTests)
 
 add_executable(IxionRhiVulkanSandbox
     Manual/RhiVulkanSandbox.cpp
@@ -330,4 +345,93 @@ if (IXION_ENABLE_VULKAN AND IXION_ENABLE_SHADER_COMPILER AND NOT IXION_HEADLESS_
     target_compile_definitions(IxionRhiMesh3DSandbox PRIVATE
         IXION_SHADER_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}/Shaders"
     )
+endif()
+
+if (IXION_EDITOR_ENABLED)
+    add_executable(IxionEditorCoreTests
+        Unit/EditorCoreTests.cpp
+    )
+    target_link_libraries(IxionEditorCoreTests PRIVATE
+        Ixion::EditorCore
+        IxionBuildOptions
+    )
+    add_test(NAME IxionEditorCoreTests COMMAND IxionEditorCoreTests)
+
+    if (IXION_ENABLE_VULKAN AND NOT IXION_HEADLESS_ONLY)
+        add_executable(IxionExportTests
+            Unit/ExportPipelineTests.cpp
+        )
+        add_dependencies(IxionExportTests IxionRuntime IxionRenderShaders)
+        target_link_libraries(IxionExportTests PRIVATE
+            Ixion::EditorCore
+            IxionBuildOptions
+        )
+        target_compile_definitions(IxionExportTests PRIVATE
+            IXION_RUNTIME_EXECUTABLE_PATH="$<TARGET_FILE:IxionRuntime>"
+            IXION_RENDER_SHADER_DIR="${IXION_RENDER_SHADER_OUT_DIR}"
+            IXION_REPO_ROOT_DIR="${CMAKE_SOURCE_DIR}"
+        )
+        if (IXION_ASSET_BAKER_ENABLED)
+            add_dependencies(IxionExportTests IxionAssetBaker)
+            target_compile_definitions(IxionExportTests PRIVATE
+                IXION_ASSET_BAKER_EXECUTABLE_PATH="$<TARGET_FILE:IxionAssetBaker>"
+            )
+        else()
+            target_compile_definitions(IxionExportTests PRIVATE
+                IXION_ASSET_BAKER_EXECUTABLE_PATH=""
+            )
+        endif()
+        add_test(NAME IxionExportTests COMMAND IxionExportTests)
+    endif()
+
+    add_executable(IxionImGuiRhiTests
+        Unit/ImGuiRhiTests.cpp
+    )
+    target_link_libraries(IxionImGuiRhiTests PRIVATE
+        Ixion::EditorUI
+        Ixion::Engine
+        IxionBuildOptions
+    )
+    if (IXION_ENABLE_VULKAN AND NOT IXION_HEADLESS_ONLY)
+        add_dependencies(IxionImGuiRhiTests IxionEditorShaders)
+        target_compile_definitions(IxionImGuiRhiTests PRIVATE
+            IXION_EDITOR_SHADER_DIR="${IXION_EDITOR_SHADER_OUT_DIR}"
+            IXION_HAS_VULKAN_IMGUI_TESTS=1
+        )
+    endif()
+    add_test(NAME IxionImGuiRhiTests COMMAND IxionImGuiRhiTests)
+
+    if (IXION_ENABLE_VULKAN AND NOT IXION_HEADLESS_ONLY)
+        add_executable(IxionImGuiSandbox
+            Manual/ImGuiSandbox.cpp
+        )
+        add_dependencies(IxionImGuiSandbox IxionEditorShaders)
+        target_link_libraries(IxionImGuiSandbox PRIVATE
+            Ixion::EditorUI
+            Ixion::Engine
+            IxionBuildOptions
+        )
+        target_compile_definitions(IxionImGuiSandbox PRIVATE
+            IXION_EDITOR_SHADER_DIR="${IXION_EDITOR_SHADER_OUT_DIR}"
+        )
+    endif()
+endif()
+
+if (IXION_ASSET_BAKER_ENABLED)
+    add_executable(IxionAssetBakerTests
+        Unit/AssetBakerTests.cpp
+    )
+    target_link_libraries(IxionAssetBakerTests PRIVATE
+        Ixion::AssetBakerLib
+        Ixion::Render
+        IxionBuildOptions
+    )
+    if (IXION_ENABLE_VULKAN AND NOT IXION_HEADLESS_ONLY)
+        add_dependencies(IxionAssetBakerTests IxionRenderShaders)
+        target_compile_definitions(IxionAssetBakerTests PRIVATE
+            IXION_RENDER_SHADER_DIR="${IXION_RENDER_SHADER_OUT_DIR}"
+            IXION_HAS_VULKAN_BAKER_GPU_TEST=1
+        )
+    endif()
+    add_test(NAME IxionAssetBakerTests COMMAND IxionAssetBakerTests)
 endif()

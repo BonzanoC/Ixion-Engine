@@ -41,3 +41,15 @@ Third-Party Components (vendored in third_party/):
 - cgltf (vendored in third_party/cgltf/)
   License: MIT License
   Source: https://github.com/jkuhlmann/cgltf
+
+- Dear ImGui (docking branch, vendored in third_party/imgui/ — Editor only, excluded from Runtime)
+  License: MIT License
+  Source: https://github.com/ocornut/imgui
+
+- bc7enc_rdo (vendored in third_party/bc7enc_rdo/ — offline Tools/AssetBaker only, excluded from Runtime)
+  License: MIT License / The Unlicense (dual-licensed)
+  Source: https://github.com/richgel999/bc7enc_rdo
+
+- ARM astc-encoder / astcenc (vendored in third_party/astcenc/ — offline Tools/AssetBaker only, excluded from Runtime)
+  License: Apache License 2.0
+  Source: https://github.com/ARM-software/astc-encoder

@@ -1,0 +1,450 @@
+name: post-weekly-release
+run-name: Build, test, generate signed artifacts and optionally prepare release
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - main
+    tags:
+      - '*'
+  schedule:
+    - cron: '17 2 * * 1'
+
+permissions:
+  contents: read
+
+jobs:
+
+  build-ubuntu-arm64:
+    name: Ubuntu arm64
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - name: Git checkout
+        uses: actions/checkout@v6.1.0
+        with:
+          submodules: 'true'
+          persist-credentials: false
+
+      - name: Update apt packages
+        run: sudo apt-get update
+
+      - name: Install ImageMagick
+        run: sudo apt-get install imagemagick
+
+      - name: Build release
+        run: |
+          export CXX=clang++
+          mkdir build_rel
+          cd build_rel
+          cmake -G "Unix Makefiles" -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX=../ -DASTCENC_UNITTEST=ON -DASTCENC_ISA_NEON=ON -DASTCENC_ISA_SVE_128=ON -DASTCENC_ISA_SVE_256=ON  -DASTCENC_ISA_SVE2_128=ON -DASTCENC_ISA_SVE2_256=ON  -DASTCENC_PACKAGE=arm64 ..
+          make install package -j4
+
+      - name: Upload binaries
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: astcenc-linux-arm64
+          path: |
+            build_rel/*.zip
+            build_rel/*.zip.sha256
+
+      - name: Setup Python
+        uses: actions/setup-python@v6.3.0
+        with:
+          python-version: '3.12'
+
+      - name: Get Python modules
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r requirements.txt
+
+      - name: Run functional tests
+        run: |
+          python ./Test/astc_test_functional.py --encoder neon
+          python ./Test/astc_test_functional.py --encoder sve_128
+          python ./Test/astc_test_functional.py --encoder sve2_128
+
+      - name: Run image tests
+        run: |
+          ./build_rel/Source/astc_test_image-neon --hide-passing --test-set Small --repeats 0
+          ./build_rel/Source/astc_test_image-sve_128 --hide-passing --test-set Small --repeats 0
+          ./build_rel/Source/astc_test_image-sve2_128 --hide-passing --test-set Small --repeats 0
+
+  build-ubuntu-x64:
+    name: Ubuntu x64
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Git checkout
+        uses: actions/checkout@v6.1.0
+        with:
+          submodules: 'true'
+          persist-credentials: false
+
+      - name: Update apt packages
+        run: sudo apt-get update
+
+      - name: Install ImageMagick
+        run: sudo apt-get install imagemagick
+
+      - name: Build release
+        run: |
+          export CXX=clang++
+          mkdir build_rel
+          cd build_rel
+          cmake -G "Unix Makefiles" -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX=../ -DASTCENC_UNITTEST=ON -DASTCENC_ISA_AVX512=ON -DASTCENC_ISA_AVX2=ON -DASTCENC_ISA_SSE41=ON -DASTCENC_PACKAGE=x64 ..
+          make install package -j4
+
+      - name: Upload binaries
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: astcenc-linux-x86_64
+          path: |
+            build_rel/*.zip
+            build_rel/*.zip.sha256
+
+      - name: Setup Python
+        uses: actions/setup-python@v6.3.0
+        with:
+          python-version: '3.12'
+
+      - name: Get Python modules
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r requirements.txt
+
+      # The AVX512 binary is always packaged, but runners may lack support
+      # Probe the binary before running AVX512 tests
+      - name: Run functional tests
+        run: |
+          python ./Test/astc_test_functional.py
+          if ./bin/astcenc-avx512 -help >/dev/null 2>&1; then
+            python ./Test/astc_test_functional.py --encoder avx512
+          else
+            echo "Skipping avx512 tests: host does not support AVX-512"
+          fi
+
+      - name: Run image tests
+        run: |
+          ./build_rel/Source/astc_test_image-sse4.1 --hide-passing --test-set Small --repeats 0
+          ./build_rel/Source/astc_test_image-avx2 --hide-passing --test-set Small --repeats 0
+          if ./bin/astcenc-avx512 -help >/dev/null 2>&1; then
+            ./build_rel/Source/astc_test_image-avx512 --hide-passing --test-set Small --repeats 0
+          else
+            echo "Skipping avx512 tests: host does not support AVX-512"
+          fi
+
+  test-ubuntu-sanitizers:
+    name: Ubuntu ${{ matrix.platform }} Clang (${{ matrix.sanitizer }})
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        sanitizer: [ASAN, UBSAN]
+        platform: [arm64, x64]
+        include:
+          - platform: arm64
+            runner: ubuntu-24.04-arm
+            isa_flags: -DASTCENC_ISA_NONE=ON -DASTCENC_ISA_NEON=ON -DASTCENC_ISA_SVE_128=ON
+            encoders: none neon sve_128
+          - platform: x64
+            runner: ubuntu-24.04
+            isa_flags: -DASTCENC_ISA_NONE=ON -DASTCENC_ISA_SSE41=ON -DASTCENC_ISA_AVX2=ON -DASTCENC_ISA_AVX512=ON
+            encoders: none sse4.1 avx2
+    env:
+      CXX: clang++
+    steps:
+      - name: Git checkout
+        uses: actions/checkout@v6.1.0
+        with:
+          submodules: 'true'
+          persist-credentials: false
+
+      - name: Update apt packages
+        run: sudo apt-get update
+
+      - name: Install ImageMagick
+        run: sudo apt-get install imagemagick
+
+      - name: Setup Python
+        uses: actions/setup-python@v6.3.0
+        with:
+          python-version: '3.12'
+
+      - name: Get Python modules
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r requirements.txt
+
+      - name: Build sanitizer
+        run: |
+          cmake -S . -B build_rel -G "Unix Makefiles" \
+            -DCMAKE_BUILD_TYPE=RelWithDebInfo -DCMAKE_INSTALL_PREFIX="$PWD" \
+            -DASTCENC_UNITTEST=ON -DASTCENC_${{ matrix.sanitizer }}=ON \
+            ${{ matrix.isa_flags }}
+          cmake --build build_rel --target install -j4
+
+      - name: Run unit tests
+        run: |
+          if [ "${{ matrix.platform }}" = x64 ] &&
+             ! ../bin/astcenc-avx512 -help >/dev/null 2>&1; then
+            echo "Skipping avx512 unit tests: host does not support the AVX-512 variant"
+            ctest -E 'test-unit-avx512' --output-on-failure --no-tests=error
+          else
+            ctest --output-on-failure --no-tests=error
+          fi
+        working-directory: build_rel
+
+      - name: Run functional tests
+        run: |
+          for ENCODER in ${{ matrix.encoders }}; do
+            python ./Test/astc_test_functional.py --encoder "$ENCODER"
+          done
+          if [ "${{ matrix.platform }}" = x64 ] &&
+             ./bin/astcenc-avx512 -help >/dev/null 2>&1; then
+            python ./Test/astc_test_functional.py --encoder avx512
+          fi
+
+      - name: Run image tests
+        run: |
+          for ENCODER in ${{ matrix.encoders }}; do
+            ./build_rel/Source/astc_test_image-"$ENCODER" --hide-passing --test-set Small --repeats 0
+          done
+          if [ "${{ matrix.platform }}" = x64 ] &&
+             ./bin/astcenc-avx512 -help >/dev/null 2>&1; then
+            ./build_rel/Source/astc_test_image-avx512 --hide-passing --test-set Small --repeats 0
+          fi
+
+  build-macos-universal:
+    name: macOS universal
+    runs-on: macos-26
+    steps:
+      - name: Git checkout
+        uses: actions/checkout@v6.1.0
+        with:
+          submodules: 'true'
+          persist-credentials: false
+
+      - name: Build release
+        run: |
+          mkdir build_rel
+          cd build_rel
+          cmake -G "Unix Makefiles" -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX=../ -DASTCENC_UNITTEST=ON -DASTCENC_PACKAGE=universal ..
+          make install package -j4
+
+      - name: Upload binaries
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: astcenc-macos-universal
+          path: |
+            build_rel/*.zip
+            build_rel/*.zip.sha256
+
+      - name: Run image tests
+        run: |
+          if [ "$(uname -m)" = arm64 ]; then
+            ./build_rel/Source/astc_test_image-neon --hide-passing --test-set Small --repeats 0
+          else
+            ./build_rel/Source/astc_test_image-sse4.1 --hide-passing --test-set Small --repeats 0
+          fi
+
+  build-windows-multi:
+    name: Windows multi
+    runs-on: windows-2022
+    steps:
+      - name: Git checkout
+        uses: actions/checkout@v6.1.0
+        with:
+          submodules: 'true'
+          persist-credentials: false
+
+      - name: Setup Visual Studio x86_64
+        uses: ilammy/msvc-dev-cmd@v1.13.0
+
+      - name: Build release x64
+        run: |
+          mkdir build_rel
+          cd build_rel
+          cmake -G "Visual Studio 17 2022" -T ClangCL -DCMAKE_INSTALL_PREFIX=../ -DASTCENC_UNITTEST=ON -DASTCENC_ISA_AVX512=ON -DASTCENC_ISA_AVX2=ON -DASTCENC_ISA_SSE41=ON -DASTCENC_PACKAGE=x64 ..
+          msbuild astcencoder.sln -property:Configuration=Release
+          msbuild PACKAGE.vcxproj -property:Configuration=Release
+          msbuild INSTALL.vcxproj -property:Configuration=Release
+        shell: cmd
+
+      - name: Setup Visual Studio arm64
+        uses: ilammy/msvc-dev-cmd@v1.13.0
+        with:
+          arch: x86_arm64
+
+      - name: Build release arm64
+        run: |
+          mkdir build_rel_arm64
+          cd build_rel_arm64
+          cmake -G "Visual Studio 17 2022" -A ARM64 -T ClangCL -DCMAKE_INSTALL_PREFIX=../ -DASTCENC_ISA_NEON=ON -DASTCENC_PACKAGE=arm64 ..
+          msbuild astcencoder.sln -property:Configuration=Release
+          msbuild PACKAGE.vcxproj -property:Configuration=Release
+          msbuild INSTALL.vcxproj -property:Configuration=Release
+        shell: cmd
+
+      - name: Upload binaries
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: astcenc-windows-multi-cl
+          path: |
+            build_rel/*.zip
+            build_rel/*.zip.sha256
+            build_rel_arm64/*.zip
+            build_rel_arm64/*.zip.sha256
+
+      - name: Run image tests
+        run: |
+          build_rel\Source\Release\astc_test_image-avx2.exe --hide-passing --test-set Small --repeats 0
+          if errorlevel 1 (
+            exit /b 1
+          )
+          bin\astcenc-avx512.exe -help >nul 2>&1
+          if errorlevel 1 (
+            echo Skipping avx512 tests: host does not support AVX-512
+          ) else (
+            build_rel\Source\Release\astc_test_image-avx512.exe --hide-passing --test-set Small --repeats 0
+            if errorlevel 1 (
+              exit /b 1
+            )
+          )
+          exit /b 0
+        shell: cmd
+
+  sign-binaries:
+    if: ${{ (startsWith(github.event.ref, 'refs/tags/')) && (github.repository_owner == 'Arm-software') }}
+    name: Sign Windows and macOS
+    runs-on: [self-hosted-ubuntu-latest-x64]
+    needs: [build-macos-universal, build-windows-multi]
+    steps:
+      - name: Checkout signing code
+        env:
+          SIGNING_REPO_URL: ${{ secrets.SIGNING_REPO_URL }}
+        run: |
+          git clone --depth 1 ${SIGNING_REPO_URL}
+
+      - name: Install code sign v2 client
+        env:
+          ARTIFACTORY_USER: ${{ secrets.ARTIFACTORY_USER }}
+          ARTIFACTORY_APIKEY: ${{ secrets.ARTIFACTORY_APIKEY }}
+          ARTIFACTORY_FQDN: ${{ secrets.ARTIFACTORY_FQDN }}
+        run: |
+          python3.11 -m venv cs
+          . ./cs/bin/activate
+          pip install -i https://${ARTIFACTORY_USER}:${ARTIFACTORY_APIKEY}@${ARTIFACTORY_FQDN}/artifactory/api/pypi/dsgcore.pypi/simple code-signer-client
+
+      - name: Download macOS binaries
+        uses: actions/download-artifact@v8.0.2
+        with:
+          name: astcenc-macos-universal
+          path: mac
+
+      - name: Download Windows binaries
+        uses: actions/download-artifact@v8.0.2
+        with:
+          name: astcenc-windows-multi-cl
+          path: windows
+
+      - name: Sign macOS binaries
+        env:
+          CODESIGNER_USER: ${{ secrets.CODESIGNER_USER }}
+        run: |
+          . ./cs/bin/activate
+          cd mac
+          python3 ${GITHUB_WORKSPACE}/signing/macos-client-wrapper.py ${CODESIGNER_USER} *.zip
+
+      - name: Sign Windows binaries
+        env:
+          ARTIFACTORY_APIKEY: ${{ secrets.ARTIFACTORY_APIKEY }}
+        run: |
+          . ./cs/bin/activate
+          cd windows
+          for FILENAME in */*; do mv ${FILENAME} .; done
+          for ZIPFILE in *.zip; do python3 ../signing/windows-client-wrapper.py -b ${GITHUB_RUN_NUMBER} -t ${ARTIFACTORY_APIKEY} ${ZIPFILE}; done
+
+      - name: Upload signed binaries
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: signed-binaries
+          path: |
+            windows/*
+            mac/*
+
+      - name: Tidy intermediate artifacts
+        uses: geekyeggo/delete-artifact@v6.0.0
+        with:
+          name: |
+            astcenc-windows-multi-cl
+            astcenc-macos-universal
+
+  prepare-release:
+    if: ${{ (startsWith(github.event.ref, 'refs/tags/')) && (github.repository_owner == 'Arm-software') }}
+    name: Prepare release
+    runs-on: ubuntu-24.04
+    needs: [sign-binaries, build-ubuntu-x64]
+    permissions:
+      contents: write  # creates the draft release and attaches the binaries
+    steps:
+      - name: Git checkout
+        uses: actions/checkout@v6.1.0
+        with:
+          persist-credentials: false
+
+      - name: Download signed binaries
+        uses: actions/download-artifact@v8.0.2
+        with:
+          name: signed-binaries
+          path: prepare-release
+
+      - name: Download Linux x86_64 binaries
+        uses: actions/download-artifact@v8.0.2
+        with:
+          name: astcenc-linux-x86_64
+          path: prepare-release
+
+      - name: Download Linux arm64 binaries
+        uses: actions/download-artifact@v8.0.2
+        with:
+          name: astcenc-linux-arm64
+          path: prepare-release
+
+      - name: Flatten file structure
+        run: |
+          cd prepare-release
+          for FILENAME in */*; do mv ${FILENAME} .; done
+          rmdir windows
+          rmdir mac
+
+      - name: Create checksum file
+        run: |
+          cd prepare-release
+          cat *.sha256 > release-sha256.txt
+          rm *.sha256
+
+      - name: Create release body
+        run: |
+          export STATUS_DATE=$(date "+%B %Y")
+          GITHUB_REF=${{ github.ref }} ; export RELEASE_VERSION=${GITHUB_REF##*/}
+          export SHA_CHECKSUMS=$(cat prepare-release/release-sha256.txt)
+          envsubst < .github/workflows/release_body_template.md > prepare-release/release_body.md
+
+      - name: Create release
+        id: create_release
+        uses: comnoco/create-release-action@v2.0.5
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          tag_name: ${{ github.ref }}
+          release_name: ${{ github.ref }}
+          body_path: prepare-release/release_body.md
+          draft: true
+
+      - name: Attach artifacts
+        uses: AButler/upload-release-assets@v3.0
+        with:
+          repo-token: ${{ secrets.GITHUB_TOKEN }}
+          release-id: ${{ steps.create_release.outputs.id }}
+          files: "prepare-release/astcenc-*-*-*.zip;prepare-release/release-sha256.txt"

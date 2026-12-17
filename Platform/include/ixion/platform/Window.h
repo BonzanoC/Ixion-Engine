@@ -30,6 +30,9 @@ public:
 
     virtual WsiBackend         GetBackend() const noexcept = 0;
     virtual NativeWindowHandle GetNativeHandle() const noexcept = 0;
+
+    virtual void               SetTextInputEnabled(bool enabled) noexcept { (void)enabled; }
+    virtual f32                GetContentScale() const noexcept { return 1.0f; }
 };
 
 std::unique_ptr<IWindow> CreatePlatformWindow(const WindowDesc& desc) noexcept;

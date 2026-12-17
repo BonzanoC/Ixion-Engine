@@ -86,10 +86,12 @@ public:
                                   bool enableDepthPrepass,
                                   RhiClearColor clearColor = {},
                                   const ShadowMapPass* shadowPass = nullptr,
-                                  RgTextureHandle shadowMapHandle = {}) noexcept;
+                                  RgTextureHandle shadowMapHandle = {},
+                                  bool wireframe = false) noexcept;
 
     bool IsInitialized() const noexcept { return m_initialized; }
     bool IsBindlessIblInitialized() const noexcept { return m_bindlessInitialized; }
+    bool SupportsWireframe() const noexcept { return m_bindlessWireframePipeline.IsValid(); }
 
     RhiDescriptorSetLayoutHandle GetSceneSetLayout() const noexcept { return m_sceneSetLayout; }
     RhiDescriptorSetLayoutHandle GetMaterialSetLayout() const noexcept { return m_materialSetLayout; }
@@ -124,6 +126,7 @@ private:
     RhiPipelineHandle m_bindlessPrepassDoubleSidedPipeline{};
     RhiPipelineHandle m_bindlessDirectPipeline{};
     RhiPipelineHandle m_bindlessDirectDoubleSidedPipeline{};
+    RhiPipelineHandle m_bindlessWireframePipeline{};
 
     RhiBufferHandle        m_iblParamsUbo{};
     RhiDescriptorSetHandle m_iblDescriptorSet{};

@@ -27,14 +27,18 @@ public:
     WsiBackend         GetBackend() const noexcept override { return m_backend; }
     NativeWindowHandle GetNativeHandle() const noexcept override { return m_nativeHandle; }
 
+    void               SetTextInputEnabled(bool enabled) noexcept override;
+    f32                GetContentScale() const noexcept override;
+
 private:
-    SDL_Window*        m_window    = nullptr;
-    u32                m_width     = 0;
-    u32                m_height    = 0;
-    bool               m_open      = false;
-    bool               m_minimized = false;
-    bool               m_resized   = false;
-    WsiBackend         m_backend   = WsiBackend::Unknown;
+    SDL_Window*        m_window          = nullptr;
+    u32                m_width           = 0;
+    u32                m_height          = 0;
+    bool               m_open            = false;
+    bool               m_minimized       = false;
+    bool               m_resized         = false;
+    bool               m_textInputActive = false;
+    WsiBackend         m_backend         = WsiBackend::Unknown;
     NativeWindowHandle m_nativeHandle{};
 };
 

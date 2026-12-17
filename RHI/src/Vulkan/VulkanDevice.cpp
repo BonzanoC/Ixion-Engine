@@ -216,13 +216,14 @@ struct TextureUploadContext {
     VkImageLayout oldLayout     = VK_IMAGE_LAYOUT_UNDEFINED;
     u32           width         = 0;
     u32           height        = 0;
-    u32           mipLevels     = 1;
+    u32           mipLevel      = 0;
+    u32           arrayLayer    = 0;
 };
 
 void RecordTextureUpload(VkCommandBuffer cmd, const void* rawCtx) {
     const auto* ctx = static_cast<const TextureUploadContext*>(rawCtx);
 
-    // 1. Transition oldLayout -> TRANSFER_DST_OPTIMAL
+    // 1. Transition ONLY this subresource (mipLevel, arrayLayer) oldLayout -> TRANSFER_DST_OPTIMAL
     if (ctx->oldLayout != VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL) {
         VkImageMemoryBarrier toTransfer{};
         toTransfer.sType                           = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
@@ -232,9 +233,9 @@ void RecordTextureUpload(VkCommandBuffer cmd, const void* rawCtx) {
         toTransfer.dstQueueFamilyIndex             = VK_QUEUE_FAMILY_IGNORED;
         toTransfer.image                           = ctx->dstImage;
         toTransfer.subresourceRange.aspectMask     = VK_IMAGE_ASPECT_COLOR_BIT;
-        toTransfer.subresourceRange.baseMipLevel   = 0;
-        toTransfer.subresourceRange.levelCount     = ctx->mipLevels;
-        toTransfer.subresourceRange.baseArrayLayer = 0;
+        toTransfer.subresourceRange.baseMipLevel   = ctx->mipLevel;
+        toTransfer.subresourceRange.levelCount     = 1;
+        toTransfer.subresourceRange.baseArrayLayer = ctx->arrayLayer;
         toTransfer.subresourceRange.layerCount     = 1;
         toTransfer.dstAccessMask                   = VK_ACCESS_TRANSFER_WRITE_BIT;
 
@@ -259,14 +260,14 @@ void RecordTextureUpload(VkCommandBuffer cmd, const void* rawCtx) {
                              1, &toTransfer);
     }
 
-    // 2. Copy staging buffer into mip 0
+    // 2. Copy staging buffer into target subresource (mipLevel, arrayLayer)
     VkBufferImageCopy region{};
     region.bufferOffset                    = 0;
     region.bufferRowLength                 = 0;
     region.bufferImageHeight               = 0;
     region.imageSubresource.aspectMask     = VK_IMAGE_ASPECT_COLOR_BIT;
-    region.imageSubresource.mipLevel       = 0;
-    region.imageSubresource.baseArrayLayer = 0;
+    region.imageSubresource.mipLevel       = ctx->mipLevel;
+    region.imageSubresource.baseArrayLayer = ctx->arrayLayer;
     region.imageSubresource.layerCount     = 1;
     region.imageOffset                     = {0, 0, 0};
     region.imageExtent                     = {ctx->width, ctx->height, 1};
@@ -278,7 +279,7 @@ void RecordTextureUpload(VkCommandBuffer cmd, const void* rawCtx) {
                            1,
                            &region);
 
-    // 3. Transition TRANSFER_DST_OPTIMAL -> SHADER_READ_ONLY_OPTIMAL
+    // 3. Transition target subresource TRANSFER_DST_OPTIMAL -> SHADER_READ_ONLY_OPTIMAL
     VkImageMemoryBarrier toSampled{};
     toSampled.sType                           = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
     toSampled.oldLayout                       = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
@@ -287,9 +288,9 @@ void RecordTextureUpload(VkCommandBuffer cmd, const void* rawCtx) {
     toSampled.dstQueueFamilyIndex             = VK_QUEUE_FAMILY_IGNORED;
     toSampled.image                           = ctx->dstImage;
     toSampled.subresourceRange.aspectMask     = VK_IMAGE_ASPECT_COLOR_BIT;
-    toSampled.subresourceRange.baseMipLevel   = 0;
-    toSampled.subresourceRange.levelCount     = ctx->mipLevels;
-    toSampled.subresourceRange.baseArrayLayer = 0;
+    toSampled.subresourceRange.baseMipLevel   = ctx->mipLevel;
+    toSampled.subresourceRange.levelCount     = 1;
+    toSampled.subresourceRange.baseArrayLayer = ctx->arrayLayer;
     toSampled.subresourceRange.layerCount     = 1;
     toSampled.srcAccessMask                   = VK_ACCESS_TRANSFER_WRITE_BIT;
     toSampled.dstAccessMask                   = VK_ACCESS_SHADER_READ_BIT;
@@ -341,14 +342,16 @@ VulkanDevice::VulkanDevice(const RhiDeviceDesc& desc) noexcept {
         return;
     }
 
-    IX_LOG_INFO("RHI", "VulkanDevice initialized (queueFamily=%u, validation=%s, VMA=ON, mem=%s, bindless=%s(max=%u), timestamps=%s(period=%.2fns)).",
+    IX_LOG_INFO("RHI", "VulkanDevice initialized (queueFamily=%u, validation=%s, debugUtils=%s, VMA=ON, mem=%s, bindless=%s(max=%u), timestamps=%s(period=%.2fns), wireframe=%s).",
                 m_graphicsQueueFamily,
                 m_validationEnabled ? "ON" : "OFF",
+                m_debugUtilsEnabled ? "ON" : "OFF",
                 m_gpuCaps.isUma ? "UMA" : "Discrete",
                 m_gpuCaps.supportsBindless ? "ON" : "OFF",
                 m_gpuCaps.maxBindlessTextures,
                 m_gpuCaps.supportsTimestampQueries ? "ON" : "OFF",
-                m_gpuCaps.timestampPeriodNs);
+                m_gpuCaps.timestampPeriodNs,
+                m_gpuCaps.supportsWireframe ? "ON" : "OFF");
 }
 
 VulkanDevice::~VulkanDevice() {
@@ -497,8 +500,11 @@ void VulkanDevice::Cleanup() noexcept {
         m_instance = VK_NULL_HANDLE;
     }
 
-    m_physicalDevice      = VK_NULL_HANDLE;
-    m_graphicsQueueFamily = UINT32_MAX;
+    m_vkCmdBeginDebugUtilsLabelEXT = nullptr;
+    m_vkCmdEndDebugUtilsLabelEXT   = nullptr;
+    m_debugUtilsEnabled            = false;
+    m_physicalDevice               = VK_NULL_HANDLE;
+    m_graphicsQueueFamily          = UINT32_MAX;
 }
 
 bool VulkanDevice::CreateInstance(const RhiDeviceDesc& desc) noexcept {
@@ -522,15 +528,23 @@ bool VulkanDevice::CreateInstance(const RhiDeviceDesc& desc) noexcept {
 #endif
 
     std::vector<const char*> layers{};
+    const bool hasDebugUtils = IsInstanceExtensionAvailable(VK_EXT_DEBUG_UTILS_EXTENSION_NAME);
     if (desc.enableValidation) {
-        if (IsLayerAvailable(kValidationLayerName) &&
-            IsInstanceExtensionAvailable(VK_EXT_DEBUG_UTILS_EXTENSION_NAME)) {
+        if (IsLayerAvailable(kValidationLayerName) && hasDebugUtils) {
             layers.push_back(kValidationLayerName);
             extensions.push_back(VK_EXT_DEBUG_UTILS_EXTENSION_NAME);
             m_validationEnabled = true;
+            m_debugUtilsEnabled = true;
         } else {
             IX_LOG_WARN("Vulkan", "Validation layer or VK_EXT_debug_utils unavailable; continuing without validation.");
+            if (hasDebugUtils) {
+                extensions.push_back(VK_EXT_DEBUG_UTILS_EXTENSION_NAME);
+                m_debugUtilsEnabled = true;
+            }
         }
+    } else if (hasDebugUtils) {
+        extensions.push_back(VK_EXT_DEBUG_UTILS_EXTENSION_NAME);
+        m_debugUtilsEnabled = true;
     }
 
     VkDebugUtilsMessengerCreateInfoEXT debugCreateInfo{};
@@ -551,6 +565,13 @@ bool VulkanDevice::CreateInstance(const RhiDeviceDesc& desc) noexcept {
     if (result != VK_SUCCESS) {
         IX_LOG_ERROR("Vulkan", "vkCreateInstance failed (VkResult=%d).", static_cast<int>(result));
         return false;
+    }
+
+    if (m_debugUtilsEnabled) {
+        m_vkCmdBeginDebugUtilsLabelEXT = reinterpret_cast<PFN_vkCmdBeginDebugUtilsLabelEXT>(
+            vkGetInstanceProcAddr(m_instance, "vkCmdBeginDebugUtilsLabelEXT"));
+        m_vkCmdEndDebugUtilsLabelEXT = reinterpret_cast<PFN_vkCmdEndDebugUtilsLabelEXT>(
+            vkGetInstanceProcAddr(m_instance, "vkCmdEndDebugUtilsLabelEXT"));
     }
     return true;
 }
@@ -724,6 +745,9 @@ void VulkanDevice::ProbePhysicalDeviceCapabilities(VkPhysicalDevice device) noex
     m_gpuCaps.maxBindlessTextures       = maxBindlessTextures;
     m_gpuCaps.supportsTimestampQueries  = supportsTimestamps;
     m_gpuCaps.timestampPeriodNs         = supportsTimestamps ? baseProps.limits.timestampPeriod : 0.0f;
+    m_gpuCaps.supportsWireframe         = (features2.features.fillModeNonSolid == VK_TRUE);
+    m_gpuCaps.supportsBcCompression     = (features2.features.textureCompressionBC == VK_TRUE);
+    m_gpuCaps.supportsAstcLdr           = (features2.features.textureCompressionASTC_LDR == VK_TRUE);
 
     m_supportsSamplerAnisotropy         = (features2.features.samplerAnisotropy == VK_TRUE);
     m_supportsImageCubeArray            = (features2.features.imageCubeArray == VK_TRUE);
@@ -751,8 +775,11 @@ bool VulkanDevice::CreateLogicalDevice() noexcept {
     };
 
     VkPhysicalDeviceFeatures enabledFeatures{};
-    enabledFeatures.samplerAnisotropy = m_supportsSamplerAnisotropy ? VK_TRUE : VK_FALSE;
-    enabledFeatures.imageCubeArray    = m_supportsImageCubeArray ? VK_TRUE : VK_FALSE;
+    enabledFeatures.samplerAnisotropy          = m_supportsSamplerAnisotropy ? VK_TRUE : VK_FALSE;
+    enabledFeatures.imageCubeArray             = m_supportsImageCubeArray ? VK_TRUE : VK_FALSE;
+    enabledFeatures.fillModeNonSolid           = m_gpuCaps.supportsWireframe ? VK_TRUE : VK_FALSE;
+    enabledFeatures.textureCompressionBC       = m_gpuCaps.supportsBcCompression ? VK_TRUE : VK_FALSE;
+    enabledFeatures.textureCompressionASTC_LDR = m_gpuCaps.supportsAstcLdr ? VK_TRUE : VK_FALSE;
 
     VkDeviceCreateInfo createInfo{};
     createInfo.sType                   = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
@@ -1112,6 +1139,16 @@ RhiTextureHandle VulkanDevice::CreateTexture(const RhiTextureDesc& desc) noexcep
     if (desc.mipLevels > rhi::vk::MaxMipLevelsForExtent(desc.width, desc.height)) {
         return {};
     }
+    if (IsBcCompressedFormat(desc.format) && !m_gpuCaps.supportsBcCompression) {
+        IX_LOG_WARN("Vulkan", "CreateTexture rejected compressed BC format '%s': GPU does not support textureCompressionBC.",
+                    ToString(desc.format));
+        return {};
+    }
+    if (IsAstcCompressedFormat(desc.format) && !m_gpuCaps.supportsAstcLdr) {
+        IX_LOG_WARN("Vulkan", "CreateTexture rejected compressed ASTC format '%s': GPU does not support textureCompressionASTC_LDR.",
+                    ToString(desc.format));
+        return {};
+    }
     if (desc.type == RhiTextureType::TextureCube) {
         if (desc.width != desc.height || desc.arrayLayers < 6U || (desc.arrayLayers % 6U) != 0U) {
             return {};
@@ -1188,8 +1225,10 @@ RhiTextureHandle VulkanDevice::CreateTexture(const RhiTextureDesc& desc) noexcep
     entry.height      = desc.height;
     entry.mipLevels   = desc.mipLevels;
     entry.arrayLayers = desc.arrayLayers;
-    entry.allocBytes  = static_cast<usize>(allocInfo.size);
-    entry.isDepth     = isDepth;
+    entry.allocBytes         = static_cast<usize>(allocInfo.size);
+    entry.isDepth            = isDepth;
+    entry.subresourceLayouts.assign(static_cast<usize>(desc.mipLevels) * static_cast<usize>(desc.arrayLayers),
+                                    VK_IMAGE_LAYOUT_UNDEFINED);
 
     m_allocatedGpuBytes += entry.allocBytes;
     return m_textures.Emplace(std::move(entry));
@@ -1305,13 +1344,12 @@ void VulkanDevice::DestroyTexture(RhiTextureHandle handle) noexcept {
                               : 0;
 }
 
-bool VulkanDevice::UploadTextureData(RhiTextureHandle handle,
-                                     const void* data,
-                                     usize sizeBytes,
-                                     u32 width,
-                                     u32 height,
-                                     RhiFormat format) noexcept {
-    if (!IsValid() || data == nullptr || sizeBytes == 0 || width == 0 || height == 0) {
+bool VulkanDevice::UploadTextureMipData(RhiTextureHandle handle,
+                                        u32 mipLevel,
+                                        u32 arrayLayer,
+                                        const void* data,
+                                        usize sizeBytes) noexcept {
+    if (!IsValid() || data == nullptr || sizeBytes == 0U) {
         return false;
     }
 
@@ -1319,26 +1357,20 @@ bool VulkanDevice::UploadTextureData(RhiTextureHandle handle,
     if (entry == nullptr || entry->image == VK_NULL_HANDLE) {
         return false;
     }
-    if (entry->isDepth || format == RhiFormat::Unknown || format != entry->rhiFormat) {
-        return false;
-    }
-    if (width != entry->width || height != entry->height) {
+    if (entry->isDepth || entry->rhiFormat == RhiFormat::Unknown) {
         return false;
     }
     if (!HasFlag(entry->usage, RhiTextureUsage::TransferDst)) {
         return false;
     }
+    if (mipLevel >= entry->mipLevels || arrayLayer >= entry->arrayLayers) {
+        return false;
+    }
 
-    const usize bpp = rhi::vk::BytesPerPixel(format);
-    if (bpp == 0) {
-        return false;
-    }
-    const u64 pixelCount = static_cast<u64>(width) * static_cast<u64>(height);
-    if (pixelCount > (static_cast<u64>(std::numeric_limits<usize>::max()) / static_cast<u64>(bpp))) {
-        return false;
-    }
-    const usize expectedBytes = static_cast<usize>(pixelCount) * bpp;
-    if (sizeBytes != expectedBytes) {
+    const u32   mipW          = rhi::vk::MipDimension(entry->width, mipLevel);
+    const u32   mipH          = rhi::vk::MipDimension(entry->height, mipLevel);
+    const usize expectedBytes = ComputeTextureMipSizeBytes(entry->rhiFormat, mipW, mipH);
+    if (expectedBytes == 0U || sizeBytes != expectedBytes) {
         return false;
     }
 
@@ -1357,27 +1389,65 @@ bool VulkanDevice::UploadTextureData(RhiTextureHandle handle,
     VmaAllocation     stagingAlloc  = VK_NULL_HANDLE;
     VmaAllocationInfo stagingInfo{};
     if (vmaCreateBuffer(m_allocator, &stagingBufInfo, &stagingAllocCreate, &stagingBuffer, &stagingAlloc, &stagingInfo) != VK_SUCCESS) {
-        IX_LOG_ERROR("Vulkan", "Failed to allocate transient texture staging buffer (%zu bytes).", sizeBytes);
+        IX_LOG_ERROR("Vulkan", "Failed to allocate transient texture mip staging buffer (%zu bytes).", sizeBytes);
         return false;
     }
 
     std::memcpy(stagingInfo.pMappedData, data, sizeBytes);
     vmaFlushAllocation(m_allocator, stagingAlloc, 0, static_cast<VkDeviceSize>(sizeBytes));
 
+    const usize subIdx = static_cast<usize>(arrayLayer) * static_cast<usize>(entry->mipLevels) +
+                         static_cast<usize>(mipLevel);
+    const VkImageLayout prevLayout = (subIdx < entry->subresourceLayouts.size())
+                                         ? entry->subresourceLayouts[subIdx]
+                                         : entry->layout;
+
     TextureUploadContext uploadCtx{};
     uploadCtx.stagingBuffer = stagingBuffer;
     uploadCtx.dstImage      = entry->image;
-    uploadCtx.oldLayout     = entry->layout;
-    uploadCtx.width         = width;
-    uploadCtx.height        = height;
-    uploadCtx.mipLevels     = entry->mipLevels;
+    uploadCtx.oldLayout     = prevLayout;
+    uploadCtx.width         = mipW;
+    uploadCtx.height        = mipH;
+    uploadCtx.mipLevel      = mipLevel;
+    uploadCtx.arrayLayer    = arrayLayer;
 
     const bool ok = ExecuteImmediateCommands(&uploadCtx, RecordTextureUpload);
     vmaDestroyBuffer(m_allocator, stagingBuffer, stagingAlloc);
     if (ok) {
-        entry->layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+        if (subIdx < entry->subresourceLayouts.size()) {
+            entry->subresourceLayouts[subIdx] = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+        }
+        bool allShaderReadOnly = !entry->subresourceLayouts.empty();
+        for (const VkImageLayout lay : entry->subresourceLayouts) {
+            if (lay != VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL) {
+                allShaderReadOnly = false;
+                break;
+            }
+        }
+        if (allShaderReadOnly) {
+            entry->layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+        }
     }
     return ok;
+}
+
+bool VulkanDevice::UploadTextureData(RhiTextureHandle handle,
+                                     const void* data,
+                                     usize sizeBytes,
+                                     u32 width,
+                                     u32 height,
+                                     RhiFormat format) noexcept {
+    if (!IsValid() || data == nullptr || sizeBytes == 0U || width == 0U || height == 0U) {
+        return false;
+    }
+    const VulkanTextureEntry* entry = m_textures.Get(handle);
+    if (entry == nullptr || format == RhiFormat::Unknown || format != entry->rhiFormat) {
+        return false;
+    }
+    if (width != entry->width || height != entry->height) {
+        return false;
+    }
+    return UploadTextureMipData(handle, 0U, 0U, data, sizeBytes);
 }
 
 RhiSamplerHandle VulkanDevice::CreateSampler(const RhiSamplerDesc& desc) noexcept {
@@ -2049,6 +2119,11 @@ RhiPipelineHandle VulkanDevice::CreateGraphicsPipeline(const RhiGraphicsPipeline
         }
     }
 
+    if (desc.polygonMode == RhiPolygonMode::Line && !m_gpuCaps.supportsWireframe) {
+        IX_LOG_WARN("Vulkan", "CreateGraphicsPipeline rejected RhiPolygonMode::Line: physical device does not support fillModeNonSolid.");
+        return {};
+    }
+
     const VkFormat colorFormat = rhi::vk::ToVkFormat(desc.colorFormat);
     const VkFormat depthFormat = rhi::vk::ToVkFormat(desc.depthFormat);
     const bool     hasColor    = (colorFormat != VK_FORMAT_UNDEFINED);
@@ -2154,7 +2229,7 @@ RhiPipelineHandle VulkanDevice::CreateGraphicsPipeline(const RhiGraphicsPipeline
     rasterizer.sType                   = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO;
     rasterizer.depthClampEnable        = VK_FALSE;
     rasterizer.rasterizerDiscardEnable = VK_FALSE;
-    rasterizer.polygonMode             = VK_POLYGON_MODE_FILL;
+    rasterizer.polygonMode             = rhi::vk::ToVkPolygonMode(desc.polygonMode);
     rasterizer.lineWidth               = 1.0f;
     rasterizer.cullMode                = rhi::vk::ToVkCullMode(desc.cullMode);
     rasterizer.frontFace               = rhi::vk::ToVkFrontFace(desc.frontFace);
@@ -2180,7 +2255,17 @@ RhiPipelineHandle VulkanDevice::CreateGraphicsPipeline(const RhiGraphicsPipeline
                                           VK_COLOR_COMPONENT_G_BIT |
                                           VK_COLOR_COMPONENT_B_BIT |
                                           VK_COLOR_COMPONENT_A_BIT;
-    colorBlendAttachment.blendEnable    = VK_FALSE;
+    if (desc.blendMode == RhiBlendMode::Alpha) {
+        colorBlendAttachment.blendEnable         = VK_TRUE;
+        colorBlendAttachment.srcColorBlendFactor = VK_BLEND_FACTOR_SRC_ALPHA;
+        colorBlendAttachment.dstColorBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
+        colorBlendAttachment.colorBlendOp        = VK_BLEND_OP_ADD;
+        colorBlendAttachment.srcAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
+        colorBlendAttachment.dstAlphaBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
+        colorBlendAttachment.alphaBlendOp        = VK_BLEND_OP_ADD;
+    } else {
+        colorBlendAttachment.blendEnable = VK_FALSE;
+    }
 
     VkPipelineColorBlendStateCreateInfo colorBlending{};
     colorBlending.sType           = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO;

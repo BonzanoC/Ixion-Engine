@@ -1,0 +1,43 @@
+# Editor and engineering scratch files
+.cache
+.vs
+.vscode
+.DS_Store
+*.log
+*.diff
+*.user
+*.o
+*.a
+__pycache__
+pve
+Scratch
+
+# Build dirs and other artifacts
+build*
+Source/astcenccli_version.h
+
+# Build installs and reference binaries
+bin
+lib
+Binaries
+
+# Test images we download from other sources
+Test/Images/Kodak*/**/*.png
+
+# Test output
+/TestOutput
+/profiles
+/*.astc
+/*.exr
+/*.hdr
+/*.jpg
+/*.json
+/*.log
+/*.png
+/*.txt
+/*.xlsx
+/result*
+
+# Do not ignore workflows
+!.github/workflows/
+!.github/workflows/*.yaml

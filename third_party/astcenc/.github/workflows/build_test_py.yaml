@@ -1,0 +1,44 @@
+name: Test Python
+run-name: Test Python PR${{ github.event.number }}
+
+# Separate GitHub Actions workflow to run the Python tests only when we have
+# Python source changes in the PR.
+
+on:
+  workflow_dispatch:
+  pull_request:
+    branches:
+      - main
+    paths:
+      - '**/*.py'
+
+permissions:
+  contents: read
+
+jobs:
+  test-python:
+    name: Python tests
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Git checkout
+        uses: actions/checkout@v6.1.0
+        with:
+          submodules: 'true'
+          persist-credentials: false
+
+      - name: Update apt packages
+        run: sudo apt-get update
+
+      - name: Setup Python
+        uses: actions/setup-python@v6.3.0
+        with:
+          python-version: '3.12'
+
+      - name: Get Python modules
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r requirements.txt
+
+      - name: Run Python tests
+        run: |
+          python ./Test/astc_test_python.py

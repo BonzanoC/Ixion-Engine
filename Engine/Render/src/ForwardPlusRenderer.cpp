@@ -6,6 +6,8 @@
 #include <algorithm>
 #include <cmath>
 #include <fstream>
+#include <locale>
+#include <sstream>
 #include <unordered_map>
 
 namespace ixion {
@@ -111,6 +113,23 @@ bool LoadForwardPlusShadersFromDirectory(const std::filesystem::path& shaderDir,
     return outStorage.IsValid();
 }
 
+RhiFormat ToRhiFormat(IxTexPixelFormat format) noexcept {
+    switch (format) {
+        case IxTexPixelFormat::RGBA8_SRGB:     return RhiFormat::RGBA8_SRGB;
+        case IxTexPixelFormat::RGBA8_UNORM:    return RhiFormat::RGBA8_UNORM;
+        case IxTexPixelFormat::BC7_SRGB:       return RhiFormat::BC7_SRGB;
+        case IxTexPixelFormat::BC7_UNORM:      return RhiFormat::BC7_UNORM;
+        case IxTexPixelFormat::ASTC_4x4_SRGB:  return RhiFormat::ASTC_4x4_SRGB;
+        case IxTexPixelFormat::ASTC_4x4_UNORM: return RhiFormat::ASTC_4x4_UNORM;
+        case IxTexPixelFormat::ASTC_6x6_SRGB:  return RhiFormat::ASTC_6x6_SRGB;
+        case IxTexPixelFormat::ASTC_6x6_UNORM: return RhiFormat::ASTC_6x6_UNORM;
+        case IxTexPixelFormat::ASTC_8x8_SRGB:  return RhiFormat::ASTC_8x8_SRGB;
+        case IxTexPixelFormat::ASTC_8x8_UNORM: return RhiFormat::ASTC_8x8_UNORM;
+        case IxTexPixelFormat::Unknown:        return RhiFormat::Unknown;
+    }
+    return RhiFormat::Unknown;
+}
+
 ForwardPlusRenderer::~ForwardPlusRenderer() {
     Shutdown();
 }
@@ -204,8 +223,16 @@ bool ForwardPlusRenderer::Initialize(IRhiDevice& device,
             Shutdown();
             return false;
         }
-        m_materialDoubleSided.clear();
-        m_materialDoubleSided.push_back(defaultMat.doubleSided);
+        m_materialRecords.clear();
+        m_materialRecords.push_back(RegisteredMaterialRecord{
+            defaultMat,
+            BindlessMaterialRegistry::kDefaultWhiteSlot,
+            BindlessMaterialRegistry::kDefaultFlatNormalSlot,
+            BindlessMaterialRegistry::kDefaultMetallicRoughnessSlot,
+            BindlessMaterialRegistry::kDefaultWhiteSlot,
+            BindlessMaterialRegistry::kDefaultWhiteSlot,
+            ProceduralTextureKind::None
+        });
 
         if (!m_shadowPass.Initialize(device, m_tierPolicy, shaders.shadowDepthVert)) {
             IX_LOG_ERROR("ForwardPlusRenderer", "Failed to initialize ShadowMapPass.");
@@ -296,7 +323,7 @@ void ForwardPlusRenderer::Shutdown() noexcept {
             }
         }
         m_meshes.clear();
-        m_materialDoubleSided.clear();
+        m_materialRecords.clear();
 
         if (m_renderGraph) {
             m_renderGraph->Shutdown();
@@ -410,6 +437,58 @@ u32 ForwardPlusRenderer::RegisterMesh(const MeshData& mesh) noexcept {
     }
 }
 
+u32 ForwardPlusRenderer::RegisterBakedMesh(const BakedMeshView& meshView) noexcept {
+    if (!m_initialized || m_device == nullptr || !meshView.IsValid()) {
+        return 0U;
+    }
+
+    const usize vbBytes = meshView.vertices.size() * sizeof(Vertex3D);
+    const usize ibBytes = meshView.indices.size() * sizeof(u32);
+
+    const RhiBufferHandle vb = m_device->CreateBuffer(RhiBufferDesc{
+        vbBytes,
+        RhiBufferUsage::Vertex | RhiBufferUsage::TransferDst,
+        RhiMemoryUsage::GpuOnly,
+        "ForwardPlusBakedMeshVB"
+    });
+    const RhiBufferHandle ib = m_device->CreateBuffer(RhiBufferDesc{
+        ibBytes,
+        RhiBufferUsage::Index | RhiBufferUsage::TransferDst,
+        RhiMemoryUsage::GpuOnly,
+        "ForwardPlusBakedMeshIB"
+    });
+    if (!vb.IsValid() || !ib.IsValid()) {
+        if (ib.IsValid()) {
+            m_device->DestroyBuffer(ib);
+        }
+        if (vb.IsValid()) {
+            m_device->DestroyBuffer(vb);
+        }
+        return 0U;
+    }
+
+    if (!m_device->UploadBufferData(vb, meshView.vertices.data(), vbBytes, 0U) ||
+        !m_device->UploadBufferData(ib, meshView.indices.data(), ibBytes, 0U)) {
+        m_device->DestroyBuffer(ib);
+        m_device->DestroyBuffer(vb);
+        return 0U;
+    }
+
+    try {
+        m_meshes.push_back(GpuMeshEntry{
+            vb,
+            ib,
+            static_cast<u32>(meshView.indices.size()),
+            meshView.localBounds
+        });
+        return static_cast<u32>(m_meshes.size()); // 1-based ID
+    } catch (...) {
+        m_device->DestroyBuffer(ib);
+        m_device->DestroyBuffer(vb);
+        return 0U;
+    }
+}
+
 u32 ForwardPlusRenderer::RegisterTexture(const ImageData& image,
                                          RhiFormat format,
                                          const char* debugName) noexcept {
@@ -417,6 +496,276 @@ u32 ForwardPlusRenderer::RegisterTexture(const ImageData& image,
         return kInvalidBindlessSlot;
     }
     return m_materials.CreateAndRegisterTexture(image, format, debugName);
+}
+
+u32 ForwardPlusRenderer::RegisterBakedTexture(const BakedTextureView& texView,
+                                              const TierPolicy& policy,
+                                              const char* debugName,
+                                              u32* outAppliedMipSkip) noexcept {
+    if (outAppliedMipSkip != nullptr) {
+        *outAppliedMipSkip = 0U;
+    }
+    if (!m_initialized || m_device == nullptr || !texView.IsValid()) {
+        return kInvalidBindlessSlot;
+    }
+
+    const RhiFormat rhiFormat = ToRhiFormat(texView.pixelFormat);
+    if (rhiFormat == RhiFormat::Unknown) {
+        return kInvalidBindlessSlot;
+    }
+
+    const GpuCapabilities gpuCaps = m_device->GetGpuCapabilities();
+    if (IsBcCompressedFormat(rhiFormat) && !gpuCaps.supportsBcCompression) {
+        IX_LOG_WARN("ForwardPlusRenderer",
+                    "RegisterBakedTexture rejected '%s' (%s): GPU lacks BC compression support.",
+                    debugName != nullptr ? debugName : "<baked>",
+                    ToString(rhiFormat));
+        return kInvalidBindlessSlot;
+    }
+    if (IsAstcCompressedFormat(rhiFormat) && !gpuCaps.supportsAstcLdr) {
+        IX_LOG_WARN("ForwardPlusRenderer",
+                    "RegisterBakedTexture rejected '%s' (%s): GPU lacks ASTC LDR support.",
+                    debugName != nullptr ? debugName : "<baked>",
+                    ToString(rhiFormat));
+        return kInvalidBindlessSlot;
+    }
+
+    const u32 firstMip = ComputeMipSkipForTier(texView, policy);
+    if (firstMip >= texView.mipCount) {
+        return kInvalidBindlessSlot;
+    }
+
+    const u32 uploadMipCount = texView.mipCount - firstMip;
+    const u32 baseWidth      = texView.mips[firstMip].width;
+    const u32 baseHeight     = texView.mips[firstMip].height;
+    if (baseWidth == 0U || baseHeight == 0U) {
+        return kInvalidBindlessSlot;
+    }
+
+    RhiTextureDesc texDesc{};
+    texDesc.width       = baseWidth;
+    texDesc.height      = baseHeight;
+    texDesc.mipLevels   = uploadMipCount;
+    texDesc.format      = rhiFormat;
+    texDesc.usage       = RhiTextureUsage::Sampled | RhiTextureUsage::TransferDst;
+    texDesc.debugName   = debugName != nullptr ? debugName : "ForwardPlusBakedTexture";
+    texDesc.type        = RhiTextureType::Texture2D;
+    texDesc.arrayLayers = 1U;
+
+    const RhiTextureHandle texHandle = m_device->CreateTexture(texDesc);
+    if (!texHandle.IsValid()) {
+        return kInvalidBindlessSlot;
+    }
+
+    for (u32 m = 0U; m < uploadMipCount; ++m) {
+        const BakedTextureMipView& mipView = texView.mips[firstMip + m];
+        if (mipView.bytes.empty() ||
+            !m_device->UploadTextureMipData(texHandle, m, 0U, mipView.bytes.data(), mipView.bytes.size())) {
+            m_device->DestroyTexture(texHandle);
+            return kInvalidBindlessSlot;
+        }
+    }
+
+    const u32 slot = m_materials.RegisterTexture(texHandle, true);
+    if (slot == kInvalidBindlessSlot) {
+        m_device->DestroyTexture(texHandle);
+        return kInvalidBindlessSlot;
+    }
+
+    if (outAppliedMipSkip != nullptr) {
+        *outAppliedMipSkip = firstMip;
+    }
+    return slot;
+}
+
+GltfUploadResult ForwardPlusRenderer::UploadBakedPakScene(const PakArchive& pak,
+                                                          const TierPolicy& policy,
+                                                          u32* outTotalMipSkips) noexcept {
+    GltfUploadResult result{};
+    if (outTotalMipSkips != nullptr) {
+        *outTotalMipSkips = 0U;
+    }
+    if (!m_initialized || m_device == nullptr || !pak.IsOpen()) {
+        return result;
+    }
+
+    PakEntryView manifestEntry{};
+    if (!pak.FindEntry("manifest.ixbake", manifestEntry) || manifestEntry.bytes.empty()) {
+        IX_LOG_WARN("ForwardPlusRenderer", "UploadBakedPakScene: manifest.ixbake not found in .pak archive.");
+        return result;
+    }
+
+    try {
+        // Parse manifest.ixbake key=value table
+        std::unordered_map<std::string, std::string> kv{};
+        const std::string_view text(reinterpret_cast<const char*>(manifestEntry.bytes.data()),
+                                    manifestEntry.bytes.size());
+        usize pos = 0U;
+        while (pos < text.size()) {
+            const usize nl = text.find('\n', pos);
+            std::string_view line = (nl == std::string_view::npos)
+                                        ? text.substr(pos)
+                                        : text.substr(pos, nl - pos);
+            pos = (nl == std::string_view::npos) ? text.size() : (nl + 1U);
+
+            while (!line.empty() && (line.back() == '\r' || line.back() == ' ' || line.back() == '\t')) {
+                line.remove_suffix(1U);
+            }
+            while (!line.empty() && (line.front() == ' ' || line.front() == '\t')) {
+                line.remove_prefix(1U);
+            }
+            if (line.empty() || line.front() == '#') {
+                continue;
+            }
+            const usize eq = line.find('=');
+            if (eq != std::string_view::npos) {
+                kv[std::string(line.substr(0U, eq))] = std::string(line.substr(eq + 1U));
+            }
+        }
+
+        auto getStr = [&kv](const std::string& key) -> std::string {
+            const auto it = kv.find(key);
+            return (it != kv.end()) ? it->second : std::string{};
+        };
+        auto getU32 = [&getStr](const std::string& key, u32 fallback) -> u32 {
+            const std::string s = getStr(key);
+            if (s.empty()) return fallback;
+            std::istringstream iss(s);
+            iss.imbue(std::locale::classic());
+            u32 v = fallback;
+            iss >> v;
+            return iss.fail() ? fallback : v;
+        };
+        auto getF32 = [&getStr](const std::string& key, f32 fallback) -> f32 {
+            const std::string s = getStr(key);
+            if (s.empty()) return fallback;
+            std::istringstream iss(s);
+            iss.imbue(std::locale::classic());
+            f32 v = fallback;
+            iss >> v;
+            return (iss.fail() || !std::isfinite(v)) ? fallback : v;
+        };
+        auto parseCsvFloats = [](const std::string& s, f32* dst, usize count) {
+            if (s.empty()) return;
+            std::string replaced = s;
+            for (char& ch : replaced) {
+                if (ch == ',') ch = ' ';
+            }
+            std::istringstream iss(replaced);
+            iss.imbue(std::locale::classic());
+            for (usize i = 0U; i < count; ++i) {
+                f32 v = dst[i];
+                if (!(iss >> v) || !std::isfinite(v)) {
+                    break;
+                }
+                dst[i] = v;
+            }
+        };
+
+        const u32 meshCount     = getU32("mesh_count", 0U);
+        const u32 materialCount = getU32("material_count", 0U);
+
+        // 1. Upload baked meshes (1-based IDs matching glTF primitive order)
+        for (u32 i = 0U; i < meshCount; ++i) {
+            const std::string meshPath = getStr("mesh." + std::to_string(i) + ".path");
+            if (meshPath.empty()) {
+                continue;
+            }
+            BakedMeshView meshView{};
+            if (!pak.ReadMeshView(meshPath, meshView)) {
+                IX_LOG_WARN("ForwardPlusRenderer", "UploadBakedPakScene: failed to read mesh '%s'.", meshPath.c_str());
+                return result;
+            }
+            if (RegisterBakedMesh(meshView) == 0U) {
+                IX_LOG_WARN("ForwardPlusRenderer", "UploadBakedPakScene: failed to upload mesh '%s'.", meshPath.c_str());
+                return result;
+            }
+            ++result.uploadedMeshes;
+        }
+
+        // 2. Upload & cache baked textures with tier mip-skip and safe fallback on unsupported formats
+        std::unordered_map<std::string, u32> texSlotCache{};
+        u32 totalMipSkips = 0U;
+
+        auto resolveTexSlot = [&](const std::string& texPath, u32 defaultSlot) -> u32 {
+            if (texPath.empty()) {
+                return defaultSlot;
+            }
+            if (const auto it = texSlotCache.find(texPath); it != texSlotCache.end()) {
+                return it->second;
+            }
+            BakedTextureView texView{};
+            if (!pak.ReadTextureView(texPath, texView)) {
+                IX_LOG_WARN("ForwardPlusRenderer", "UploadBakedPakScene: missing or invalid texture '%s'; using fallback.",
+                            texPath.c_str());
+                texSlotCache.emplace(texPath, defaultSlot);
+                return defaultSlot;
+            }
+
+            u32 appliedSkip = 0U;
+            const u32 slot  = RegisterBakedTexture(texView, policy, texPath.c_str(), &appliedSkip);
+            if (slot == kInvalidBindlessSlot) {
+                IX_LOG_WARN("ForwardPlusRenderer",
+                            "UploadBakedPakScene: texture '%s' (%s) unsupported on active GPU; using fallback slot.",
+                            texPath.c_str(),
+                            ToString(texView.pixelFormat));
+                texSlotCache.emplace(texPath, defaultSlot);
+                return defaultSlot;
+            }
+
+            totalMipSkips += appliedSkip;
+            ++result.uploadedTextures;
+            texSlotCache.emplace(texPath, slot);
+            return slot;
+        };
+
+        // 3. Register baked materials (1-based IDs matching glTF material order)
+        for (u32 m = 0U; m < materialCount; ++m) {
+            const std::string prefix = "mat." + std::to_string(m) + ".";
+            MaterialData mat{};
+            mat.name = getStr(prefix + "name");
+            if (mat.name.empty()) {
+                mat.name = "BakedMaterial_" + std::to_string(m);
+            }
+
+            f32 baseCol[4]{1.0f, 1.0f, 1.0f, 1.0f};
+            parseCsvFloats(getStr(prefix + "base_color"), baseCol, 4U);
+            mat.baseColorFactor = Vec4{baseCol[0], baseCol[1], baseCol[2], baseCol[3]};
+
+            f32 emis[3]{0.0f, 0.0f, 0.0f};
+            parseCsvFloats(getStr(prefix + "emissive"), emis, 3U);
+            mat.emissiveFactor = Vec3{emis[0], emis[1], emis[2]};
+
+            mat.metallicFactor    = getF32(prefix + "metallic", 0.0f);
+            mat.roughnessFactor   = getF32(prefix + "roughness", 0.5f);
+            mat.occlusionStrength = getF32(prefix + "occlusion_strength", 1.0f);
+            mat.alphaMode         = static_cast<MaterialAlphaMode>(std::min(getU32(prefix + "alpha_mode", 0U), 2U));
+            mat.alphaCutoff       = getF32(prefix + "alpha_cutoff", 0.5f);
+            mat.doubleSided       = (getU32(prefix + "double_sided", 0U) != 0U);
+
+            const std::string ormTex = getStr(prefix + "orm_tex");
+            const std::string mrTex  = !ormTex.empty() ? ormTex : getStr(prefix + "mr_tex");
+            const std::string occTex = !ormTex.empty() ? ormTex : getStr(prefix + "occlusion_tex");
+
+            const u32 baseSlot = resolveTexSlot(getStr(prefix + "base_color_tex"), BindlessMaterialRegistry::kDefaultWhiteSlot);
+            const u32 normSlot = resolveTexSlot(getStr(prefix + "normal_tex"), BindlessMaterialRegistry::kDefaultFlatNormalSlot);
+            const u32 mrSlot   = resolveTexSlot(mrTex, BindlessMaterialRegistry::kDefaultMetallicRoughnessSlot);
+            const u32 emisSlot = resolveTexSlot(getStr(prefix + "emissive_tex"), BindlessMaterialRegistry::kDefaultWhiteSlot);
+            const u32 occSlot  = resolveTexSlot(occTex, BindlessMaterialRegistry::kDefaultWhiteSlot);
+
+            if (RegisterMaterial(mat, baseSlot, normSlot, mrSlot, emisSlot, occSlot) > 0U) {
+                ++result.uploadedMaterials;
+            }
+        }
+
+        if (outTotalMipSkips != nullptr) {
+            *outTotalMipSkips = totalMipSkips;
+        }
+        result.success = (meshCount == 0U) || (result.uploadedMeshes == meshCount);
+        return result;
+    } catch (...) {
+        return result;
+    }
 }
 
 u32 ForwardPlusRenderer::RegisterMaterial(const MaterialData& material,
@@ -436,14 +785,74 @@ u32 ForwardPlusRenderer::RegisterMaterial(const MaterialData& material,
     }
 
     try {
-        if (m_materialDoubleSided.size() <= static_cast<usize>(bindlessMatId)) {
-            m_materialDoubleSided.resize(static_cast<usize>(bindlessMatId) + 1U, false);
+        if (m_materialRecords.size() <= static_cast<usize>(bindlessMatId)) {
+            m_materialRecords.resize(static_cast<usize>(bindlessMatId) + 1U);
         }
-        m_materialDoubleSided[bindlessMatId] = material.doubleSided;
+        MaterialData sanitized = material;
+        sanitized.Sanitize();
+        m_materialRecords[bindlessMatId] = RegisteredMaterialRecord{
+            std::move(sanitized),
+            baseColorSlot,
+            normalSlot,
+            mrSlot,
+            emissiveSlot,
+            occlusionSlot,
+            ProceduralTextureKind::None
+        };
         return bindlessMatId; // 1-based because slot 0 is pre-registered default material
     } catch (...) {
         return 0U;
     }
+}
+
+const MaterialData* ForwardPlusRenderer::GetMaterialData(u32 materialAssetId) const noexcept {
+    if (materialAssetId == 0U || static_cast<usize>(materialAssetId) >= m_materialRecords.size()) {
+        return nullptr;
+    }
+    return &m_materialRecords[materialAssetId].data;
+}
+
+bool ForwardPlusRenderer::UpdateMaterial(u32 materialAssetId, const MaterialData& material) noexcept {
+    if (!m_initialized || m_device == nullptr ||
+        materialAssetId == 0U || static_cast<usize>(materialAssetId) >= m_materialRecords.size()) {
+        return false;
+    }
+
+    try {
+        MaterialData sanitized = material;
+        sanitized.Sanitize();
+
+        RegisteredMaterialRecord& rec = m_materialRecords[materialAssetId];
+        if (!m_materials.UpdateMaterial(materialAssetId,
+                                        sanitized,
+                                        rec.baseColorSlot,
+                                        rec.normalSlot,
+                                        rec.mrSlot,
+                                        rec.emissiveSlot,
+                                        rec.occlusionSlot)) {
+            return false;
+        }
+        rec.data = std::move(sanitized);
+        return true;
+    } catch (...) {
+        return false;
+    }
+}
+
+bool ForwardPlusRenderer::SetMaterialProceduralTexture(u32 materialAssetId,
+                                                       ProceduralTextureKind kind) noexcept {
+    if (materialAssetId == 0U || static_cast<usize>(materialAssetId) >= m_materialRecords.size()) {
+        return false;
+    }
+    m_materialRecords[materialAssetId].proceduralTexture = kind;
+    return true;
+}
+
+ProceduralTextureKind ForwardPlusRenderer::GetMaterialProceduralTexture(u32 materialAssetId) const noexcept {
+    if (materialAssetId == 0U || static_cast<usize>(materialAssetId) >= m_materialRecords.size()) {
+        return ProceduralTextureKind::None;
+    }
+    return m_materialRecords[materialAssetId].proceduralTexture;
 }
 
 GltfUploadResult ForwardPlusRenderer::UploadGltfSceneAssets(const GltfSceneData& gltfScene) noexcept {
@@ -691,7 +1100,7 @@ bool ForwardPlusRenderer::RenderFrameInternal(IRhiCommandList& cmd,
         const GpuMeshEntry& gpuMesh = m_meshes[static_cast<usize>(meshComp.meshAssetId - 1U)];
         const u32 matId = (meshComp.materialAssetId < matCount) ? meshComp.materialAssetId : 0U;
         const bool isDoubleSided =
-            (static_cast<usize>(matId) < m_materialDoubleSided.size()) ? m_materialDoubleSided[matId] : false;
+            (static_cast<usize>(matId) < m_materialRecords.size()) ? m_materialRecords[matId].data.doubleSided : false;
 
         // Shadow casters are not frustum-culled by the camera so off-screen geometry still casts shadows inward
         if (sunCastsShadows && m_shadowPass.IsActive()) {
@@ -810,7 +1219,8 @@ bool ForwardPlusRenderer::RenderFrameInternal(IRhiCommandList& cmd,
                                                     config.enableDepthPrepass,
                                                     config.clearColor,
                                                     &m_shadowPass,
-                                                    rgShadow)) {
+                                                    rgShadow,
+                                                    config.wireframe)) {
         IX_LOG_ERROR("ForwardPlusRenderer", "ForwardPlusPass::AddBindlessToRenderGraph failed.");
         return false;
     }

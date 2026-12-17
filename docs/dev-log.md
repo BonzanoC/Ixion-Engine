@@ -524,4 +524,86 @@
   * `IxionShadowPostVulkanTests -V` (RTX 3060 Ti): tubería completa de `19` pases (CSM `4` cascadas + Clustered Forward+ + Z-Prepass + PBR/IBL/Bindless + Bloom `5` mips + Tonemap ACES), modo TBDR sin Z-Prepass/Bloom, *resizes* dinámicos (`640×360 → 320×180 → 800×450`), GPU Timestamps válidos, `0` errores propios de Validation Layers, `8/8` contadores `RhiResourceStats == 0` y `allocatedGpuBytes == 0`.
   * Build temporal `IXION_HEADLESS_ONLY=ON`: `15/15` suites en `PASS` (`0` warnings); `Testing\validate-windows.bat`: `PASS` (`20/20`); `0` inclusiones prohibidas en cabeceras públicas.
 
-  
+  ### 6.1 Bloque M6-1: Extensión RHI/Platform, Etiquetas RenderDoc, Vendoring Dear ImGui (`docking`) e `ImGuiRhiRenderer` (Parte A)
+
+#### 6.1.1 Extensiones de `Core`, `Platform`, `RHI` y `RenderGraph`
+* **`Core` y `Platform`:** Añadido `GpuCapabilities::supportsWireframe`, teclado completo en `KeyCode` + scroll (`AddMouseScroll`) + buffer UTF-8 fijo sin *heap* (`kMaxTextInputBytes = 128`, truncado respetando límites multibyte) en `InputState`, y `SetTextInputEnabled` / `GetContentScale` (`SDL_GetWindowDisplayScale`) en `IWindow`/`SdlWindow`.
+* **`RHI` y `RenderGraph`:** Añadidos `RhiBlendMode::Alpha`, `RhiPolygonMode::Line` (con sondeo y habilitación condicional de `fillModeNonSolid` en Vulkan), y `BeginDebugLabel`/`EndDebugLabel` (`vkCmdBeginDebugUtilsLabelEXT`/`vkCmdEndDebugUtilsLabelEXT`), integrados automáticamente por pase en `RenderGraph::Execute()`.
+
+#### 6.1.2 Vendoring Dear ImGui (`1.93.2 WIP`) y Módulo `Editor/` (`Ixion::EditorUI`)
+* **Build condicional:** Añadida opción `IXION_BUILD_EDITOR` (desactivada automáticamente en `IXION_HEADLESS_ONLY=ON`) compilando `third_party/imgui` (`Ixion::ImGui`), `IxionEditorShaders` (`Editor/Shaders/imgui.{vert,frag}` con conversión IEC 61966-2-1 `SrgbToLinear`) e `Ixion::EditorUI`.
+* **Puente y Renderizador agnósticos:** Implementados `ImGuiPlatformBridge` (`IWindow`/`InputState` → `ImGuiIO`) e `ImGuiRhiRenderer` 100 % sobre `Ixion::RHI` (compatible con `IMGUI_HAS_TEXTURES` / `ImTextureData` en `PrepareFrame`, `RegisterTexture`/`UnregisterTexture`, crecimiento geométrico de VB/IB por *frame-in-flight* y `SetScissor` acotado), con `0` llamadas `vk*` ni inclusiones de Vulkan/SDL3/Win32 en `Editor/`.
+
+#### 6.1.3 Validación Automatizada (`Testing/`)
+* **Pruebas y sandbox:** Ampliados `PlatformTests`, `RhiNullTests`, `RhiVulkanTests`; añadidos `IxionImGuiRhiTests` e `IxionImGuiSandbox`.
+* **Resultados:** Windows `Debug` y `Release` `22/22 PASS` (`0` warnings `/W4 /permissive-`), `Testing\validate-windows.bat` en `PASS`, build temporal `IXION_HEADLESS_ONLY=ON` `16/16 PASS` sin compilar `third_party/imgui` ni `Editor/`, y smoke tests de `IxionImGuiSandbox.exe --max-frames=15` e `IxionForwardPlusSandbox.exe --max-frames=10` cerrados con `liveLeaks=NO | gpuBytes=0` y `0` errores propios de Validation Layers.
+
+### 6.2 Bloque M6-2: `IxionEditor` Base (Project Wizard `.ixproj`, Module Manager, Hierarchy, Inspector, Viewport Render-to-Texture, Wireframe/Fill y GPU Profiler) (Semana 21 — Parte B)
+
+#### 6.2.1 Wireframe y Edición PBR en Vivo (`Engine/Render/`)
+* **Archivos modificados:** `ForwardPlusPass.{h,cpp}` y `ForwardPlusRenderer.{h,cpp}` (`RenderGraph.cpp` auditado sin cambios necesarios al confirmar `dstStage = FragmentShader | ComputeShader` y `dstAccess = ShaderRead` en el epílogo `ShaderReadOnly`).
+* **Implementación:** Pipeline *bindless* `m_bindlessWireframePipeline` condicionado a `supportsWireframe` (omitiendo `ZPrepass` en modo *wireframe*), `ForwardPlusFrameConfig::wireframe`, registro CPU `m_materialRecords` y `GetMaterialData`/`UpdateMaterial` preservando los 5 slots de textura vía `UpdateAfterBind`.
+
+#### 6.2.2 Núcleo de Proyectos, Auditoría y Aplicación `IxionEditor` (`Editor/`)
+* **`Ixion::EditorCore` (sin ImGui):** `ProjectManifest.{h,cpp}` (formato `.ixproj` en texto plano con 4 plantillas: `Minimal2D`, `Industrial3D`, `TelemetryTwin`, `HeadlessSimulation` y `CreateProjectOnDisk`) y `ModuleAuditor.{h,cpp}` (`AuditModuleRemoval` auditando `Core`, `Render3D`, `CsmShadows`, `BloomHdr`, `IblEnvironment`, `Telemetry` y módulos solo-editor).
+* **`IxionEditor.exe`:** Aplicación agnóstica a Vulkan/SDL3 (`EditorApp.{h,cpp}`, `main.cpp`) con DockSpace, Viewport *Render-to-Texture* *double-buffered* (`m_viewportColor[2]` `RGBA8_SRGB`) y *resize* seguro tras `WaitIdle()`, cámara aislada al foco del Viewport, **Scene Hierarchy**, **Inspector** (Transform, Light, Mesh y Material PBR en vivo), **Module Manager** con modal de auditoría, **Project Wizard** y **GPU Profiler** (historial de 120 frames + desglose por pase).
+
+#### 6.2.3 Validación Automatizada (`Testing/`)
+* **Pruebas añadidas/ampliadas:** `Testing/Unit/EditorCoreTests.cpp` (`IxionEditorCoreTests`), `ForwardPlusRendererTests.cpp` y `ShadowPostVulkanTests.cpp`.
+* **Resultados:** Windows `Debug` y `Release` `23/23 PASS` (`0` warnings `/W4 /permissive-`), `Testing\validate-windows.bat` en `PASS`, build temporal `IXION_HEADLESS_ONLY=ON` `16/16 PASS` (excluyendo `Editor/` y `third_party/imgui/`), smoke tests de `IxionEditor.exe --max-frames=15` y `--wireframe --max-frames=10` cerrados con `liveLeaks=NO | gpuBytes=0` y `0` errores propios de Validation Layers, y auditoría de aislamiento en `0` inclusiones/símbolos prohibidos.
+### 6.3 Bloque M6-3: Serialización `.ixscene`, UX del Viewport (`Scene`/`Runtime` + Picking + Docking), Play/Stop (ADR-013) y Split `Editor`/`Runtime` (Semana 22)
+
+#### 6.3.1 Serialización `.ixscene`, Ray-Picking y Subprocesos (`Engine/` y `Platform/`)
+* **`Ixion::Engine`:** Añadidos `SceneSerializer.{h,cpp}` (formato texto plano `ixscene_version=1`, soporte UTF-8 BOM, `[scene_meta]`, `primitiveKind`, jerarquía `RelationshipComponent`, `Mesh`, `Light`, `Camera` y `CloneScene`) y `ScenePicking.{h,cpp}` (`ComputeViewportPickRay` en convención Vulkan, `IntersectRayAABB`, `PickEntityByRay` con OBB vía `inverse(worldMatrix)` + proxies de luz/cámara, y `ResolvePrimarySceneCamera`).
+* **`Ixion::Platform`:** Añadido `Process.{h,cpp}` (`PlatformProcess` multiplataforma Win32/POSIX con handle opaco, cierre ordenado `WM_CLOSE`/`SIGTERM` + fallback `TerminateProcess`/`SIGKILL`, sin exponer cabeceras de SO).
+
+#### 6.3.2 Split `Editor`/`Runtime` y Ergonomía de `IxionEditor` (`Runtime/` y `Editor/`)
+* **`Runtime/`:** `Runtime/CMakeLists.txt` enlaza `Ixion::Render` condicionalmente solo cuando `IXION_ENABLE_VULKAN AND NOT IXION_HEADLESS_ONLY` (cero referencias a `ImGui`/`Editor`). `Runtime/src/main.cpp` soporta `--scene=<.ixscene>` y `--play-session` renderizando la cámara principal vía `ForwardPlusRenderer::RenderToSwapchain` (o pantalla negra con aviso `No Main Camera in Scene`), preservando el flujo `--headless --tier=0|1|2`.
+* **`Editor/`:** Añadido `PlaySessionController.{h,cpp}` en `Ixion::EditorCore` (snapshot inmutable y restauración ADR-013); `EditorApp` actualizado con layout inicial `ImGui::DockBuilder` + `View → Reset Layout`, menú contextual con clic derecho en Hierarchy, *ray-picking* con clic izquierdo en Viewport (`Scene`), selector `[ Scene ] [ Runtime ]` con aviso centrado sin cámara principal, sección `Camera` en Inspector, barra `Play`/`Stop` lanzando `IxionRuntime.exe` en ventana aparte, `Save/Load Scene (.ixscene)` y `GPU Profiler` suavizado por EMA.
+
+#### 6.3.3 Validación Automatizada (`Testing/`)
+* **Pruebas añadidas/ampliadas:** `SceneSerializerTests.cpp` (`IxionSceneSerializerTests`, siempre activo), `PlatformTests.cpp` (`TestPlatformProcessBasics`) y `EditorCoreTests.cpp` (`TestPlaySessionControllerAdr013`).
+* **Resultados:** Windows `Debug` y `Release` `24/24 PASS` (`0` warnings `/W4 /permissive-`), `Testing\validate-windows.bat` en `PASS`, build temporal `IXION_HEADLESS_ONLY=ON` `17/17 PASS` (`Editor/` e `ImGui/` excluidos, `IxionRuntime` sin `Render`/`ImGui` y `--headless --tier=0|1|2` pasando), 3 smoke tests en ventana (`IxionEditor`, `IxionRuntime` con y sin `MainCamera`) con `liveLeaks=NO | gpuBytes=0` y `0` errores propios de Validation Layers, y auditoría de aislamiento en `0` inclusiones/símbolos prohibidos.
+
+### 6.4 Bloque M6-4: `Tools/AssetBaker` v1 (`bc7enc_rdo` + `astcenc`), Mipmaps/ORM, `.ixmesh`/`.ixtex`/`.pak` y Lector `mmap` con *Mip-Skip* (Semana 23)
+
+#### 6.4.1 `MappedFile` (`mmap`), Compresión en `RHI` y Contenedor `.pak` (`Core/`, `RHI/`, `Engine/`, `Engine/Render/`)
+* **`Ixion::Core`:** Añadido `MappedFile.{h,cpp}` (RAII Win32 `CreateFileMappingW`/`MapViewOfFile` y POSIX `open`/`fstat`/`mmap`, 0 cabeceras de SO en `.h`) y extendidos `GpuCapabilities` (`supportsBcCompression`, `supportsAstcLdr`) y `TierPolicy` (`maxTextureDimension` `512/1024/4096`, `textureMipSkip`).
+* **`Ixion::RHI`:** Añadidos 8 formatos comprimidos (`BC7_SRGB`/`UNORM`, `ASTC_4x4/6x6/8x8_*`), `ComputeTextureMipSizeBytes` e `IRhiDevice::UploadTextureMipData` en `NullRHI` y `Vulkan` (sondeo/activación condicional de `textureCompressionBC`/`textureCompressionASTC_LDR`, rechazo limpio de formatos no soportados y barreras por subrecurso `(mipLevel, arrayLayer)`).
+* **`Ixion::Engine` y `Ixion::Render`:** Definidos `PakFormat.h` (PODs ABI con `static_assert`: `IxPakHeader` 32 B, `IxPakEntry` 40 B, `IxMeshHeader` 64 B, `IxTexHeader` 32 B, `IxTexMipDesc` 24 B, FNV-1a 64-bit) y `PakArchive.{h,cpp}` (`PakWriter` alineado a 16 B, `PakArchive` *zero-copy* sobre `MappedFile`, `ComputeMipSkipForTier`); conectados en `ForwardPlusRenderer` mediante `RegisterBakedMesh` y `RegisterBakedTexture`.
+
+#### 6.4.2 Herramienta Offline `Tools/AssetBaker` (`bc7enc_rdo` + `astcenc`)
+* **Build condicional (`IXION_BUILD_ASSET_BAKER`, excluido en `IXION_HEADLESS_ONLY=ON`):** Vendoring offline de `third_party/bc7enc_rdo` (`Ixion::Bc7Enc`) y `third_party/astcenc` (estático, sin modificar upstream), aislados como dependencias `PRIVATE` de `Tools/AssetBaker/`.
+* **Pipeline offline:** `TextureBaker` (mipmaps en espacio lineal IEC 61966-2-1, renormalización de *normal maps*, empaquetado ORM automático `R=AO/G=Roughness/B=Metallic/A=255`, compresión BC7/ASTC/Raw), `AssetBaker` (`BakeGltfSceneToPak`, `BakeImageFileToPak`) y CLI `IxionAssetBaker.exe` (`--input`, `--output`, `--target`, `--astc-block`, `--max-dim`, `--quality`, `--inspect`).
+
+#### 6.4.3 Validación Automatizada (`Testing/`)
+* **Pruebas añadidas/ampliadas:** `PakTests.cpp` (`IxionPakTests`, siempre activo), `AssetBakerTests.cpp` (`IxionAssetBakerTests`, incluyendo render Vulkan E2E desde `.pak` BC7 mapeado por `mmap` con *mip-skip*), `RhiNullTests.cpp` y `RhiVulkanTests.cpp`.
+* **Resultados:** Windows `Debug` y `Release` `26/26 PASS` (`0` warnings `/W4 /permissive-`), `Testing\validate-windows.bat` en `PASS`, build temporal `IXION_HEADLESS_ONLY=ON` `18/18 PASS` excluyendo `AssetBaker`/`bc7enc_rdo`/`astcenc`, smoke CLI verificando `BC7_SRGB 16×16 mips=5 (528 B)` y `ASTC_6x6_SRGB 16×16 mips=5 (416 B)`, `0` errores propios de Validation Layers, `HasLeaks() == false`, `allocatedGpuBytes == 0` y auditoría de aislamiento limpia.
+### 6.5 Bloque M6-5: Export Pipeline (Win→Win sin Dependencias Externas + Embedded Linux ARM64 con Docker Bajo Demanda — ADR-010) (Semana 24 — Parte A)
+
+#### 6.5.1 Subprocesos Síncronos, `.pak` Autocontenido y Auto-Descubrimiento en `Runtime`
+* **`Ixion::Platform`:** Añadidos `PlatformProcess::WaitForExit`, `RunProcessAndWait` (`PATH` + `CREATE_NO_WINDOW` en Win32 / `execvp` en POSIX), `GetCurrentExecutablePath` y `GetCurrentExecutableDirectory` (`0` cabeceras de SO en `Process.h`).
+* **`Tools/AssetBaker`, `Ixion::Render` y `Runtime`:** `AssetBaker` empaqueta `manifest.ixbake` determinista (mallas, materiales y rutas de texturas/ORM) más `--embed-scene=` / `--embed-project=` dentro de `.pak`. `ForwardPlusRenderer::UploadBakedPakScene` sube `.ixmesh` y `.ixtex` (BC7/ASTC/RGBA8 con *mip-skip* por tier y fallback seguro) desde `mmap`. `Runtime/src/main.cpp` soporta `--pak=` y auto-descubrimiento relativo a `GetCurrentExecutableDirectory()` (`ixion.cfg`, `assets.pak`, `scene/main.ixscene` o `scene.ixscene`, y `shaders/` local), preservando intacto `--headless --tier=0|1|2 --max-frames=5`.
+
+#### 6.5.2 `ExportPipeline` (ADR-010) y Modal `Export Project` (`Editor/`)
+* **`Ixion::EditorCore`:** Implementado `ExportPipeline.{h,cpp}` (`TargetRequiresDocker`, `BuildCMakeFlagsForExport`, `RunExportPreflight` sondeando Docker solo bajo demanda en `EmbeddedLinuxArm64`, y `ExportProject` generando paquetes autocontenidos `WindowsX64` sin Docker, recorte modular de shaders/bake cuando `Render3D` está desactivado, paquetes `EmbeddedLinuxArm64` con ASTC + `run.sh` + `build-arm64-docker.bat`, y `export-manifest.ixexp`).
+* **`IxionEditor`:** Añadidos botón `Export`, `File → Export Project...` y modal interactivo con indicador ADR-010 dinámico, `Check Docker Status`, vista de recorte modular y reporte final.
+
+#### 6.5.3 Validación Automatizada (`Testing/`)
+* **Pruebas añadidas/ampliadas:** `Testing/Unit/ExportPipelineTests.cpp` (`IxionExportTests`) y `Testing/Unit/PlatformTests.cpp`.
+* **Resultados:** Windows `Debug` y `Release` `27/27 PASS` (`0` warnings `/W4 /permissive-`), `Testing\validate-windows.bat` en `PASS`, `IxionExportTests -V` validando la ejecución real del paquete Win→Win exportado (`IxionRuntime.exe --max-frames=10` sin `--scene`/`--pak`, `exit 0`, `0` errores de Validation Layers y `0` fugas), build temporal `IXION_HEADLESS_ONLY=ON` `18/18 PASS` excluyendo `Editor`/`ImGui`/`AssetBaker`/`bc7enc_rdo`/`astcenc`, smoke test de `IxionEditor.exe --max-frames=15` con `liveLeaks=NO | gpuBytes=0` y auditoría de aislamiento en `0` violaciones.
+### 6.6 Gate Nivel 1 (Windows + Docker ARM64), Gobernanza y Cierre Oficial de Phase 1 (Semana 24 — Parte B)
+
+#### 6.6.1 Paridad visual en exportación procedural y limpieza de artefactos
+* **Corrección previa al cierre:** Se serializó la tabla de materiales (`[material.*]` con `proceduralTexture=checkerboard`) en `.ixscene` y se sincronizó desde `EditorApp` antes de `SaveScene`, `Play` y `ExportProject`, logrando paridad visual 1:1 entre el Editor, la ventana Play y el paquete autocontenido `IxionRuntime.exe` (incluyendo piso *checkerboard*, gradiente metálico/rugosidad y postes emisivos HDR). Se corrigieron guiones UTF-8 en el modal `Export Project` y se excluyeron `imgui.ini` y `exports/` en `.gitignore`.
+
+#### 6.6.2 Resultados del Gate Nivel 1 (`Testing\build-and-validate.bat`)
+* **Windows x86_64 (`MSVC 19.44`, Release):** `0` warnings propios y **`27/27`** suites CTest en `PASS` (`3.94 s`), `[IXION WINDOWS GATE] RESULT: PASS`.
+* **Linux ARM64 (`GCC 12.2.0`, Release, `IXION_HEADLESS_ONLY=ON`):** Cross-compile completo (`64/64` targets con Ninja) con **`0` warnings** bajo `-Wall -Wextra -Wpedantic`, compilando las nuevas ramas POSIX de `Core/src/MappedFile.cpp` (`mmap`) y `Platform/src/Process.cpp`, excluyendo por completo `Editor/`, `third_party/imgui/`, `Tools/AssetBaker/`, `third_party/bc7enc_rdo/` y `third_party/astcenc/`.
+* **Binario generado:** `build-arm64/Runtime/IxionRuntime` confirmado como `ELF 64-bit LSB pie executable, ARM aarch64` con tamaño **`363 KB`** (*not stripped*, libre de `ImGui`, `Ixion::Render` y compresores de texturas).
+* **Emulación `--platform linux/arm64`:** **`18/18`** suites unitarias en `PASS` (incluyendo `IxionSceneSerializerTests` e `IxionPakTests` sobre `mmap` en `aarch64`) e `IxionRuntime --headless --max-frames=5` validado en `--tier=0`, `--tier=1` y `--tier=2` (`arch=aarch64`, `entities=2`, `telemetrySamples=5`, `memPeak=262144 bytes`). Resultado final: `# FULL LEVEL-1 HARNESS RESULT: PASS #`.
+
+#### 6.6.3 Gobernanza y Hito Phase 1
+* **`NOTICE.txt` (ADR-011):** Añadidas las atribuciones de Dear ImGui (`MIT`), `bc7enc_rdo` (`MIT / Unlicense`) y ARM `astc-encoder` (`Apache 2.0`), manteniendo cero dependencias GPLv2-only.
+* **`docs/Dev_Context.md`:** Actualizado integralmente al estado de cierre de Phase 1 (Meses 5 y 6).
+* **Hito sellado:** **Phase 1 — Core Engine Foundation** completada y etiquetada como **`v0.0.5-phase1-complete`**.

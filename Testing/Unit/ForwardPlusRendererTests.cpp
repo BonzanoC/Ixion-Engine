@@ -265,6 +265,49 @@ void TestForwardPlusRendererNullRhi() {
         IX_TEST_CHECK(metrics.executedGraphPasses >= 10U);
     }
 
+    // 4. M6-2: SupportsWireframe, RenderToTexture with wireframe=true, and live GetMaterialData / UpdateMaterial
+    IX_TEST_CHECK(renderer.SupportsWireframe());
+    IX_TEST_CHECK(renderer.GetMaterialData(0U) == nullptr);
+    IX_TEST_CHECK(renderer.GetMaterialData(999U) == nullptr);
+    const MaterialData* mat1 = renderer.GetMaterialData(1U);
+    IX_TEST_CHECK(mat1 != nullptr);
+    if (mat1 != nullptr) {
+        MaterialData edited    = *mat1;
+        edited.metallicFactor  = 2.5f;  // Out-of-range -> sanitized to 1.0f
+        edited.roughnessFactor = 0.0f;  // Below kMinMaterialRoughness -> sanitized
+        edited.emissiveFactor  = Vec3{3.0f, 1.5f, 0.5f};
+        edited.doubleSided     = true;
+        IX_TEST_CHECK(renderer.UpdateMaterial(1U, edited));
+        IX_TEST_CHECK(!renderer.UpdateMaterial(0U, edited));
+        IX_TEST_CHECK(!renderer.UpdateMaterial(999U, edited));
+
+        const MaterialData* updated = renderer.GetMaterialData(1U);
+        IX_TEST_CHECK(updated != nullptr);
+        if (updated != nullptr) {
+            IX_TEST_CHECK(updated->metallicFactor == 1.0f);
+            IX_TEST_CHECK(updated->roughnessFactor >= kMinMaterialRoughness);
+            IX_TEST_CHECK(updated->emissiveFactor.x == 3.0f);
+            IX_TEST_CHECK(updated->doubleSided);
+        }
+    }
+
+    {
+        frameCfg.enableDepthPrepass = true;
+        frameCfg.wireframe          = true;
+        IRhiCommandList* cmd = device->BeginCommandList();
+        IX_TEST_CHECK(cmd != nullptr);
+        IX_TEST_CHECK(renderer.RenderToTexture(
+            *cmd, 1U, offscreenTex, offscreenDesc,
+            RhiTextureLayout::ShaderReadOnly, RhiTextureLayout::ShaderReadOnly,
+            scene, camera, frameCfg));
+        IX_TEST_CHECK(cmd->End());
+        IX_TEST_CHECK(device->SubmitCommandList(cmd, nullptr, 0U));
+
+        ForwardPlusFrameMetrics metrics{};
+        IX_TEST_CHECK(renderer.CollectFrameMetrics(1U, metrics));
+        IX_TEST_CHECK(metrics.submittedMeshes == 2U);
+    }
+
     // Strict teardown and zero-leak verification
     device->DestroyTexture(offscreenTex);
     renderer.Shutdown();

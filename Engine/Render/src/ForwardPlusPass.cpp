@@ -242,6 +242,7 @@ bool ForwardPlusPass::InitializeBindlessIbl(RhiDescriptorSetLayoutHandle bindles
                 p = {};
             }
         };
+        destroyPipe(m_bindlessWireframePipeline);
         destroyPipe(m_bindlessDirectDoubleSidedPipeline);
         destroyPipe(m_bindlessDirectPipeline);
         destroyPipe(m_bindlessPrepassDoubleSidedPipeline);
@@ -468,6 +469,21 @@ bool ForwardPlusPass::InitializeBindlessIbl(RhiDescriptorSetLayoutHandle bindles
         return false;
     }
 
+    if (m_device->GetGpuCapabilities().supportsWireframe) {
+        pipeDesc.cullMode         = RhiCullMode::None;
+        pipeDesc.depthTestEnable  = true;
+        pipeDesc.depthWriteEnable = true;
+        pipeDesc.depthCompareOp   = RhiCompareOp::Less;
+        pipeDesc.polygonMode      = RhiPolygonMode::Line;
+        pipeDesc.debugName        = "ForwardPlusBindlessWireframePipeline";
+        m_bindlessWireframePipeline = m_device->CreateGraphicsPipeline(pipeDesc);
+        if (!m_bindlessWireframePipeline.IsValid()) {
+            IX_LOG_ERROR("ForwardPlusPass", "Failed to create Forward+ Bindless Wireframe pipeline.");
+            destroyBindless();
+            return false;
+        }
+    }
+
     for (u32 f = 0U; f < kRgMaxFramesInFlight; ++f) {
         m_frameBindlessDrawItems[f].reserve(256U);
     }
@@ -553,6 +569,7 @@ void ForwardPlusPass::Shutdown() noexcept {
                 p = {};
             }
         };
+        destroyPipe(m_bindlessWireframePipeline);
         destroyPipe(m_bindlessDirectDoubleSidedPipeline);
         destroyPipe(m_bindlessDirectPipeline);
         destroyPipe(m_bindlessPrepassDoubleSidedPipeline);
@@ -780,7 +797,8 @@ bool ForwardPlusPass::AddBindlessToRenderGraph(RenderGraph& graph,
                                                bool enableDepthPrepass,
                                                RhiClearColor clearColor,
                                                const ShadowMapPass* shadowPass,
-                                               RgTextureHandle shadowMapHandle) noexcept {
+                                               RgTextureHandle shadowMapHandle,
+                                               bool wireframe) noexcept {
     if (!m_initialized || !m_bindlessInitialized || !m_iblBound || m_device == nullptr ||
         !materials.IsInitialized() || !hdrColorTarget.IsValid() || !depthTarget.IsValid() ||
         !clusterHandles.lights.IsValid() || !clusterHandles.lightGrid.IsValid() ||
@@ -808,8 +826,10 @@ bool ForwardPlusPass::AddBindlessToRenderGraph(RenderGraph& graph,
     const RhiDescriptorSetHandle       shadowSet         = useExternalShadow
                                                                ? shadowPass->GetDescriptorSet(slot)
                                                                : m_fallbackShadowSet;
+    const bool                         useWireframe      = wireframe && SupportsWireframe();
+    const bool                         usePrepass        = enableDepthPrepass && !useWireframe;
 
-    if (enableDepthPrepass) {
+    if (usePrepass) {
         struct ZPrepassBindlessData {
             RhiPipelineHandle                  pipeBack;
             RhiPipelineHandle                  pipeDoubleSided;
@@ -873,8 +893,13 @@ bool ForwardPlusPass::AddBindlessToRenderGraph(RenderGraph& graph,
         "ForwardPlusOpaque",
         RgPassType::Graphics,
         [&](RgPassBuilder& b, BindlessOpaqueData& d) {
-            d.pipeBack        = enableDepthPrepass ? m_bindlessPrepassPipeline : m_bindlessDirectPipeline;
-            d.pipeDoubleSided = enableDepthPrepass ? m_bindlessPrepassDoubleSidedPipeline : m_bindlessDirectDoubleSidedPipeline;
+            if (useWireframe) {
+                d.pipeBack        = m_bindlessWireframePipeline;
+                d.pipeDoubleSided = m_bindlessWireframePipeline;
+            } else {
+                d.pipeBack        = usePrepass ? m_bindlessPrepassPipeline : m_bindlessDirectPipeline;
+                d.pipeDoubleSided = usePrepass ? m_bindlessPrepassDoubleSidedPipeline : m_bindlessDirectDoubleSidedPipeline;
+            }
             d.sceneSet        = sceneSet;
             d.materialSet     = matSet;
             d.iblSet          = iblSet;
@@ -882,7 +907,7 @@ bool ForwardPlusPass::AddBindlessToRenderGraph(RenderGraph& graph,
             d.items           = itemsPtr;
             d.itemCount       = itemsCount;
 
-            if (enableDepthPrepass) {
+            if (usePrepass) {
                 b.ReadTexture(depthTarget, RgTextureUsage::DepthReadOnly);
             } else {
                 b.WriteTexture(depthTarget, RgTextureUsage::DepthAttachment, {}, RhiLoadOp::Clear, {}, 1.0f);

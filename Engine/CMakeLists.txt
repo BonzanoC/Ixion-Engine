@@ -1,5 +1,8 @@
 add_library(IxionEngine STATIC
     src/Scene.cpp
+    src/SceneSerializer.cpp
+    src/ScenePicking.cpp
+    src/PakArchive.cpp
     src/ThirdPartyAssets.cpp
     src/AssetLoader.cpp
     src/Camera.cpp

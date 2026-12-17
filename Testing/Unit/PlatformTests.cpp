@@ -1,9 +1,11 @@
 #include "ixion/core/Log.h"
 #include "ixion/platform/Input.h"
 #include "ixion/platform/PlatformTypes.h"
+#include "ixion/platform/Process.h"
 #include "ixion/platform/Window.h"
 
 #include <cstdio>
+#include <string>
 
 using namespace ixion;
 
@@ -81,8 +83,118 @@ void TestHeadlessWindow() {
 
     InputState input{};
     window->PollEvents(input);
+    IX_TEST_CHECK(window->GetContentScale() == 1.0f);
+    window->SetTextInputEnabled(true);
+    window->SetTextInputEnabled(false);
     window->RequestClose();
     IX_TEST_CHECK(!window->IsOpen());
+}
+
+void TestEditorKeyboardScrollAndTextInput() {
+    InputState input{};
+    input.BeginFrame();
+
+    // Extended keyboard keys (modifiers, navigation, digits, function keys, punctuation)
+    const KeyCode sampleKeys[] = {
+        KeyCode::Tab,
+        KeyCode::Backspace,
+        KeyCode::Delete,
+        KeyCode::Home,
+        KeyCode::End,
+        KeyCode::PageUp,
+        KeyCode::PageDown,
+        KeyCode::LeftAlt,
+        KeyCode::RightShift,
+        KeyCode::RightCtrl,
+        KeyCode::RightAlt,
+        KeyCode::B,
+        KeyCode::Z,
+        KeyCode::Num0,
+        KeyCode::Num9,
+        KeyCode::F1,
+        KeyCode::F12,
+        KeyCode::Minus,
+        KeyCode::GraveAccent
+    };
+    for (const KeyCode k : sampleKeys) {
+        input.SetKeyState(k, true);
+        IX_TEST_CHECK(input.IsKeyDown(k));
+        IX_TEST_CHECK(input.IsKeyPressed(k));
+    }
+
+    // Mouse scroll accumulation and per-frame reset
+    input.AddMouseScroll(1.5f, -2.0f);
+    input.AddMouseScroll(-0.5f, 3.0f);
+    IX_TEST_CHECK(input.GetMouseScrollX() == 1.0f);
+    IX_TEST_CHECK(input.GetMouseScrollY() == 1.0f);
+
+    // UTF-8 text input accumulation and safe null handling
+    input.AppendTextInput(nullptr);
+    input.AppendTextInput("");
+    input.AppendTextInput("Ixion ");
+    input.AppendTextInput("M6-\xC3\xB1\xE2\x82\xAC"); // "M6-ñ€" (UTF-8 2-byte + 3-byte)
+    IX_TEST_CHECK(input.GetTextInput() == std::string_view("Ixion M6-\xC3\xB1\xE2\x82\xAC"));
+
+    // BeginFrame resets scroll and text input while preserving held keys
+    input.BeginFrame();
+    IX_TEST_CHECK(input.GetMouseScrollX() == 0.0f);
+    IX_TEST_CHECK(input.GetMouseScrollY() == 0.0f);
+    IX_TEST_CHECK(input.GetTextInput().empty());
+    IX_TEST_CHECK(input.IsKeyDown(KeyCode::F12));
+    IX_TEST_CHECK(!input.IsKeyPressed(KeyCode::F12));
+
+    // Truncation safety at kMaxTextInputBytes (128) without splitting multibyte UTF-8
+    std::string fill127(InputState::kMaxTextInputBytes - 1U, 'A');
+    input.AppendTextInput(fill127.c_str());
+    IX_TEST_CHECK(input.GetTextInput().size() == InputState::kMaxTextInputBytes - 1U);
+    // 2-byte UTF-8 sequence must not be split when only 1 byte remains
+    input.AppendTextInput("\xC3\xB1");
+    IX_TEST_CHECK(input.GetTextInput().size() == InputState::kMaxTextInputBytes - 1U);
+    // 1-byte ASCII fits cleanly at byte 128
+    input.AppendTextInput("Z");
+    IX_TEST_CHECK(input.GetTextInput().size() == InputState::kMaxTextInputBytes);
+    IX_TEST_CHECK(input.GetTextInput().back() == 'Z');
+    // Further appends are ignored cleanly
+    input.AppendTextInput("overflow");
+    IX_TEST_CHECK(input.GetTextInput().size() == InputState::kMaxTextInputBytes);
+
+    // Reset clears everything including scroll and text input
+    input.AddMouseScroll(2.0f, 4.0f);
+    input.Reset();
+    IX_TEST_CHECK(input.GetMouseScrollX() == 0.0f);
+    IX_TEST_CHECK(input.GetMouseScrollY() == 0.0f);
+    IX_TEST_CHECK(input.GetTextInput().empty());
+    IX_TEST_CHECK(!input.IsKeyDown(KeyCode::F12));
+}
+
+void TestPlatformProcessBasics() {
+    PlatformProcess proc{};
+    IX_TEST_CHECK(!proc.IsRunning());
+
+    i32 exitCode = 123;
+    IX_TEST_CHECK(!proc.PollExitCode(exitCode));
+    IX_TEST_CHECK(exitCode == 123);
+
+    const std::string dummyArg = "--version";
+    const std::string args[]   = {dummyArg};
+    IX_TEST_CHECK(!proc.Launch("", args));
+    IX_TEST_CHECK(!proc.Launch("C:/Ixion_NonExistent_Binary_Dir/missing_runtime_9999.exe", args));
+    IX_TEST_CHECK(!proc.IsRunning());
+    IX_TEST_CHECK(proc.Terminate());
+
+    // M6-5: Synchronous RunProcessAndWait rejection + executable path discovery
+    i32 runExit = 42;
+    IX_TEST_CHECK(!RunProcessAndWait("C:/Ixion_NonExistent_Binary_Dir/missing_tool_9999.exe", args, runExit, {}, 1000U));
+    IX_TEST_CHECK(!RunProcessAndWait("", args, runExit, {}, 1000U));
+
+    const std::filesystem::path exePath = GetCurrentExecutablePath();
+    const std::filesystem::path exeDir  = GetCurrentExecutableDirectory();
+    std::error_code ec{};
+    IX_TEST_CHECK(!exePath.empty());
+    IX_TEST_CHECK(std::filesystem::is_regular_file(exePath, ec));
+    IX_TEST_CHECK(!exeDir.empty());
+    IX_TEST_CHECK(std::filesystem::is_directory(exeDir, ec));
+    IX_TEST_CHECK(exeDir == exePath.parent_path());
 }
 
 } // namespace
@@ -93,6 +205,8 @@ int main() {
     TestPlatformDetection();
     TestInputTransitions();
     TestHeadlessWindow();
+    TestEditorKeyboardScrollAndTextInput();
+    TestPlatformProcessBasics();
 
     if (g_failedChecks == 0) {
         IX_LOG_INFO("Tests", "ALL PLATFORM TESTS PASSED.");

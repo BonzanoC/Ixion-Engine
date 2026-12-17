@@ -36,6 +36,9 @@ struct GpuCapabilities {
     u32  maxBindlessTextures       = 0;
     bool supportsTimestampQueries  = false;
     f32  timestampPeriodNs         = 0.0f; // Nanoseconds per GPU tick (0.0f if unsupported)
+    bool supportsWireframe         = false;
+    bool supportsBcCompression     = false;
+    bool supportsAstcLdr           = false;
 };
 
 struct HardwareCapabilities {
@@ -63,6 +66,8 @@ struct TierPolicy {
     bool              enableDepthPrepass   = true;
     bool              enableHdr            = true;
     bool              enableBloom          = true;
+    u32               maxTextureDimension  = 4096U;
+    u32               textureMipSkip       = 0U;
 };
 
 struct TierConfigOverride {
