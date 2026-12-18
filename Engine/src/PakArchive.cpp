@@ -1,6 +1,7 @@
 #include "ixion/engine/PakArchive.h"
 
 #include <algorithm>
+#include <cmath>
 #include <cstring>
 #include <fstream>
 #include <limits>
@@ -34,6 +35,16 @@ void SetErr(std::string* outError, std::string_view msg) noexcept {
         } catch (...) {
         }
     }
+}
+
+Vec4 ComputeApproxBoundingSphere(const AABB& bounds) noexcept {
+    if (!bounds.IsValid()) {
+        return Vec4{0.0f, 0.0f, 0.0f, 0.0f};
+    }
+    const Vec3 center = (bounds.min + bounds.max) * 0.5f;
+    const Vec3 extent = (bounds.max - bounds.min) * 0.5f;
+    const f32  radius = std::sqrt(extent.x * extent.x + extent.y * extent.y + extent.z * extent.z);
+    return Vec4{center.x, center.y, center.z, radius};
 }
 
 } // namespace
@@ -246,6 +257,218 @@ bool PakWriter::BuildMeshBlob(const MeshData& mesh,
     }
 }
 
+bool PakWriter::BuildOptimizedMeshBlob(const OptimizedMeshData& mesh,
+                                       std::vector<u8>& outBlob,
+                                       std::string* outError) noexcept {
+    try {
+        outBlob.clear();
+        if (!mesh.IsValid()) {
+            SetErr(outError, "PakWriter::BuildOptimizedMeshBlob rejected empty or invalid OptimizedMeshData.");
+            return false;
+        }
+        if (mesh.lods.empty() || mesh.lods.size() > kMaxMeshLodLevels) {
+            SetErr(outError, "PakWriter::BuildOptimizedMeshBlob: LOD count out of range [1, kMaxMeshLodLevels].");
+            return false;
+        }
+        if ((mesh.meshletTriangles.size() % 4U) != 0U) {
+            SetErr(outError, "PakWriter::BuildOptimizedMeshBlob: meshletTriangles byte count must be a multiple of 4.");
+            return false;
+        }
+        if (!std::isfinite(mesh.boundingSphere.x) || !std::isfinite(mesh.boundingSphere.y) ||
+            !std::isfinite(mesh.boundingSphere.z) || !std::isfinite(mesh.boundingSphere.w) ||
+            mesh.boundingSphere.w < 0.0f) {
+            SetErr(outError, "PakWriter::BuildOptimizedMeshBlob: invalid bounding sphere.");
+            return false;
+        }
+
+        // Expand u32 indices strictly in LOD -> Meshlet -> Triangle order and build packed LOD/Meshlet tables.
+        std::vector<u32>               expandedIndices{};
+        std::vector<MeshLodLevel>      packedLods{};
+        std::vector<MeshletDescriptor> packedMeshlets{};
+
+        expandedIndices.reserve(mesh.lodIndices.size());
+        packedLods.reserve(mesh.lods.size());
+        packedMeshlets.reserve(mesh.meshlets.size());
+
+        const usize totalVerts    = mesh.vertices.size();
+        const usize totalMVerts   = mesh.meshletVertices.size();
+        const usize totalMTriB    = mesh.meshletTriangles.size();
+        const usize totalMeshlets = mesh.meshlets.size();
+
+        f32 prevError = -1.0f;
+        for (const MeshLodLevel& srcLod : mesh.lods) {
+            if (srcLod.meshletCount == 0U ||
+                static_cast<u64>(srcLod.meshletOffset) + static_cast<u64>(srcLod.meshletCount) > static_cast<u64>(totalMeshlets)) {
+                SetErr(outError, "PakWriter::BuildOptimizedMeshBlob: LOD meshlet range out of bounds.");
+                return false;
+            }
+            if (!std::isfinite(srcLod.screenError) || srcLod.screenError < 0.0f) {
+                SetErr(outError, "PakWriter::BuildOptimizedMeshBlob: non-finite or negative LOD screenError.");
+                return false;
+            }
+            if (prevError >= 0.0f && srcLod.screenError < prevError) {
+                SetErr(outError, "PakWriter::BuildOptimizedMeshBlob: LOD screenError must be monotonic non-decreasing.");
+                return false;
+            }
+            prevError = srcLod.screenError;
+
+            MeshLodLevel dstLod{};
+            dstLod.indexOffset   = static_cast<u32>(expandedIndices.size());
+            dstLod.meshletOffset = static_cast<u32>(packedMeshlets.size());
+            dstLod.meshletCount  = srcLod.meshletCount;
+            dstLod.screenError   = srcLod.screenError;
+            dstLod.reserved      = 0U;
+
+            for (u32 m = 0U; m < srcLod.meshletCount; ++m) {
+                const MeshletDescriptor& desc = mesh.meshlets[srcLod.meshletOffset + m];
+                if (desc.vertexCount == 0U || desc.vertexCount > kMaxMeshletVertices ||
+                    desc.triangleCount == 0U || desc.triangleCount > kMaxMeshletTriangles) {
+                    SetErr(outError, "PakWriter::BuildOptimizedMeshBlob: meshlet vertex/triangle count out of bounds.");
+                    return false;
+                }
+                if ((desc.triangleOffset % 4U) != 0U) {
+                    SetErr(outError, "PakWriter::BuildOptimizedMeshBlob: meshlet triangleOffset must be a multiple of 4.");
+                    return false;
+                }
+                if (static_cast<u64>(desc.vertexOffset) + static_cast<u64>(desc.vertexCount) > static_cast<u64>(totalMVerts) ||
+                    static_cast<u64>(desc.triangleOffset) + static_cast<u64>(desc.triangleCount) * 3ULL > static_cast<u64>(totalMTriB)) {
+                    SetErr(outError, "PakWriter::BuildOptimizedMeshBlob: meshlet vertex/triangle buffer range out of bounds.");
+                    return false;
+                }
+
+                for (u32 t = 0U; t < desc.triangleCount; ++t) {
+                    const usize triBase = static_cast<usize>(desc.triangleOffset) + static_cast<usize>(t) * 3U;
+                    for (u32 k = 0U; k < 3U; ++k) {
+                        const u32 localIdx = static_cast<u32>(mesh.meshletTriangles[triBase + k]);
+                        if (localIdx >= desc.vertexCount) {
+                            SetErr(outError, "PakWriter::BuildOptimizedMeshBlob: meshlet local triangle index exceeds vertexCount.");
+                            return false;
+                        }
+                        const u32 globalVert = mesh.meshletVertices[static_cast<usize>(desc.vertexOffset) + localIdx];
+                        if (globalVert >= totalVerts) {
+                            SetErr(outError, "PakWriter::BuildOptimizedMeshBlob: meshlet vertex index exceeds vertexCount.");
+                            return false;
+                        }
+                        expandedIndices.push_back(globalVert);
+                    }
+                }
+
+                packedMeshlets.push_back(desc);
+            }
+
+            dstLod.indexCount = static_cast<u32>(expandedIndices.size()) - dstLod.indexOffset;
+            if (dstLod.indexCount == 0U || (dstLod.indexCount % 3U) != 0U) {
+                SetErr(outError, "PakWriter::BuildOptimizedMeshBlob: LOD produced empty or non-triangle index count.");
+                return false;
+            }
+            packedLods.push_back(dstLod);
+        }
+
+        if (expandedIndices.empty() || packedLods.empty() || packedMeshlets.empty()) {
+            SetErr(outError, "PakWriter::BuildOptimizedMeshBlob: empty expanded geometry.");
+            return false;
+        }
+
+        constexpr u64 kMaxU32 = static_cast<u64>(std::numeric_limits<u32>::max());
+        if (static_cast<u64>(mesh.vertices.size()) > kMaxU32 ||
+            static_cast<u64>(expandedIndices.size()) > kMaxU32 ||
+            static_cast<u64>(packedLods.size()) > kMaxU32 ||
+            static_cast<u64>(packedMeshlets.size()) > kMaxU32 ||
+            static_cast<u64>(mesh.meshletVertices.size()) > kMaxU32 ||
+            static_cast<u64>(mesh.meshletTriangles.size()) > kMaxU32) {
+            SetErr(outError, "PakWriter::BuildOptimizedMeshBlob: element count exceeds u32 range.");
+            return false;
+        }
+
+        const u64 vertexBytes      = static_cast<u64>(mesh.vertices.size()) * static_cast<u64>(sizeof(Vertex3D));
+        const u64 indexBytes       = static_cast<u64>(expandedIndices.size()) * static_cast<u64>(sizeof(u32));
+        const u64 lodBytes         = static_cast<u64>(packedLods.size()) * static_cast<u64>(sizeof(MeshLodLevel));
+        const u64 meshletBytes     = static_cast<u64>(packedMeshlets.size()) * static_cast<u64>(sizeof(MeshletDescriptor));
+        const u64 meshletVertBytes = static_cast<u64>(mesh.meshletVertices.size()) * static_cast<u64>(sizeof(u32));
+        const u64 meshletTriBytes  = static_cast<u64>(mesh.meshletTriangles.size()) * static_cast<u64>(sizeof(u8));
+
+        u64 cursor = static_cast<u64>(sizeof(IxMeshHeader) + sizeof(IxMeshV2ExtHeader));
+        cursor     = AlignUpU64(cursor, static_cast<u64>(kIxPakDataAlignment));
+
+        const u64 vertexOffset = cursor;
+        cursor                 = AlignUpU64(cursor + vertexBytes, static_cast<u64>(kIxPakDataAlignment));
+
+        const u64 indexOffset = cursor;
+        cursor                = AlignUpU64(cursor + indexBytes, static_cast<u64>(kIxPakDataAlignment));
+
+        const u64 lodOffset = cursor;
+        cursor              = AlignUpU64(cursor + lodBytes, static_cast<u64>(kIxPakDataAlignment));
+
+        const u64 meshletOffset = cursor;
+        cursor                  = AlignUpU64(cursor + meshletBytes, static_cast<u64>(kIxPakDataAlignment));
+
+        const u64 meshletVertOffset = cursor;
+        cursor                      = AlignUpU64(cursor + meshletVertBytes, static_cast<u64>(kIxPakDataAlignment));
+
+        const u64 meshletTriOffset = cursor;
+        const u64 totalBytes       = AlignUpU64(cursor + meshletTriBytes, static_cast<u64>(kIxPakDataAlignment));
+
+        if (totalBytes > kMaxU32 || totalBytes > static_cast<u64>(std::numeric_limits<usize>::max())) {
+            SetErr(outError, "PakWriter::BuildOptimizedMeshBlob: serialized .ixmesh v2 exceeds 4 GB offset limit.");
+            return false;
+        }
+
+        IxMeshHeader header{};
+        header.magic        = kIxMeshMagic;
+        header.version      = kIxMeshFormatVersionV2;
+        header.vertexCount  = static_cast<u32>(mesh.vertices.size());
+        header.indexCount   = static_cast<u32>(expandedIndices.size());
+        header.vertexStride = static_cast<u32>(sizeof(Vertex3D));
+        header.indexType    = 0U; // u32
+        header.boundsMin[0] = mesh.localBounds.min.x;
+        header.boundsMin[1] = mesh.localBounds.min.y;
+        header.boundsMin[2] = mesh.localBounds.min.z;
+        header.boundsMax[0] = mesh.localBounds.max.x;
+        header.boundsMax[1] = mesh.localBounds.max.y;
+        header.boundsMax[2] = mesh.localBounds.max.z;
+        header.flags        = static_cast<u32>(IxMeshFlags::HasMeshletsAndLods);
+
+        IxMeshV2ExtHeader ext{};
+        ext.lodCount                 = static_cast<u32>(packedLods.size());
+        ext.meshletCount             = static_cast<u32>(packedMeshlets.size());
+        ext.meshletVertexCount       = static_cast<u32>(mesh.meshletVertices.size());
+        ext.meshletTriangleByteCount = static_cast<u32>(mesh.meshletTriangles.size());
+        ext.vertexDataOffset         = static_cast<u32>(vertexOffset);
+        ext.indexDataOffset          = static_cast<u32>(indexOffset);
+        ext.lodTableOffset           = static_cast<u32>(lodOffset);
+        ext.meshletTableOffset       = static_cast<u32>(meshletOffset);
+        ext.meshletVertexOffset      = static_cast<u32>(meshletVertOffset);
+        ext.meshletTriangleOffset    = static_cast<u32>(meshletTriOffset);
+        ext.boundingSphere[0]        = mesh.boundingSphere.x;
+        ext.boundingSphere[1]        = mesh.boundingSphere.y;
+        ext.boundingSphere[2]        = mesh.boundingSphere.z;
+        ext.boundingSphere[3]        = mesh.boundingSphere.w;
+
+        outBlob.assign(static_cast<usize>(totalBytes), 0U);
+        std::memcpy(outBlob.data(), &header, sizeof(IxMeshHeader));
+        std::memcpy(outBlob.data() + sizeof(IxMeshHeader), &ext, sizeof(IxMeshV2ExtHeader));
+        std::memcpy(outBlob.data() + static_cast<usize>(vertexOffset), mesh.vertices.data(), static_cast<usize>(vertexBytes));
+        std::memcpy(outBlob.data() + static_cast<usize>(indexOffset), expandedIndices.data(), static_cast<usize>(indexBytes));
+        std::memcpy(outBlob.data() + static_cast<usize>(lodOffset), packedLods.data(), static_cast<usize>(lodBytes));
+        std::memcpy(outBlob.data() + static_cast<usize>(meshletOffset), packedMeshlets.data(), static_cast<usize>(meshletBytes));
+        std::memcpy(outBlob.data() + static_cast<usize>(meshletVertOffset), mesh.meshletVertices.data(), static_cast<usize>(meshletVertBytes));
+        std::memcpy(outBlob.data() + static_cast<usize>(meshletTriOffset), mesh.meshletTriangles.data(), static_cast<usize>(meshletTriBytes));
+
+        if (outError != nullptr) {
+            outError->clear();
+        }
+        return true;
+    } catch (const std::exception& ex) {
+        outBlob.clear();
+        SetErr(outError, ex.what());
+        return false;
+    } catch (...) {
+        outBlob.clear();
+        SetErr(outError, "Unknown error building .ixmesh v2 blob.");
+        return false;
+    }
+}
+
 // --- PakArchive ---
 
 bool PakArchive::Open(const std::filesystem::path& path,
@@ -400,7 +623,7 @@ bool PakArchive::ParseMeshView(std::span<const u8> blob, BakedMeshView& outMesh)
 
     IxMeshHeader header{};
     std::memcpy(&header, blob.data(), sizeof(IxMeshHeader));
-    if (header.magic != kIxMeshMagic || header.version != kIxPakFormatVersion) {
+    if (header.magic != kIxMeshMagic) {
         return false;
     }
     if (header.vertexCount == 0U || header.indexCount == 0U ||
@@ -408,36 +631,167 @@ bool PakArchive::ParseMeshView(std::span<const u8> blob, BakedMeshView& outMesh)
         return false;
     }
 
-    const u64 maxVerts = static_cast<u64>(blob.size()) / static_cast<u64>(sizeof(Vertex3D));
-    const u64 maxIdxs  = static_cast<u64>(blob.size()) / static_cast<u64>(sizeof(u32));
-    if (static_cast<u64>(header.vertexCount) > maxVerts ||
-        static_cast<u64>(header.indexCount) > maxIdxs) {
+    if (header.version == kIxMeshFormatVersionV1) {
+        const u64 maxVerts = static_cast<u64>(blob.size()) / static_cast<u64>(sizeof(Vertex3D));
+        const u64 maxIdxs  = static_cast<u64>(blob.size()) / static_cast<u64>(sizeof(u32));
+        if (static_cast<u64>(header.vertexCount) > maxVerts ||
+            static_cast<u64>(header.indexCount) > maxIdxs) {
+            return false;
+        }
+
+        const u64 vertexOffset = static_cast<u64>(sizeof(IxMeshHeader));
+        const u64 vertexBytes  = static_cast<u64>(header.vertexCount) * static_cast<u64>(sizeof(Vertex3D));
+        const u64 indexOffset  = vertexOffset + vertexBytes;
+        const u64 indexBytes   = static_cast<u64>(header.indexCount) * static_cast<u64>(sizeof(u32));
+
+        if (!CheckSpanRange(blob.size(), vertexOffset, vertexBytes) ||
+            !CheckSpanRange(blob.size(), indexOffset, indexBytes)) {
+            return false;
+        }
+
+        const u8* vertPtr = blob.data() + static_cast<usize>(vertexOffset);
+        const u8* idxPtr  = blob.data() + static_cast<usize>(indexOffset);
+
+        // Ensure proper alignment for zero-copy typed spans (always true for 16-byte-aligned .pak mmap payloads)
+        if ((reinterpret_cast<uintptr_t>(vertPtr) % alignof(Vertex3D)) != 0U ||
+            (reinterpret_cast<uintptr_t>(idxPtr) % alignof(u32)) != 0U) {
+            return false;
+        }
+
+        outMesh.vertices        = std::span<const Vertex3D>(reinterpret_cast<const Vertex3D*>(vertPtr), header.vertexCount);
+        outMesh.indices         = std::span<const u32>(reinterpret_cast<const u32*>(idxPtr), header.indexCount);
+        outMesh.localBounds.min = Vec3{header.boundsMin[0], header.boundsMin[1], header.boundsMin[2]};
+        outMesh.localBounds.max = Vec3{header.boundsMax[0], header.boundsMax[1], header.boundsMax[2]};
+        outMesh.formatVersion   = kIxMeshFormatVersionV1;
+        outMesh.boundingSphere  = ComputeApproxBoundingSphere(outMesh.localBounds);
+        return true;
+    }
+
+    if (header.version != kIxMeshFormatVersionV2) {
         return false;
     }
 
-    const u64 vertexOffset = static_cast<u64>(sizeof(IxMeshHeader));
-    const u64 vertexBytes  = static_cast<u64>(header.vertexCount) * static_cast<u64>(sizeof(Vertex3D));
-    const u64 indexOffset  = vertexOffset + vertexBytes;
-    const u64 indexBytes   = static_cast<u64>(header.indexCount) * static_cast<u64>(sizeof(u32));
-
-    if (!CheckSpanRange(blob.size(), vertexOffset, vertexBytes) ||
-        !CheckSpanRange(blob.size(), indexOffset, indexBytes)) {
+    constexpr usize kCombinedHeaderBytes = sizeof(IxMeshHeader) + sizeof(IxMeshV2ExtHeader);
+    if (blob.size() < kCombinedHeaderBytes) {
+        return false;
+    }
+    if ((header.indexCount % 3U) != 0U ||
+        !HasFlag(static_cast<IxMeshFlags>(header.flags), IxMeshFlags::HasMeshletsAndLods)) {
         return false;
     }
 
-    const u8* vertPtr = blob.data() + static_cast<usize>(vertexOffset);
-    const u8* idxPtr  = blob.data() + static_cast<usize>(indexOffset);
+    IxMeshV2ExtHeader ext{};
+    std::memcpy(&ext, blob.data() + sizeof(IxMeshHeader), sizeof(IxMeshV2ExtHeader));
 
-    // Ensure proper alignment for zero-copy typed spans (always true for 16-byte-aligned .pak mmap payloads)
+    if (ext.lodCount == 0U || ext.lodCount > kMaxMeshLodLevels ||
+        ext.meshletCount == 0U || ext.meshletVertexCount == 0U ||
+        ext.meshletTriangleByteCount == 0U || (ext.meshletTriangleByteCount % 4U) != 0U) {
+        return false;
+    }
+    if (!std::isfinite(ext.boundingSphere[0]) || !std::isfinite(ext.boundingSphere[1]) ||
+        !std::isfinite(ext.boundingSphere[2]) || !std::isfinite(ext.boundingSphere[3]) ||
+        ext.boundingSphere[3] < 0.0f) {
+        return false;
+    }
+
+    auto validAlignedOffset = [](u32 offset) noexcept {
+        return offset >= static_cast<u32>(kCombinedHeaderBytes) &&
+               (offset % kIxPakDataAlignment) == 0U;
+    };
+    if (!validAlignedOffset(ext.vertexDataOffset) ||
+        !validAlignedOffset(ext.indexDataOffset) ||
+        !validAlignedOffset(ext.lodTableOffset) ||
+        !validAlignedOffset(ext.meshletTableOffset) ||
+        !validAlignedOffset(ext.meshletVertexOffset) ||
+        !validAlignedOffset(ext.meshletTriangleOffset)) {
+        return false;
+    }
+
+    const u64 vertexBytes      = static_cast<u64>(header.vertexCount) * static_cast<u64>(sizeof(Vertex3D));
+    const u64 indexBytes       = static_cast<u64>(header.indexCount) * static_cast<u64>(sizeof(u32));
+    const u64 lodBytes         = static_cast<u64>(ext.lodCount) * static_cast<u64>(sizeof(MeshLodLevel));
+    const u64 meshletBytes     = static_cast<u64>(ext.meshletCount) * static_cast<u64>(sizeof(MeshletDescriptor));
+    const u64 meshletVertBytes = static_cast<u64>(ext.meshletVertexCount) * static_cast<u64>(sizeof(u32));
+    const u64 meshletTriBytes  = static_cast<u64>(ext.meshletTriangleByteCount);
+
+    if (!CheckSpanRange(blob.size(), static_cast<u64>(ext.vertexDataOffset), vertexBytes) ||
+        !CheckSpanRange(blob.size(), static_cast<u64>(ext.indexDataOffset), indexBytes) ||
+        !CheckSpanRange(blob.size(), static_cast<u64>(ext.lodTableOffset), lodBytes) ||
+        !CheckSpanRange(blob.size(), static_cast<u64>(ext.meshletTableOffset), meshletBytes) ||
+        !CheckSpanRange(blob.size(), static_cast<u64>(ext.meshletVertexOffset), meshletVertBytes) ||
+        !CheckSpanRange(blob.size(), static_cast<u64>(ext.meshletTriangleOffset), meshletTriBytes)) {
+        return false;
+    }
+
+    const u8* vertPtr        = blob.data() + static_cast<usize>(ext.vertexDataOffset);
+    const u8* idxPtr         = blob.data() + static_cast<usize>(ext.indexDataOffset);
+    const u8* lodPtr         = blob.data() + static_cast<usize>(ext.lodTableOffset);
+    const u8* meshletPtr     = blob.data() + static_cast<usize>(ext.meshletTableOffset);
+    const u8* meshletVertPtr = blob.data() + static_cast<usize>(ext.meshletVertexOffset);
+    const u8* meshletTriPtr  = blob.data() + static_cast<usize>(ext.meshletTriangleOffset);
+
+    // Strict zero-copy host pointer alignment validation (mandatory for aarch64 safety on 16-byte MeshletDescriptor)
     if ((reinterpret_cast<uintptr_t>(vertPtr) % alignof(Vertex3D)) != 0U ||
-        (reinterpret_cast<uintptr_t>(idxPtr) % alignof(u32)) != 0U) {
+        (reinterpret_cast<uintptr_t>(idxPtr) % alignof(u32)) != 0U ||
+        (reinterpret_cast<uintptr_t>(lodPtr) % alignof(MeshLodLevel)) != 0U ||
+        (reinterpret_cast<uintptr_t>(meshletPtr) % alignof(MeshletDescriptor)) != 0U ||
+        (reinterpret_cast<uintptr_t>(meshletVertPtr) % alignof(u32)) != 0U) {
         return false;
     }
 
-    outMesh.vertices        = std::span<const Vertex3D>(reinterpret_cast<const Vertex3D*>(vertPtr), header.vertexCount);
-    outMesh.indices         = std::span<const u32>(reinterpret_cast<const u32*>(idxPtr), header.indexCount);
-    outMesh.localBounds.min = Vec3{header.boundsMin[0], header.boundsMin[1], header.boundsMin[2]};
-    outMesh.localBounds.max = Vec3{header.boundsMax[0], header.boundsMax[1], header.boundsMax[2]};
+    const std::span<const MeshLodLevel>      lodsSpan(reinterpret_cast<const MeshLodLevel*>(lodPtr), ext.lodCount);
+    const std::span<const MeshletDescriptor> meshletsSpan(reinterpret_cast<const MeshletDescriptor*>(meshletPtr), ext.meshletCount);
+
+    f32 prevError = -1.0f;
+    for (const MeshLodLevel& lod : lodsSpan) {
+        if (lod.indexCount == 0U || (lod.indexCount % 3U) != 0U ||
+            static_cast<u64>(lod.indexOffset) + static_cast<u64>(lod.indexCount) > static_cast<u64>(header.indexCount)) {
+            return false;
+        }
+        if (lod.meshletCount == 0U ||
+            static_cast<u64>(lod.meshletOffset) + static_cast<u64>(lod.meshletCount) > static_cast<u64>(ext.meshletCount)) {
+            return false;
+        }
+        if (!std::isfinite(lod.screenError) || lod.screenError < 0.0f) {
+            return false;
+        }
+        if (prevError >= 0.0f && lod.screenError < prevError) {
+            return false;
+        }
+        prevError = lod.screenError;
+
+        u64 lodTriIndices = 0ULL;
+        for (u32 m = 0U; m < lod.meshletCount; ++m) {
+            const MeshletDescriptor& desc = meshletsSpan[static_cast<usize>(lod.meshletOffset) + m];
+            if (desc.vertexCount == 0U || desc.vertexCount > kMaxMeshletVertices ||
+                desc.triangleCount == 0U || desc.triangleCount > kMaxMeshletTriangles) {
+                return false;
+            }
+            if ((desc.triangleOffset % 4U) != 0U) {
+                return false;
+            }
+            if (static_cast<u64>(desc.vertexOffset) + static_cast<u64>(desc.vertexCount) > static_cast<u64>(ext.meshletVertexCount) ||
+                static_cast<u64>(desc.triangleOffset) + static_cast<u64>(desc.triangleCount) * 3ULL > static_cast<u64>(ext.meshletTriangleByteCount)) {
+                return false;
+            }
+            lodTriIndices += static_cast<u64>(desc.triangleCount) * 3ULL;
+        }
+
+        if (lodTriIndices != static_cast<u64>(lod.indexCount)) {
+            return false;
+        }
+    }
+
+    outMesh.vertices         = std::span<const Vertex3D>(reinterpret_cast<const Vertex3D*>(vertPtr), header.vertexCount);
+    outMesh.indices          = std::span<const u32>(reinterpret_cast<const u32*>(idxPtr), header.indexCount);
+    outMesh.localBounds.min  = Vec3{header.boundsMin[0], header.boundsMin[1], header.boundsMin[2]};
+    outMesh.localBounds.max  = Vec3{header.boundsMax[0], header.boundsMax[1], header.boundsMax[2]};
+    outMesh.formatVersion    = kIxMeshFormatVersionV2;
+    outMesh.boundingSphere   = Vec4{ext.boundingSphere[0], ext.boundingSphere[1], ext.boundingSphere[2], ext.boundingSphere[3]};
+    outMesh.lods             = lodsSpan;
+    outMesh.meshlets         = meshletsSpan;
+    outMesh.meshletVertices  = std::span<const u32>(reinterpret_cast<const u32*>(meshletVertPtr), ext.meshletVertexCount);
+    outMesh.meshletTriangles = std::span<const u8>(meshletTriPtr, ext.meshletTriangleByteCount);
     return true;
 }
 

@@ -130,7 +130,7 @@ VulkanSwapchain::~VulkanSwapchain() {
 }
 
 bool VulkanSwapchain::CreateSurface(const NativeWindowHandle& handle) noexcept {
-#if defined(VK_USE_PLATFORM_WIN32_KHR)
+#if defined(VK_USE_PLATFORM_WIN32_KHR) && !defined(IXION_VULKAN_HEADLESS)
     if (handle.backend != WsiBackend::Win32 || handle.primaryHandle == nullptr) {
         IX_LOG_ERROR("Vulkan", "CreateSurface expected valid Win32 NativeWindowHandle.");
         return false;
@@ -151,7 +151,7 @@ bool VulkanSwapchain::CreateSurface(const NativeWindowHandle& handle) noexcept {
     return true;
 #else
     (void)handle;
-    IX_LOG_ERROR("Vulkan", "Surface creation for this WSI backend is scheduled for Phase 2 (Linux/Jetson).");
+    IX_LOG_WARN("Vulkan", "VulkanSwapchain::CreateSurface unavailable in headless or non-WSI build.");
     return false;
 #endif
 }

@@ -7,6 +7,8 @@ layout(location = 2) in vec2      fragUv;
 layout(location = 3) in vec4      fragTangent;
 layout(location = 4) in float     fragViewDepth;
 layout(location = 5) flat in uint fragMaterialId;
+layout(location = 6) flat in uint fragLodLevel;
+layout(location = 7) flat in uint fragMeshletId;
 
 // Set 0: Scene + Clustered Forward+ Light Grid (identical to M5-4)
 layout(set = 0, binding = 0, std140) uniform SceneUBO {
@@ -128,9 +130,11 @@ const uint FLAG_ALPHA_MASK             = 1u << 5u;
 const uint FLAG_DEBUG_LAMBERT          = 1u << 6u;
 const uint FLAG_HAS_OCCLUSION          = 1u << 7u;
 
-const uint LIGHT_TYPE_SPOT    = 2u;
-const uint DEBUG_MODE_LAMBERT = 1u;
-const uint DEBUG_MODE_HEATMAP = 2u;
+const uint LIGHT_TYPE_SPOT       = 2u;
+const uint DEBUG_MODE_LAMBERT    = 1u;
+const uint DEBUG_MODE_HEATMAP    = 2u;
+const uint DEBUG_MODE_MESHLET_ID = 4u;
+const uint DEBUG_MODE_LOD_LEVEL  = 5u;
 
 float DistributionGGX(float NdotH, float roughness) {
     float a     = roughness * roughness;
@@ -248,6 +252,25 @@ vec3 CascadeDebugColor(uint c) {
     return vec3(0.95, 0.15, 0.15);              // Red
 }
 
+vec3 MeshletDebugColor(uint id) {
+    uint h = (id + 1u) * 747796405u + 2891336453u;
+    h      = ((h >> ((h >> 28u) + 4u)) ^ h) * 277803737u;
+    h      = (h >> 22u) ^ h;
+    float hue = float(h & 0xFFFFu) / 65535.0;
+    float sat = 0.65 + 0.30 * (float((h >> 16u) & 0xFFu) / 255.0);
+    float val = 0.72 + 0.23 * (float((h >> 24u) & 0xFFu) / 255.0);
+    vec3  k   = vec3(1.0, 2.0 / 3.0, 1.0 / 3.0);
+    vec3  p   = abs(fract(vec3(hue) + k) * 6.0 - 3.0);
+    return val * mix(vec3(1.0), clamp(p - 1.0, 0.0, 1.0), sat);
+}
+
+vec3 LodDebugColor(uint lod) {
+    if (lod == 0u) return vec3(0.15, 0.85, 0.25); // Green
+    if (lod == 1u) return vec3(0.95, 0.85, 0.15); // Yellow
+    if (lod == 2u) return vec3(0.95, 0.45, 0.10); // Orange
+    return vec3(0.90, 0.15, 0.15);                // Red
+}
+
 void main() {
     GpuBindlessMaterialData mat = uMaterials.materials[fragMaterialId];
     uint flags                  = mat.flags;
@@ -311,6 +334,17 @@ void main() {
     vec3 sunDir      = (length(uScene.sunDirection.xyz) > 1e-4)
                            ? normalize(uScene.sunDirection.xyz)
                            : vec3(0.0, 1.0, 0.0);
+
+    if (uCluster.debugMode == DEBUG_MODE_MESHLET_ID || uCluster.debugMode == DEBUG_MODE_LOD_LEVEL) {
+        float ndotl    = max(dot(N, sunDir), 0.0);
+        float shade    = 0.35 + 0.65 * ndotl;
+        vec3  dbgColor = (uCluster.debugMode == DEBUG_MODE_MESHLET_ID)
+                             ? MeshletDebugColor(fragMeshletId)
+                             : LodDebugColor(fragLodLevel);
+        outColor = vec4(dbgColor * shade, baseColor.a);
+        return;
+    }
+
     vec3 sunRadiance = uScene.sunColor.rgb * uScene.sunDirection.w;
 
     uint  shadowCascadeIdx = 0u;

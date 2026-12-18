@@ -4,7 +4,34 @@
 #include "../HandlePool.h"
 
 #include <vulkan/vulkan.h>
+#if defined(_MSC_VER)
+    #pragma warning(push, 0)
+#elif defined(__GNUC__) && !defined(__clang__)
+    #pragma GCC diagnostic push
+    #pragma GCC diagnostic ignored "-Wall"
+    #pragma GCC diagnostic ignored "-Wextra"
+    #pragma GCC diagnostic ignored "-Wunused-parameter"
+    #pragma GCC diagnostic ignored "-Wunused-variable"
+    #pragma GCC diagnostic ignored "-Wmissing-field-initializers"
+    #pragma GCC diagnostic ignored "-Wtype-limits"
+    #pragma GCC diagnostic ignored "-Wparentheses"
+    #pragma GCC diagnostic ignored "-Wimplicit-fallthrough"
+    #pragma GCC diagnostic ignored "-Wnull-dereference"
+#elif defined(__clang__)
+    #pragma clang diagnostic push
+    #pragma clang diagnostic ignored "-Wall"
+    #pragma clang diagnostic ignored "-Wextra"
+    #pragma clang diagnostic ignored "-Wunused-parameter"
+    #pragma clang diagnostic ignored "-Wmissing-field-initializers"
+#endif
 #include <vk_mem_alloc.h>
+#if defined(_MSC_VER)
+    #pragma warning(pop)
+#elif defined(__GNUC__) && !defined(__clang__)
+    #pragma GCC diagnostic pop
+#elif defined(__clang__)
+    #pragma clang diagnostic pop
+#endif
 
 #include <array>
 #include <string>
@@ -78,6 +105,7 @@ struct VulkanShaderEntry {
 
 struct VulkanPipelineEntry {
     RhiPipelineBindPoint                                                    bindPoint      = RhiPipelineBindPoint::Graphics;
+    bool                                                                    isMeshPipeline = false;
     VkPipeline                                                              pipeline       = VK_NULL_HANDLE;
     VkPipelineLayout                                                        pipelineLayout = VK_NULL_HANDLE;
     VkRenderPass                                                            renderPass     = VK_NULL_HANDLE; // Non-owning reference to cached render pass
@@ -162,6 +190,10 @@ public:
                                            u32 arrayLayer,
                                            const void* data,
                                            usize sizeBytes) noexcept override;
+    bool              ReadbackTextureData(RhiTextureHandle handle,
+                                          void* outData,
+                                          usize sizeBytes,
+                                          RhiTextureLayout currentLayout) noexcept override;
 
     RhiSamplerHandle             CreateSampler(const RhiSamplerDesc& desc) noexcept override;
     void                         DestroySampler(RhiSamplerHandle handle) noexcept override;
@@ -178,6 +210,7 @@ public:
 
     RhiPipelineHandle CreateGraphicsPipeline(const RhiGraphicsPipelineDesc& desc) noexcept override;
     RhiPipelineHandle CreateComputePipeline(const RhiComputePipelineDesc& desc) noexcept override;
+    RhiPipelineHandle CreateMeshPipeline(const RhiMeshPipelineDesc& desc) noexcept override;
     void              DestroyPipeline(RhiPipelineHandle handle) noexcept override;
 
     RhiQueryPoolHandle CreateTimestampQueryPool(const RhiQueryPoolDesc& desc) noexcept override;
@@ -203,6 +236,9 @@ public:
 
     PFN_vkCmdBeginDebugUtilsLabelEXT GetCmdBeginDebugUtilsLabelFn() const noexcept { return m_vkCmdBeginDebugUtilsLabelEXT; }
     PFN_vkCmdEndDebugUtilsLabelEXT   GetCmdEndDebugUtilsLabelFn() const noexcept { return m_vkCmdEndDebugUtilsLabelEXT; }
+#if defined(VK_EXT_MESH_SHADER_EXTENSION_NAME)
+    PFN_vkCmdDrawMeshTasksEXT        GetCmdDrawMeshTasksFn() const noexcept { return m_vkCmdDrawMeshTasksEXT; }
+#endif
 
     const VulkanBufferEntry*              GetBufferEntry(RhiBufferHandle handle) const noexcept { return m_buffers.Get(handle); }
     const VulkanTextureEntry*             GetTextureEntry(RhiTextureHandle handle) const noexcept { return m_textures.Get(handle); }
@@ -261,6 +297,8 @@ private:
     VkDescriptorPool         m_bindlessDescriptorPool    = VK_NULL_HANDLE;
     u32                      m_graphicsQueueFamily       = UINT32_MAX;
     u32                      m_physicalApiVersion        = 0;
+    VkPhysicalDeviceType     m_physicalDeviceType        = VK_PHYSICAL_DEVICE_TYPE_OTHER;
+    bool                     m_supportsSwapchain         = false;
     bool                     m_validationEnabled         = false;
     bool                     m_debugUtilsEnabled         = false;
     bool                     m_supportsSamplerAnisotropy = false;
@@ -268,6 +306,9 @@ private:
     f32                      m_maxSamplerAnisotropy      = 0.0f;
     PFN_vkCmdBeginDebugUtilsLabelEXT m_vkCmdBeginDebugUtilsLabelEXT = nullptr;
     PFN_vkCmdEndDebugUtilsLabelEXT   m_vkCmdEndDebugUtilsLabelEXT   = nullptr;
+#if defined(VK_EXT_MESH_SHADER_EXTENSION_NAME)
+    PFN_vkCmdDrawMeshTasksEXT        m_vkCmdDrawMeshTasksEXT        = nullptr;
+#endif
     GpuCapabilities          m_gpuCaps{};
     usize                    m_allocatedGpuBytes         = 0;
 

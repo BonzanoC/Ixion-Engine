@@ -1,0 +1,17 @@
+FROM debian:bookworm-slim
+
+ENV DEBIAN_FRONTEND=noninteractive
+
+RUN dpkg --add-architecture arm64 \
+    && apt-get update \
+    && apt-get install -y --no-install-recommends \
+        gcc-aarch64-linux-gnu \
+        g++-aarch64-linux-gnu \
+        cmake \
+        ninja-build \
+        pkg-config \
+        file \
+        libvulkan-dev:arm64 \
+    && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /work

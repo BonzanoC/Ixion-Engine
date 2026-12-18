@@ -1,6 +1,8 @@
 # Directorios de compilacion (CMake / MSBuild / Cross-compile)
 build/
 build-*/
+build-arm64/
+build-arm64-vulkan/
 out/
 CMakeFiles/
 CMakeCache.txt

@@ -7,6 +7,8 @@
 
 #include <array>
 #include <cstdio>
+#include <cstring>
+#include <filesystem>
 #include <fstream>
 #include <limits>
 #include <string>
@@ -1836,6 +1838,157 @@ void TestCompressedTexturesAndMultiMipUploadVulkan(IRhiDevice& device) {
     IX_TEST_CHECK(stats.allocatedGpuBytes == 0U);
 }
 
+void TestMeshShaderPipelineVulkan(IRhiDevice& device) {
+    const GpuCapabilities gpu = device.GetGpuCapabilities();
+    if (!gpu.supportsMeshShaders) {
+        IX_LOG_INFO("Tests", "TestMeshShaderPipelineVulkan: GPU does not support VK_EXT_mesh_shader; validating clean rejection.");
+        RhiMeshPipelineDesc emptyDesc{};
+        IX_TEST_CHECK(!device.CreateMeshPipeline(emptyDesc).IsValid());
+        return;
+    }
+
+    const std::filesystem::path renderShaderDir =
+        std::filesystem::path(IXION_TEST_SHADER_DIR).parent_path().parent_path() / "Engine" / "Render" / "Shaders";
+
+    std::vector<u32> taskSpirv{};
+    std::vector<u32> meshSpirv{};
+    std::vector<u32> depthMeshSpirv{};
+    std::vector<u32> vertSpirv{};
+    IX_TEST_CHECK(LoadSpirvFile((renderShaderDir / "meshlet_opportunistic.task.spv").string(), taskSpirv));
+    IX_TEST_CHECK(LoadSpirvFile((renderShaderDir / "meshlet_opportunistic.mesh.spv").string(), meshSpirv));
+    IX_TEST_CHECK(LoadSpirvFile((renderShaderDir / "meshlet_depth.mesh.spv").string(), depthMeshSpirv));
+    IX_TEST_CHECK(LoadSpirvFile(std::string(IXION_TEST_SHADER_DIR) + "/rhi_test.vert.spv", vertSpirv));
+    if (taskSpirv.empty() || meshSpirv.empty() || depthMeshSpirv.empty() || vertSpirv.empty()) {
+        return;
+    }
+
+    const RhiShaderHandle ts  = device.CreateShader(RhiShaderDesc{RhiShaderStage::Task, taskSpirv, "main", "VkTestTask"});
+    const RhiShaderHandle ms  = device.CreateShader(RhiShaderDesc{RhiShaderStage::Mesh, meshSpirv, "main", "VkTestMesh"});
+    const RhiShaderHandle dms = device.CreateShader(RhiShaderDesc{RhiShaderStage::Mesh, depthMeshSpirv, "main", "VkTestDepthMesh"});
+    const RhiShaderHandle vs  = device.CreateShader(RhiShaderDesc{RhiShaderStage::Vertex, vertSpirv, "main", "VkTestVert"});
+    IX_TEST_CHECK(ts.IsValid() && ms.IsValid() && dms.IsValid() && vs.IsValid());
+
+    RhiDescriptorSetLayoutDesc set0Desc{};
+    set0Desc.bindingCount = 10U;
+    set0Desc.bindings[0]  = RhiDescriptorBinding{
+        0U, RhiDescriptorType::UniformBuffer, 1U,
+        RhiShaderStageFlags::Task | RhiShaderStageFlags::Mesh | RhiShaderStageFlags::Fragment
+    };
+    set0Desc.bindings[1]  = RhiDescriptorBinding{1U, RhiDescriptorType::UniformBuffer, 1U, RhiShaderStageFlags::Fragment};
+    set0Desc.bindings[2]  = RhiDescriptorBinding{2U, RhiDescriptorType::StorageBuffer, 1U, RhiShaderStageFlags::Fragment};
+    set0Desc.bindings[3]  = RhiDescriptorBinding{3U, RhiDescriptorType::StorageBuffer, 1U, RhiShaderStageFlags::Fragment};
+    set0Desc.bindings[4]  = RhiDescriptorBinding{4U, RhiDescriptorType::StorageBuffer, 1U, RhiShaderStageFlags::Fragment};
+    set0Desc.bindings[5]  = RhiDescriptorBinding{
+        5U, RhiDescriptorType::StorageBuffer, 1U, RhiShaderStageFlags::Task | RhiShaderStageFlags::Mesh
+    };
+    set0Desc.bindings[6]  = RhiDescriptorBinding{6U, RhiDescriptorType::StorageBuffer, 1U, RhiShaderStageFlags::Mesh};
+    set0Desc.bindings[7]  = RhiDescriptorBinding{
+        7U, RhiDescriptorType::StorageBuffer, 1U, RhiShaderStageFlags::Task | RhiShaderStageFlags::Mesh
+    };
+    set0Desc.bindings[8]  = RhiDescriptorBinding{8U, RhiDescriptorType::StorageBuffer, 1U, RhiShaderStageFlags::Mesh};
+    set0Desc.bindings[9]  = RhiDescriptorBinding{9U, RhiDescriptorType::StorageBuffer, 1U, RhiShaderStageFlags::Mesh};
+    const RhiDescriptorSetLayoutHandle set0Layout = device.CreateDescriptorSetLayout(set0Desc);
+    IX_TEST_CHECK(set0Layout.IsValid());
+
+    const std::array<RhiDescriptorSetLayoutHandle, 1> layouts{set0Layout};
+    const std::array<RhiPushConstantRange, 1> pushRanges{{
+        {RhiShaderStageFlags::Task | RhiShaderStageFlags::Mesh, 0U, 16U}
+    }};
+
+    // 1. Valid depth-only mesh pipeline (task + meshlet_depth.mesh)
+    RhiMeshPipelineDesc depthPipeDesc{};
+    depthPipeDesc.taskShader           = ts;
+    depthPipeDesc.meshShader           = dms;
+    depthPipeDesc.descriptorSetLayouts = layouts;
+    depthPipeDesc.pushConstantRanges   = pushRanges;
+    depthPipeDesc.cullMode             = RhiCullMode::Back;
+    depthPipeDesc.frontFace            = RhiFrontFace::CounterClockwise;
+    depthPipeDesc.colorFormat          = RhiFormat::Unknown;
+    depthPipeDesc.depthFormat          = RhiFormat::D32_FLOAT;
+    depthPipeDesc.depthTestEnable      = true;
+    depthPipeDesc.depthWriteEnable     = true;
+    depthPipeDesc.depthCompareOp       = RhiCompareOp::Less;
+    depthPipeDesc.debugName            = "VkTestDepthMeshPipeline";
+    const RhiPipelineHandle depthPipe  = device.CreateMeshPipeline(depthPipeDesc);
+    IX_TEST_CHECK(depthPipe.IsValid());
+
+    // 2. Clean rejections for mismatched shader stages
+    {
+        RhiMeshPipelineDesc bad = depthPipeDesc;
+        bad.meshShader          = vs; // Vertex instead of Mesh
+        IX_TEST_CHECK(!device.CreateMeshPipeline(bad).IsValid());
+
+        bad            = depthPipeDesc;
+        bad.taskShader = vs; // Vertex instead of Task
+        IX_TEST_CHECK(!device.CreateMeshPipeline(bad).IsValid());
+
+        bad            = depthPipeDesc;
+        bad.meshShader = {};
+        IX_TEST_CHECK(!device.CreateMeshPipeline(bad).IsValid());
+    }
+
+    device.WaitIdle();
+    device.DestroyPipeline(depthPipe);
+    device.DestroyDescriptorSetLayout(set0Layout);
+    device.DestroyShader(vs);
+    device.DestroyShader(dms);
+    device.DestroyShader(ms);
+    device.DestroyShader(ts);
+
+    const RhiResourceStats stats = device.GetResourceStats();
+    IX_TEST_CHECK(!stats.HasLeaks());
+    IX_TEST_CHECK(stats.allocatedGpuBytes == 0U);
+}
+
+void TestTextureReadbackVulkan(IRhiDevice& device) {
+    constexpr u32 kW = 16U;
+    constexpr u32 kH = 16U;
+    constexpr usize kBytes = static_cast<usize>(kW) * static_cast<usize>(kH) * 4U;
+
+    std::vector<u8> srcPixels(kBytes, 0U);
+    for (u32 y = 0U; y < kH; ++y) {
+        for (u32 x = 0U; x < kW; ++x) {
+            const usize i = (static_cast<usize>(y) * kW + x) * 4U;
+            srcPixels[i + 0U] = static_cast<u8>((x * 13U + y * 5U + 17U) & 0xFFU);
+            srcPixels[i + 1U] = static_cast<u8>((y * 17U + 3U) & 0xFFU);
+            srcPixels[i + 2U] = static_cast<u8>(((x ^ y) * 11U + 29U) & 0xFFU);
+            srcPixels[i + 3U] = 255U;
+        }
+    }
+
+    const RhiTextureHandle tex = device.CreateTexture(RhiTextureDesc{
+        kW, kH, 1U, RhiFormat::RGBA8_UNORM,
+        RhiTextureUsage::Sampled | RhiTextureUsage::TransferDst | RhiTextureUsage::TransferSrc,
+        "VkReadbackPatternTex"
+    });
+    const RhiTextureHandle noTransferSrcTex = device.CreateTexture(RhiTextureDesc{
+        kW, kH, 1U, RhiFormat::RGBA8_UNORM,
+        RhiTextureUsage::Sampled | RhiTextureUsage::TransferDst,
+        "VkReadbackNoSrcTex"
+    });
+    IX_TEST_CHECK(tex.IsValid() && noTransferSrcTex.IsValid());
+
+    IX_TEST_CHECK(device.UploadTextureData(tex, srcPixels.data(), srcPixels.size(), kW, kH, RhiFormat::RGBA8_UNORM));
+    IX_TEST_CHECK(device.UploadTextureData(noTransferSrcTex, srcPixels.data(), srcPixels.size(), kW, kH, RhiFormat::RGBA8_UNORM));
+
+    std::vector<u8> readbackPixels(kBytes, 0U);
+    IX_TEST_CHECK(device.ReadbackTextureData(tex, readbackPixels.data(), readbackPixels.size(), RhiTextureLayout::ShaderReadOnly));
+    IX_TEST_CHECK(std::memcmp(srcPixels.data(), readbackPixels.data(), kBytes) == 0);
+
+    // Negative rejections
+    IX_TEST_CHECK(!device.ReadbackTextureData(noTransferSrcTex, readbackPixels.data(), readbackPixels.size(), RhiTextureLayout::ShaderReadOnly));
+    IX_TEST_CHECK(!device.ReadbackTextureData(tex, readbackPixels.data(), kBytes - 4U, RhiTextureLayout::ShaderReadOnly));
+    IX_TEST_CHECK(!device.ReadbackTextureData(tex, nullptr, kBytes, RhiTextureLayout::ShaderReadOnly));
+
+    device.WaitIdle();
+    device.DestroyTexture(noTransferSrcTex);
+    device.DestroyTexture(tex);
+
+    const RhiResourceStats stats = device.GetResourceStats();
+    IX_TEST_CHECK(!stats.HasLeaks());
+    IX_TEST_CHECK(stats.allocatedGpuBytes == 0U);
+}
+
 } // namespace
 
 int main() {
@@ -1870,6 +2023,8 @@ int main() {
         TestRenderGraphEndToEndVulkan(*device);
         TestAlphaBlendWireframeAndDebugLabelsVulkan(*device);
         TestCompressedTexturesAndMultiMipUploadVulkan(*device);
+        TestMeshShaderPipelineVulkan(*device);
+        TestTextureReadbackVulkan(*device);
     }
 
     if (g_failedChecks == 0) {

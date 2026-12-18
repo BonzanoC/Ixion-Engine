@@ -4,7 +4,7 @@ set(IXION_RHI_SOURCES
 )
 
 set(IXION_RHI_USE_VULKAN OFF)
-if (IXION_ENABLE_VULKAN AND NOT IXION_HEADLESS_ONLY)
+if (IXION_USE_VULKAN)
     find_package(Vulkan REQUIRED)
     list(APPEND IXION_RHI_SOURCES
         src/Vulkan/VulkanMemory.cpp
@@ -30,7 +30,9 @@ target_link_libraries(IxionRHI
 if (IXION_RHI_USE_VULKAN)
     target_link_libraries(IxionRHI PRIVATE Vulkan::Vulkan Ixion::VMA)
     target_compile_definitions(IxionRHI PRIVATE IXION_HAS_VULKAN=1)
-    if (WIN32)
+    if (IXION_HEADLESS_ONLY)
+        target_compile_definitions(IxionRHI PRIVATE IXION_VULKAN_HEADLESS=1)
+    elseif (WIN32)
         target_compile_definitions(IxionRHI PRIVATE
             VK_USE_PLATFORM_WIN32_KHR
             WIN32_LEAN_AND_MEAN

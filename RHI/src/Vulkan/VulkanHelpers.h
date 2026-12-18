@@ -90,6 +90,13 @@ constexpr VkShaderStageFlagBits ToVkShaderStage(RhiShaderStage stage) noexcept {
         case RhiShaderStage::Vertex:   return VK_SHADER_STAGE_VERTEX_BIT;
         case RhiShaderStage::Fragment: return VK_SHADER_STAGE_FRAGMENT_BIT;
         case RhiShaderStage::Compute:  return VK_SHADER_STAGE_COMPUTE_BIT;
+#if defined(VK_EXT_MESH_SHADER_EXTENSION_NAME)
+        case RhiShaderStage::Task:     return VK_SHADER_STAGE_TASK_BIT_EXT;
+        case RhiShaderStage::Mesh:     return VK_SHADER_STAGE_MESH_BIT_EXT;
+#else
+        case RhiShaderStage::Task:
+        case RhiShaderStage::Mesh:     return VK_SHADER_STAGE_VERTEX_BIT;
+#endif
     }
     return VK_SHADER_STAGE_VERTEX_BIT;
 }
@@ -148,6 +155,10 @@ constexpr VkShaderStageFlags ToVkShaderStageFlags(RhiShaderStageFlags flags) noe
     if (HasFlag(flags, RhiShaderStageFlags::Vertex))   vkFlags |= VK_SHADER_STAGE_VERTEX_BIT;
     if (HasFlag(flags, RhiShaderStageFlags::Fragment)) vkFlags |= VK_SHADER_STAGE_FRAGMENT_BIT;
     if (HasFlag(flags, RhiShaderStageFlags::Compute))  vkFlags |= VK_SHADER_STAGE_COMPUTE_BIT;
+#if defined(VK_EXT_MESH_SHADER_EXTENSION_NAME)
+    if (HasFlag(flags, RhiShaderStageFlags::Task))     vkFlags |= VK_SHADER_STAGE_TASK_BIT_EXT;
+    if (HasFlag(flags, RhiShaderStageFlags::Mesh))     vkFlags |= VK_SHADER_STAGE_MESH_BIT_EXT;
+#endif
     return vkFlags;
 }
 
@@ -240,6 +251,10 @@ constexpr VkPipelineStageFlags ToVkPipelineStageFlags(RhiPipelineStageFlags stag
     if (HasFlag(stages, RhiPipelineStageFlags::Host))                  vkStages |= VK_PIPELINE_STAGE_HOST_BIT;
     if (HasFlag(stages, RhiPipelineStageFlags::AllGraphics))           vkStages |= VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT;
     if (HasFlag(stages, RhiPipelineStageFlags::AllCommands))           vkStages |= VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
+#if defined(VK_EXT_MESH_SHADER_EXTENSION_NAME)
+    if (HasFlag(stages, RhiPipelineStageFlags::TaskShader))            vkStages |= VK_PIPELINE_STAGE_TASK_SHADER_BIT_EXT;
+    if (HasFlag(stages, RhiPipelineStageFlags::MeshShader))            vkStages |= VK_PIPELINE_STAGE_MESH_SHADER_BIT_EXT;
+#endif
     return vkStages;
 }
 
@@ -262,6 +277,10 @@ constexpr VkPipelineStageFlagBits ToVkSinglePipelineStage(RhiPipelineStageFlags 
         case RhiPipelineStageFlags::BottomOfPipe:          return VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT;
         case RhiPipelineStageFlags::AllGraphics:           return VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT;
         case RhiPipelineStageFlags::AllCommands:           return VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
+#if defined(VK_EXT_MESH_SHADER_EXTENSION_NAME)
+        case RhiPipelineStageFlags::TaskShader:            return VK_PIPELINE_STAGE_TASK_SHADER_BIT_EXT;
+        case RhiPipelineStageFlags::MeshShader:            return VK_PIPELINE_STAGE_MESH_SHADER_BIT_EXT;
+#endif
         case RhiPipelineStageFlags::Host:
         case RhiPipelineStageFlags::None:
         default:

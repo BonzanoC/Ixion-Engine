@@ -17,12 +17,16 @@ namespace {
 
 void PrintUsage() {
     std::printf(
-        "IxionAssetBaker — Offline Asset Baker (BC7 / ASTC / ORM / Mipmaps / .pak)\n"
+        "IxionAssetBaker — Offline Asset Baker (BC7 / ASTC / ORM / Mipmaps / Meshlets / .pak)\n"
         "Usage:\n"
         "  IxionAssetBaker --input=<.gltf|.glb|.png|.jpg> --output=<out.pak>\n"
         "                  [--target=desktop-x64|embedded-arm64|quest2|raw]\n"
         "                  [--astc-block=4x4|6x6|8x8] [--max-dim=<N>] [--quality=fast|medium]\n"
+        "                  [--no-meshlets] [--max-lods=1..4]\n"
         "                  [--embed-scene=<scene.ixscene>] [--embed-project=<project.ixproj>]\n"
+        "  IxionAssetBaker --builtin-sphere --output=<out.pak>\n"
+        "                  [--target=desktop-x64|embedded-arm64|quest2|raw]\n"
+        "                  [--astc-block=4x4|6x6|8x8] [--max-dim=<N>] [--quality=fast|medium]\n"
         "  IxionAssetBaker --inspect=<in.pak>\n");
 }
 
@@ -63,8 +67,11 @@ int main(int argc, char** argv) {
     BakeTargetProfile target      = BakeTargetProfile::DesktopX64_BC7;
     AstcBlockSize     astcBlock   = AstcBlockSize::Block6x6;
     bool              astcSet     = false;
-    u32               maxDim      = 2048U;
-    bool              fastQuality = true;
+    u32               maxDim               = 2048U;
+    bool              fastQuality          = true;
+    bool              buildMeshletsAndLods = true;
+    u32               maxLods              = kMaxMeshLodLevels;
+    bool              builtinSphere        = false;
 
     for (int i = 1; i < argc; ++i) {
         const char* arg = argv[i];
@@ -127,6 +134,21 @@ int main(int argc, char** argv) {
                 std::fprintf(stderr, "Error: unknown --quality='%s'\n", arg + 10);
                 return 1;
             }
+        } else if (std::strcmp(arg, "--builtin-sphere") == 0) {
+            builtinSphere = true;
+        } else if (std::strcmp(arg, "--no-meshlets") == 0) {
+            buildMeshletsAndLods = false;
+        } else if (std::strncmp(arg, "--max-lods=", 11) == 0) {
+            char* endPtr = nullptr;
+            const long long val = std::strtoll(arg + 11, &endPtr, 10);
+            if (endPtr != (arg + 11) && *endPtr == '\0' &&
+                val >= 1LL && val <= static_cast<long long>(kMaxMeshLodLevels)) {
+                maxLods = static_cast<u32>(val);
+            } else {
+                std::fprintf(stderr, "Error: invalid --max-lods='%s' (expected 1..%u)\n",
+                             arg + 11, kMaxMeshLodLevels);
+                return 1;
+            }
         } else {
             std::fprintf(stderr, "Error: unrecognized argument '%s'\n", arg);
             PrintUsage();
@@ -145,6 +167,43 @@ int main(int argc, char** argv) {
         return 0;
     }
 
+    if (builtinSphere) {
+        if (outputPath.empty()) {
+            std::fprintf(stderr, "Error: --output is required with --builtin-sphere.\n");
+            PrintUsage();
+            return 1;
+        }
+        SceneBakeOptions opts{};
+        opts.target                          = target;
+        opts.colorAstcBlock                  = astcSet ? astcBlock : AstcBlockSize::Block6x6;
+        opts.normalAstcBlock                 = AstcBlockSize::Block4x4;
+        opts.maxTextureDim                   = maxDim;
+        opts.packOrm                         = true;
+        opts.fastQuality                     = fastQuality;
+        opts.buildMeshletsAndLods            = buildMeshletsAndLods;
+        opts.meshOptimizeOptions.maxLodCount = maxLods;
+
+        SceneBakeStats stats{};
+        std::string    err{};
+        if (!BakeBuiltinValidationSceneToPak(outputPath, opts, &stats, &err)) {
+            std::fprintf(stderr, "Builtin sphere bake failed: %s\n", err.c_str());
+            return 1;
+        }
+
+        std::printf("Baked builtin-sphere -> '%s' | target=%s | meshes=%u (v2=%u, lods=%u, meshlets=%u) | textures=%u | raw=%zu B -> pak=%zu B | %.2f ms\n",
+                    outputPath.c_str(),
+                    ToString(opts.target),
+                    stats.bakedMeshes,
+                    stats.bakedMeshV2Count,
+                    stats.totalBakedLods,
+                    stats.totalBakedMeshlets,
+                    stats.bakedTextures,
+                    stats.sourceRawBytes,
+                    stats.bakedPakBytes,
+                    stats.elapsedMs);
+        return 0;
+    }
+
     if (inputPath.empty() || outputPath.empty()) {
         std::fprintf(stderr, "Error: --input and --output are required unless --inspect is specified.\n");
         PrintUsage();
@@ -157,12 +216,14 @@ int main(int argc, char** argv) {
 
     if (ext == ".gltf" || ext == ".glb") {
         SceneBakeOptions opts{};
-        opts.target          = target;
-        opts.colorAstcBlock  = astcSet ? astcBlock : AstcBlockSize::Block6x6;
-        opts.normalAstcBlock = AstcBlockSize::Block4x4;
-        opts.maxTextureDim   = maxDim;
-        opts.packOrm         = true;
-        opts.fastQuality     = fastQuality;
+        opts.target                          = target;
+        opts.colorAstcBlock                  = astcSet ? astcBlock : AstcBlockSize::Block6x6;
+        opts.normalAstcBlock                 = AstcBlockSize::Block4x4;
+        opts.maxTextureDim                   = maxDim;
+        opts.packOrm                         = true;
+        opts.fastQuality                     = fastQuality;
+        opts.buildMeshletsAndLods            = buildMeshletsAndLods;
+        opts.meshOptimizeOptions.maxLodCount = maxLods;
 
         if (!embedScenePath.empty() && !ReadTextFileAll(embedScenePath, opts.embeddedSceneText)) {
             std::fprintf(stderr, "Error: failed to read --embed-scene file '%s'\n", embedScenePath.c_str());
@@ -179,10 +240,13 @@ int main(int argc, char** argv) {
             return 1;
         }
 
-        std::printf("Baked glTF -> '%s' | target=%s | meshes=%u | textures=%u (ORM=%u) | raw=%zu B -> pak=%zu B | %.2f ms\n",
+        std::printf("Baked glTF -> '%s' | target=%s | meshes=%u (v2=%u, lods=%u, meshlets=%u) | textures=%u (ORM=%u) | raw=%zu B -> pak=%zu B | %.2f ms\n",
                     outputPath.c_str(),
                     ToString(opts.target),
                     stats.bakedMeshes,
+                    stats.bakedMeshV2Count,
+                    stats.totalBakedLods,
+                    stats.totalBakedMeshlets,
                     stats.bakedTextures,
                     stats.packedOrmTextures,
                     stats.sourceRawBytes,

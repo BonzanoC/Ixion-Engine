@@ -43,6 +43,10 @@ public:
                                                    u32 arrayLayer,
                                                    const void* data,
                                                    usize sizeBytes) noexcept = 0;
+    virtual bool              ReadbackTextureData(RhiTextureHandle handle,
+                                                  void* outData,
+                                                  usize sizeBytes,
+                                                  RhiTextureLayout currentLayout = RhiTextureLayout::ShaderReadOnly) noexcept = 0;
 
     virtual RhiSamplerHandle             CreateSampler(const RhiSamplerDesc& desc) noexcept = 0;
     virtual void                         DestroySampler(RhiSamplerHandle handle) noexcept = 0;
@@ -59,6 +63,7 @@ public:
 
     virtual RhiPipelineHandle CreateGraphicsPipeline(const RhiGraphicsPipelineDesc& desc) noexcept = 0;
     virtual RhiPipelineHandle CreateComputePipeline(const RhiComputePipelineDesc& desc) noexcept = 0;
+    virtual RhiPipelineHandle CreateMeshPipeline(const RhiMeshPipelineDesc& desc) noexcept = 0;
     virtual void              DestroyPipeline(RhiPipelineHandle handle) noexcept = 0;
 
     virtual RhiQueryPoolHandle CreateTimestampQueryPool(const RhiQueryPoolDesc& desc) noexcept = 0;

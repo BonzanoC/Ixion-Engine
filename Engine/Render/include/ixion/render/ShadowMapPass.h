@@ -43,6 +43,7 @@ struct ShadowDrawItem {
     RhiBufferHandle vertexBuffer{};
     RhiBufferHandle indexBuffer{};
     u32             indexCount    = 0U;
+    u32             firstIndex    = 0U;
     bool            useU16Indices = false;
     Mat4            model{1.0f};
     bool            doubleSided   = false;

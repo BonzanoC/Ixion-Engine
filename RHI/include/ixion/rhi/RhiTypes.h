@@ -99,14 +99,18 @@ constexpr bool HasFlag(RhiTextureUsage mask, RhiTextureUsage flag) noexcept {
 enum class RhiShaderStage : u8 {
     Vertex = 0,
     Fragment,
-    Compute
+    Compute,
+    Task,
+    Mesh
 };
 
 enum class RhiShaderStageFlags : u32 {
     None     = 0,
     Vertex   = 1U << 0,
     Fragment = 1U << 1,
-    Compute  = 1U << 2
+    Compute  = 1U << 2,
+    Task     = 1U << 3,
+    Mesh     = 1U << 4
 };
 
 constexpr RhiShaderStageFlags operator|(RhiShaderStageFlags a, RhiShaderStageFlags b) noexcept {
@@ -175,7 +179,9 @@ enum class RhiPipelineStageFlags : u32 {
     BottomOfPipe          = 1U << 10,
     Host                  = 1U << 11,
     AllGraphics           = 1U << 12,
-    AllCommands           = 1U << 13
+    AllCommands           = 1U << 13,
+    TaskShader            = 1U << 14,
+    MeshShader            = 1U << 15
 };
 
 constexpr RhiPipelineStageFlags operator|(RhiPipelineStageFlags a, RhiPipelineStageFlags b) noexcept {
@@ -497,6 +503,25 @@ struct RhiComputePipelineDesc {
     const char*                                   debugName = nullptr;
 };
 
+struct RhiMeshPipelineDesc {
+    RhiShaderHandle                               taskShader{};     // Optional
+    RhiShaderHandle                               meshShader{};     // Required
+    RhiShaderHandle                               fragmentShader{}; // Optional (empty for depth-only ZPrepass)
+    std::span<const RhiDescriptorSetLayoutHandle> descriptorSetLayouts{};
+    std::span<const RhiPushConstantRange>         pushConstantRanges{};
+    RhiCullMode                                   cullMode         = RhiCullMode::Back;
+    RhiFrontFace                                  frontFace        = RhiFrontFace::CounterClockwise;
+    RhiPolygonMode                                polygonMode      = RhiPolygonMode::Fill;
+    RhiBlendMode                                  blendMode        = RhiBlendMode::None;
+    RhiFormat                                     colorFormat      = RhiFormat::BGRA8_SRGB;
+    RhiFormat                                     depthFormat      = RhiFormat::Unknown;
+    bool                                          depthTestEnable  = false;
+    bool                                          depthWriteEnable = false;
+    RhiCompareOp                                  depthCompareOp   = RhiCompareOp::Less;
+    bool                                          depthBiasEnable  = false;
+    const char*                                   debugName        = nullptr;
+};
+
 struct RhiClearColor {
     f32 r = 0.08f;
     f32 g = 0.09f;
@@ -595,6 +620,7 @@ constexpr u32 kSpirvMagicNumber = 0x07230203U;
 const char* ToString(RhiBackend backend) noexcept;
 const char* ToString(RhiResult result) noexcept;
 const char* ToString(RhiFormat format) noexcept;
+const char* ToString(RhiShaderStage stage) noexcept;
 
 bool  IsCompressedFormat(RhiFormat format) noexcept;
 bool  IsBcCompressedFormat(RhiFormat format) noexcept;

@@ -52,6 +52,7 @@ public:
                      u32 firstIndex,
                      i32 vertexOffset,
                      u32 firstInstance) noexcept override;
+    void DrawMeshTasks(u32 groupCountX, u32 groupCountY, u32 groupCountZ) noexcept override;
 
     void SetDepthBias(f32 constantFactor, f32 clamp, f32 slopeFactor) noexcept override;
 

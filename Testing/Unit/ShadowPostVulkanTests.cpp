@@ -7,6 +7,8 @@
 #include "ixion/engine/Material.h"
 #include "ixion/engine/MeshComponent.h"
 #include "ixion/engine/MeshData.h"
+#include "ixion/engine/MeshOptimizer.h"
+#include "ixion/engine/MeshletData.h"
 #include "ixion/engine/Scene.h"
 #include "ixion/render/BindlessMaterialRegistry.h"
 #include "ixion/render/ClusteredLightSystem.h"
@@ -385,9 +387,7 @@ void TestForwardPlusRendererEndToEndVulkan(IRhiDevice& device) {
     }
 
     HardwareCapabilities hw{};
-    hw.gpu.probed         = true;
-    hw.gpu.supportsVulkan = true;
-    hw.gpu.isTbdr         = false;
+    hw.gpu = device.GetGpuCapabilities();
 
     ForwardPlusRendererConfig cfg{};
     cfg.width                      = 640U;
@@ -466,8 +466,22 @@ void TestForwardPlusRendererEndToEndVulkan(IRhiDevice& device) {
     const u32 planeId  = renderer.RegisterMesh(planeMesh);
     IX_TEST_CHECK(sphereId > 0U && planeId > 0U);
 
+    // Register a dense UV sphere explicitly via RegisterOptimizedMesh for M7-2 primary meshlet validation
+    const MeshData    denseSphereMesh = CreateUvSphereMesh(24U, 48U, 0.5f);
+    OptimizedMeshData denseOptSphere{};
+    std::string       optErr{};
+    IX_TEST_CHECK(BuildOptimizedMesh(denseSphereMesh, denseOptSphere, {}, &optErr));
+    const u32 denseSphereId = renderer.RegisterOptimizedMesh(denseOptSphere);
+    IX_TEST_CHECK(denseSphereId > 0U);
+    IX_TEST_CHECK(renderer.GetMeshLodCount(denseSphereId) >= 3U);
+    IX_TEST_CHECK(renderer.GetMeshTotalMeshletCount(denseSphereId) > 10U);
+
     const Entity floorEnt = scene.CreateEntity("Floor");
     reg.emplace<MeshComponent>(floorEnt, MeshComponent{planeId, 0U, planeMesh.localBounds, true});
+
+    const Entity denseEnt = scene.CreateEntity("DenseMeshletSphere");
+    reg.get<TransformComponent>(denseEnt).local.position = Vec3{0.0f, 1.0f, 2.0f};
+    reg.emplace<MeshComponent>(denseEnt, MeshComponent{denseSphereId, 0U, denseOptSphere.localBounds, true});
 
     for (u32 i = 0U; i < 4U; ++i) {
         MaterialData m{};
@@ -562,6 +576,149 @@ void TestForwardPlusRendererEndToEndVulkan(IRhiDevice& device) {
     }
     if (renderer.SupportsWireframe()) {
         renderOnce(0U, 480U, 270U, true, true, "WireframeLiveMat");
+    }
+
+    // M7-2 Vulkan GPU validation: primary meshlet path in PBR+ZPrepass, MeshletId (TBDR), and LodLevel (forcedLod=2)
+    auto renderMeshletMode = [&](u32 frameIdx,
+                                 ForwardPlusDebugMode dbgMode,
+                                 bool zPrepass,
+                                 i32 forcedLod,
+                                 const char* tag,
+                                 ForwardPlusFrameMetrics& outM) {
+        const RhiTextureDesc targetDesc{
+            renderer.GetWidth(), renderer.GetHeight(), 1U, RhiFormat::BGRA8_SRGB,
+            RhiTextureUsage::ColorAttachment | RhiTextureUsage::Sampled, "FprMeshletTarget"
+        };
+        const RhiTextureHandle target = device.CreateTexture(targetDesc);
+        IX_TEST_CHECK(target.IsValid());
+
+        ForwardPlusFrameConfig fc{};
+        fc.debugMode                = dbgMode;
+        fc.geometryPath             = GeometryPipelinePath::PrimaryVertex;
+        fc.enableDepthPrepass       = zPrepass;
+        fc.enableMeshletCulling     = true;
+        fc.enableLodSelection       = true;
+        fc.forcedLod                = forcedLod;
+        fc.shadows.enabled          = true;
+        fc.postProcess.bloomEnabled = true;
+
+        IRhiCommandList* cmd = device.BeginCommandList();
+        IX_TEST_CHECK(cmd != nullptr);
+        IX_TEST_CHECK(renderer.RenderToTexture(
+            *cmd, frameIdx, target, targetDesc,
+            RhiTextureLayout::Undefined, RhiTextureLayout::ShaderReadOnly,
+            scene, cam, fc));
+        IX_TEST_CHECK(cmd->End());
+        IX_TEST_CHECK(device.SubmitCommandList(cmd, nullptr, 0U));
+        device.WaitIdle();
+
+        IX_TEST_CHECK(renderer.CollectFrameMetrics(frameIdx, outM));
+        IX_TEST_CHECK(outM.totalMeshlets > 0U);
+        IX_TEST_CHECK(outM.visibleMeshlets > 0U);
+        IX_TEST_CHECK(outM.visibleMeshlets + outM.culledMeshlets == outM.totalMeshlets);
+        IX_LOG_INFO("Tests",
+                    "[ForwardPlusRenderer %s] meshlets=%u/%u (culled=%u draws=%u) lods=[%u/%u/%u/%u] gpu=%.4f ms",
+                    tag,
+                    outM.visibleMeshlets,
+                    outM.totalMeshlets,
+                    outM.culledMeshlets,
+                    outM.submittedMeshletDraws,
+                    outM.lodEntityCounts[0],
+                    outM.lodEntityCounts[1],
+                    outM.lodEntityCounts[2],
+                    outM.lodEntityCounts[3],
+                    outM.totalGpuTimeMs);
+
+        device.DestroyTexture(target);
+    };
+
+    ForwardPlusFrameMetrics mVkPbr{};
+    renderMeshletMode(1U, ForwardPlusDebugMode::Pbr, true, -1, "M7-2-PbrZPrepass", mVkPbr);
+    IX_TEST_CHECK(mVkPbr.culledMeshlets > 0U);
+
+    ForwardPlusFrameMetrics mVkMeshletId{};
+    renderMeshletMode(0U, ForwardPlusDebugMode::MeshletId, false, -1, "M7-2-MeshletIdTBDR", mVkMeshletId);
+    IX_TEST_CHECK(mVkMeshletId.submittedMeshletDraws == mVkMeshletId.visibleMeshlets);
+
+    ForwardPlusFrameMetrics mVkLodLevel{};
+    renderMeshletMode(1U, ForwardPlusDebugMode::LodLevel, true, 2, "M7-2-LodLevelForced2", mVkLodLevel);
+    IX_TEST_CHECK(mVkLodLevel.lodEntityCounts[2] >= 1U);
+
+    // M7-3 Vulkan GPU validation: opportunistic VK_EXT_mesh_shader path
+    if (device.GetGpuCapabilities().supportsMeshShaders) {
+        IX_TEST_CHECK(renderer.SupportsMeshShaderPath());
+
+        auto renderOpportunisticMesh = [&](u32 frameIdx,
+                                           ForwardPlusDebugMode dbgMode,
+                                           bool zPrepass,
+                                           i32 forcedLod,
+                                           bool wireframeMode,
+                                           const char* tag,
+                                           ForwardPlusFrameMetrics& outM) {
+            const RhiTextureDesc targetDesc{
+                renderer.GetWidth(), renderer.GetHeight(), 1U, RhiFormat::BGRA8_SRGB,
+                RhiTextureUsage::ColorAttachment | RhiTextureUsage::Sampled, "FprMeshShaderTarget"
+            };
+            const RhiTextureHandle target = device.CreateTexture(targetDesc);
+            IX_TEST_CHECK(target.IsValid());
+
+            ForwardPlusFrameConfig fc{};
+            fc.debugMode                = dbgMode;
+            fc.geometryPath             = GeometryPipelinePath::OpportunisticMeshShader;
+            fc.enableDepthPrepass       = zPrepass;
+            fc.enableMeshletCulling     = true;
+            fc.enableLodSelection       = true;
+            fc.forcedLod                = forcedLod;
+            fc.wireframe                = wireframeMode;
+            fc.shadows.enabled          = true;
+            fc.postProcess.bloomEnabled = true;
+
+            IRhiCommandList* cmd = device.BeginCommandList();
+            IX_TEST_CHECK(cmd != nullptr);
+            IX_TEST_CHECK(renderer.RenderToTexture(
+                *cmd, frameIdx, target, targetDesc,
+                RhiTextureLayout::Undefined, RhiTextureLayout::ShaderReadOnly,
+                scene, cam, fc));
+            IX_TEST_CHECK(cmd->End());
+            IX_TEST_CHECK(device.SubmitCommandList(cmd, nullptr, 0U));
+            device.WaitIdle();
+
+            IX_TEST_CHECK(renderer.CollectFrameMetrics(frameIdx, outM));
+            IX_TEST_CHECK(outM.meshShaderPathActive);
+            IX_TEST_CHECK(outM.submittedMeshTaskDispatches > 0U);
+            IX_TEST_CHECK(outM.totalMeshlets > 0U);
+            IX_LOG_INFO("Tests",
+                        "[ForwardPlusRenderer %s] meshShader=ON taskDispatches=%u meshlets=%u lods=[%u/%u/%u/%u] gpu=%.4f ms",
+                        tag,
+                        outM.submittedMeshTaskDispatches,
+                        outM.totalMeshlets,
+                        outM.lodEntityCounts[0],
+                        outM.lodEntityCounts[1],
+                        outM.lodEntityCounts[2],
+                        outM.lodEntityCounts[3],
+                        outM.totalGpuTimeMs);
+
+            device.DestroyTexture(target);
+        };
+
+        ForwardPlusFrameMetrics mMsPbrZPre{};
+        renderOpportunisticMesh(0U, ForwardPlusDebugMode::Pbr, true, -1, false, "M7-3-MeshShader-PbrZPrepass", mMsPbrZPre);
+
+        ForwardPlusFrameMetrics mMsPbrTbdr{};
+        renderOpportunisticMesh(1U, ForwardPlusDebugMode::Pbr, false, -1, false, "M7-3-MeshShader-PbrTBDR", mMsPbrTbdr);
+
+        ForwardPlusFrameMetrics mMsMeshletId{};
+        renderOpportunisticMesh(0U, ForwardPlusDebugMode::MeshletId, true, 2, false, "M7-3-MeshShader-MeshletIdLod2", mMsMeshletId);
+        IX_TEST_CHECK(mMsMeshletId.lodEntityCounts[2] >= 1U);
+
+        ForwardPlusFrameMetrics mMsLodLevel{};
+        renderOpportunisticMesh(1U, ForwardPlusDebugMode::LodLevel, true, 2, false, "M7-3-MeshShader-LodLevelLod2", mMsLodLevel);
+        IX_TEST_CHECK(mMsLodLevel.lodEntityCounts[2] >= 1U);
+
+        if (renderer.SupportsWireframe()) {
+            ForwardPlusFrameMetrics mMsWire{};
+            renderOpportunisticMesh(0U, ForwardPlusDebugMode::Pbr, true, -1, true, "M7-3-MeshShader-Wireframe", mMsWire);
+        }
     }
 
     renderer.Shutdown();

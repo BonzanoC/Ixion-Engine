@@ -53,3 +53,7 @@ Third-Party Components (vendored in third_party/):
 - ARM astc-encoder / astcenc (vendored in third_party/astcenc/ — offline Tools/AssetBaker only, excluded from Runtime)
   License: Apache License 2.0
   Source: https://github.com/ARM-software/astc-encoder
+
+- meshoptimizer (v1.3, vendored in third_party/meshoptimizer/ — offline Tools/AssetBaker, Editor & tests; stripped from Runtime via --gc-sections)
+  License: MIT License
+  Source: https://github.com/zeux/meshoptimizer

@@ -60,6 +60,12 @@ add_executable(IxionMaterialTests
 target_link_libraries(IxionMaterialTests PRIVATE Ixion::Engine IxionBuildOptions)
 add_test(NAME IxionMaterialTests COMMAND IxionMaterialTests)
 
+add_executable(IxionMeshletTests
+    Unit/MeshletTests.cpp
+)
+target_link_libraries(IxionMeshletTests PRIVATE Ixion::Engine IxionBuildOptions)
+add_test(NAME IxionMeshletTests COMMAND IxionMeshletTests)
+
 add_executable(IxionPlatformSandbox
     Manual/PlatformSandbox.cpp
 )
@@ -146,14 +152,15 @@ target_link_libraries(IxionRhiVulkanSandbox PRIVATE
     IxionBuildOptions
 )
 
-if (IXION_ENABLE_VULKAN AND NOT IXION_HEADLESS_ONLY)
+if (IXION_USE_VULKAN)
     find_program(IXION_GLSLC_EXECUTABLE glslc HINTS "$ENV{VULKAN_SDK}/Bin")
-    if (NOT IXION_GLSLC_EXECUTABLE)
+    if (NOT IXION_GLSLC_EXECUTABLE AND NOT IXION_HEADLESS_ONLY)
         message(FATAL_ERROR "glslc not found. Ensure LunarG Vulkan SDK is installed and VULKAN_SDK is set.")
     endif()
 
-    set(IXION_TEST_SHADER_OUT_DIR "${CMAKE_CURRENT_BINARY_DIR}/Shaders")
-    file(MAKE_DIRECTORY "${IXION_TEST_SHADER_OUT_DIR}")
+    if (IXION_GLSLC_EXECUTABLE)
+        set(IXION_TEST_SHADER_OUT_DIR "${CMAKE_CURRENT_BINARY_DIR}/Shaders")
+        file(MAKE_DIRECTORY "${IXION_TEST_SHADER_OUT_DIR}")
 
     set(IXION_TEST_VERT_SPV "${IXION_TEST_SHADER_OUT_DIR}/rhi_test.vert.spv")
     set(IXION_TEST_FRAG_SPV "${IXION_TEST_SHADER_OUT_DIR}/rhi_test.frag.spv")
@@ -255,7 +262,9 @@ if (IXION_ENABLE_VULKAN AND NOT IXION_HEADLESS_ONLY)
         IXION_TEST_SHADER_DIR="${IXION_TEST_SHADER_OUT_DIR}"
     )
     add_test(NAME IxionRhiVulkanTests COMMAND IxionRhiVulkanTests)
+    endif()
 
+    if (TARGET IxionRenderShaders)
     add_executable(IxionClusteredLightTests
         Unit/ClusteredLightTests.cpp
     )
@@ -295,18 +304,21 @@ if (IXION_ENABLE_VULKAN AND NOT IXION_HEADLESS_ONLY)
     )
     add_test(NAME IxionShadowPostVulkanTests COMMAND IxionShadowPostVulkanTests)
 
-    add_executable(IxionForwardPlusSandbox
-        Manual/ForwardPlusSandbox.cpp
-    )
-    add_dependencies(IxionForwardPlusSandbox IxionRenderShaders)
-    target_link_libraries(IxionForwardPlusSandbox PRIVATE
-        Ixion::Render
-        Ixion::Platform
-        IxionBuildOptions
-    )
-    target_compile_definitions(IxionForwardPlusSandbox PRIVATE
-        IXION_RENDER_SHADER_DIR="${IXION_RENDER_SHADER_OUT_DIR}"
-    )
+    if (NOT IXION_HEADLESS_ONLY)
+        add_executable(IxionForwardPlusSandbox
+            Manual/ForwardPlusSandbox.cpp
+        )
+        add_dependencies(IxionForwardPlusSandbox IxionRenderShaders)
+        target_link_libraries(IxionForwardPlusSandbox PRIVATE
+            Ixion::Render
+            Ixion::Platform
+            IxionBuildOptions
+        )
+        target_compile_definitions(IxionForwardPlusSandbox PRIVATE
+            IXION_RENDER_SHADER_DIR="${IXION_RENDER_SHADER_OUT_DIR}"
+        )
+    endif()
+    endif()
 endif()
 
 if (IXION_ENABLE_SHADER_COMPILER AND NOT IXION_HEADLESS_ONLY)
@@ -427,9 +439,13 @@ if (IXION_ASSET_BAKER_ENABLED)
         IxionBuildOptions
     )
     if (IXION_ENABLE_VULKAN AND NOT IXION_HEADLESS_ONLY)
-        add_dependencies(IxionAssetBakerTests IxionRenderShaders)
+        add_dependencies(IxionAssetBakerTests IxionRenderShaders IxionRuntime)
+        target_link_libraries(IxionAssetBakerTests PRIVATE
+            Ixion::Platform
+        )
         target_compile_definitions(IxionAssetBakerTests PRIVATE
             IXION_RENDER_SHADER_DIR="${IXION_RENDER_SHADER_OUT_DIR}"
+            IXION_RUNTIME_EXECUTABLE_PATH="$<TARGET_FILE:IxionRuntime>"
             IXION_HAS_VULKAN_BAKER_GPU_TEST=1
         )
     endif()

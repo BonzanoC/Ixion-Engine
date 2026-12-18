@@ -1,9 +1,14 @@
 #include "ixion/core/Capabilities.h"
 #include "ixion/core/Log.h"
 #include "ixion/core/MappedFile.h"
+#include "ixion/core/MathUtils.h"
+#include "ixion/engine/Camera.h"
+#include "ixion/engine/MeshComponent.h"
 #include "ixion/engine/MeshData.h"
+#include "ixion/engine/MeshOptimizer.h"
 #include "ixion/engine/PakArchive.h"
 #include "ixion/engine/PakFormat.h"
+#include "ixion/engine/Scene.h"
 #include "ixion/render/ForwardPlusRenderer.h"
 #include "ixion/rhi/IRhiDevice.h"
 
@@ -35,6 +40,8 @@ void Check(bool condition, const char* expr, int line) noexcept {
 static_assert(sizeof(IxPakHeader) == 32 && alignof(IxPakHeader) == 8);
 static_assert(sizeof(IxPakEntry) == 40 && alignof(IxPakEntry) == 8);
 static_assert(sizeof(IxMeshHeader) == 64 && alignof(IxMeshHeader) == 4);
+static_assert(sizeof(IxMeshV2ExtHeader) == 64 && alignof(IxMeshV2ExtHeader) == 4);
+static_assert(sizeof(IxMeshHeader) + sizeof(IxMeshV2ExtHeader) == 128);
 static_assert(sizeof(IxTexHeader) == 32 && alignof(IxTexHeader) == 4);
 static_assert(sizeof(IxTexMipDesc) == 24 && alignof(IxTexMipDesc) == 4);
 
@@ -191,10 +198,12 @@ void TestPakWriterArchiveAlignmentAndViews() {
     IX_TEST_CHECK(found.assetType == IxPakAssetType::Mesh);
     IX_TEST_CHECK(archive.FindEntry("meshes\\cube.ixmesh", found));
 
-    // Zero-copy mesh view validation
+    // Zero-copy mesh view validation (.ixmesh v1 backwards compatibility)
     BakedMeshView meshView{};
     IX_TEST_CHECK(archive.ReadMeshView("meshes/cube.ixmesh", meshView));
     IX_TEST_CHECK(meshView.IsValid());
+    IX_TEST_CHECK(meshView.formatVersion == kIxMeshFormatVersionV1);
+    IX_TEST_CHECK(!meshView.HasMeshletsAndLods());
     IX_TEST_CHECK(meshView.vertices.size() == cube.vertices.size());
     IX_TEST_CHECK(meshView.indices.size() == cube.indices.size());
     IX_TEST_CHECK(std::memcmp(meshView.vertices.data(), cube.vertices.data(), cube.vertices.size() * sizeof(Vertex3D)) == 0);
@@ -312,6 +321,323 @@ void TestPakWriterArchiveAlignmentAndViews() {
     IX_TEST_CHECK(!std::filesystem::exists(pakPath));
 }
 
+void TestIxMeshV2RoundTripCorruptionAndNullRhi() {
+    const MeshData sphere = CreateUvSphereMesh(32U, 64U, 0.5f);
+    OptimizedMeshData opt{};
+    MeshOptimizeOptions optOpts{};
+    std::string err{};
+    IX_TEST_CHECK(BuildOptimizedMesh(sphere, opt, optOpts, &err));
+    IX_TEST_CHECK(opt.IsValid());
+    IX_TEST_CHECK(opt.GetLodCount() >= 3U);
+    IX_TEST_CHECK(opt.GetTotalMeshletCount() > 10U);
+
+    std::vector<u8> v2Blob{};
+    IX_TEST_CHECK(PakWriter::BuildOptimizedMeshBlob(opt, v2Blob, &err));
+    IX_TEST_CHECK(v2Blob.size() >= sizeof(IxMeshHeader) + sizeof(IxMeshV2ExtHeader));
+
+    // Write .ixmesh v2 into a real .pak on disk and read zero-copy via mmap
+    const std::filesystem::path pakPath = std::filesystem::temp_directory_path() / "ixion_pak_v2_meshlet_test.pak";
+    std::error_code ec{};
+    std::filesystem::remove(pakPath, ec);
+
+    PakWriter writer{};
+    IX_TEST_CHECK(writer.AddEntry("meshes/sphere_v2.ixmesh", IxPakAssetType::Mesh, v2Blob));
+    IX_TEST_CHECK(writer.WriteToFile(pakPath, &err));
+
+    PakArchive archive{};
+    IX_TEST_CHECK(archive.Open(pakPath, &err));
+
+    BakedMeshView v2View{};
+    IX_TEST_CHECK(archive.ReadMeshView("meshes/sphere_v2.ixmesh", v2View));
+    IX_TEST_CHECK(v2View.IsValid());
+    IX_TEST_CHECK(v2View.formatVersion == kIxMeshFormatVersionV2);
+    IX_TEST_CHECK(v2View.HasMeshletsAndLods());
+    IX_TEST_CHECK((reinterpret_cast<uintptr_t>(v2View.meshlets.data()) % alignof(MeshletDescriptor)) == 0U);
+    IX_TEST_CHECK(v2View.vertices.size() == opt.vertices.size());
+    IX_TEST_CHECK(std::memcmp(v2View.vertices.data(), opt.vertices.data(), opt.vertices.size() * sizeof(Vertex3D)) == 0);
+    IX_TEST_CHECK(v2View.lods.size() == opt.lods.size());
+    IX_TEST_CHECK(v2View.lods.size() >= 3U);
+    IX_TEST_CHECK(v2View.meshlets.size() == opt.meshlets.size());
+    IX_TEST_CHECK(std::memcmp(v2View.meshlets.data(), opt.meshlets.data(), opt.meshlets.size() * sizeof(MeshletDescriptor)) == 0);
+    IX_TEST_CHECK(v2View.meshletVertices.size() == opt.meshletVertices.size());
+    IX_TEST_CHECK(std::memcmp(v2View.meshletVertices.data(), opt.meshletVertices.data(), opt.meshletVertices.size() * sizeof(u32)) == 0);
+    IX_TEST_CHECK(v2View.meshletTriangles.size() == opt.meshletTriangles.size());
+    IX_TEST_CHECK(std::memcmp(v2View.meshletTriangles.data(), opt.meshletTriangles.data(), opt.meshletTriangles.size()) == 0);
+    IX_TEST_CHECK(std::memcmp(&v2View.localBounds, &opt.localBounds, sizeof(AABB)) == 0);
+    IX_TEST_CHECK(std::memcmp(&v2View.boundingSphere, &opt.boundingSphere, sizeof(Vec4)) == 0);
+
+    for (usize l = 0U; l < opt.lods.size(); ++l) {
+        IX_TEST_CHECK(v2View.lods[l].meshletOffset == opt.lods[l].meshletOffset);
+        IX_TEST_CHECK(v2View.lods[l].meshletCount == opt.lods[l].meshletCount);
+        IX_TEST_CHECK(v2View.lods[l].screenError == opt.lods[l].screenError);
+        IX_TEST_CHECK(v2View.lods[l].indexCount == opt.lods[l].indexCount);
+    }
+
+    // Negative corruption tests on .ixmesh v2 blobs
+    {
+        BakedMeshView badView{};
+
+        // 1. Truncated header (< 128 B)
+        std::vector<u8> truncBlob(v2Blob.begin(), v2Blob.begin() + 100);
+        IX_TEST_CHECK(!PakArchive::ParseMeshView(truncBlob, badView));
+
+        // 2. Out-of-range section offset
+        std::vector<u8> oobBlob = v2Blob;
+        IxMeshV2ExtHeader ext{};
+        std::memcpy(&ext, oobBlob.data() + sizeof(IxMeshHeader), sizeof(ext));
+        ext.meshletTriangleOffset = 0x7FFFFFF0U;
+        std::memcpy(oobBlob.data() + sizeof(IxMeshHeader), &ext, sizeof(ext));
+        IX_TEST_CHECK(!PakArchive::ParseMeshView(oobBlob, badView));
+
+        // 3. Misaligned meshletTableOffset (not multiple of 16)
+        std::vector<u8> unalignedBlob = v2Blob;
+        std::memcpy(&ext, unalignedBlob.data() + sizeof(IxMeshHeader), sizeof(ext));
+        ext.meshletTableOffset += 4U;
+        std::memcpy(unalignedBlob.data() + sizeof(IxMeshHeader), &ext, sizeof(ext));
+        IX_TEST_CHECK(!PakArchive::ParseMeshView(unalignedBlob, badView));
+
+        // 4. lodCount == 0 and lodCount > kMaxMeshLodLevels
+        std::vector<u8> zeroLodBlob = v2Blob;
+        std::memcpy(&ext, zeroLodBlob.data() + sizeof(IxMeshHeader), sizeof(ext));
+        ext.lodCount = 0U;
+        std::memcpy(zeroLodBlob.data() + sizeof(IxMeshHeader), &ext, sizeof(ext));
+        IX_TEST_CHECK(!PakArchive::ParseMeshView(zeroLodBlob, badView));
+
+        ext.lodCount = kMaxMeshLodLevels + 1U;
+        std::memcpy(zeroLodBlob.data() + sizeof(IxMeshHeader), &ext, sizeof(ext));
+        IX_TEST_CHECK(!PakArchive::ParseMeshView(zeroLodBlob, badView));
+
+        // 5. Mismatch between lod.indexCount and sum(meshlet.triangleCount * 3)
+        std::vector<u8> mismatchBlob = v2Blob;
+        std::memcpy(&ext, mismatchBlob.data() + sizeof(IxMeshHeader), sizeof(ext));
+        MeshLodLevel lod0{};
+        std::memcpy(&lod0, mismatchBlob.data() + ext.lodTableOffset, sizeof(lod0));
+        lod0.indexCount = (lod0.indexCount >= 6U) ? (lod0.indexCount - 3U) : 0U;
+        std::memcpy(mismatchBlob.data() + ext.lodTableOffset, &lod0, sizeof(lod0));
+        IX_TEST_CHECK(!PakArchive::ParseMeshView(mismatchBlob, badView));
+    }
+
+    // Integration over NullRhiDevice + ForwardPlusRenderer (zero-copy v2 upload, LOD selection, PrimaryVertex & OpportunisticMeshShader + Tier 1 fallback)
+    RhiDeviceDesc devDesc{};
+    devDesc.preferredBackend = RhiBackend::Null;
+    auto device = CreateRhiDevice(devDesc);
+    IX_TEST_CHECK(device != nullptr);
+    if (device != nullptr) {
+        const std::array<u32, 4> dummySpirv{kSpirvMagicNumber, 0x00010600U, 0U, 0U};
+        ForwardPlusShaderBytecode shaders{};
+        shaders.clusterBuild            = dummySpirv;
+        shaders.clusterCull             = dummySpirv;
+        shaders.depthPrepassVert        = dummySpirv;
+        shaders.forwardPlusVert         = dummySpirv;
+        shaders.forwardPlusFrag         = dummySpirv;
+        shaders.forwardPlusBindlessVert = dummySpirv;
+        shaders.forwardPlusBindlessFrag = dummySpirv;
+        shaders.iblBrdfLut              = dummySpirv;
+        shaders.iblEquirectToCube       = dummySpirv;
+        shaders.iblIrradiance           = dummySpirv;
+        shaders.iblPrefilter            = dummySpirv;
+        shaders.shadowDepthVert         = dummySpirv;
+        shaders.bloomDownsample         = dummySpirv;
+        shaders.bloomUpsample           = dummySpirv;
+        shaders.tonemapVert             = dummySpirv;
+        shaders.tonemapFrag             = dummySpirv;
+        shaders.meshletTask             = dummySpirv;
+        shaders.meshletMesh             = dummySpirv;
+        shaders.meshletDepthMesh        = dummySpirv;
+
+        HardwareCapabilities hw{};
+        hw.gpu = device->GetGpuCapabilities();
+        const TierPolicy tier2Policy = BuildTierPolicy(TierLevel::Tier2, hw);
+        const TierPolicy tier1Policy = BuildTierPolicy(TierLevel::Tier1, hw);
+
+        const RhiTextureDesc rtDesc{
+            1280U, 720U, 1U, RhiFormat::RGBA8_SRGB,
+            RhiTextureUsage::ColorAttachment | RhiTextureUsage::Sampled,
+            "PakV2NullRt"
+        };
+
+        // Tier 2: near/far LOD selection, PrimaryVertex & OpportunisticMeshShader
+        {
+            ForwardPlusRendererConfig cfg{};
+            cfg.width               = 1280U;
+            cfg.height              = 720U;
+            cfg.outputFormat        = RhiFormat::RGBA8_SRGB;
+            cfg.tierPolicy          = tier2Policy;
+            cfg.bloomMipCount       = 2U;
+            cfg.enableGpuTimestamps = false;
+
+            ForwardPlusRenderer renderer{};
+            IX_TEST_CHECK(renderer.Initialize(*device, cfg, shaders));
+
+            const u32 meshId = renderer.RegisterBakedMesh(v2View);
+            IX_TEST_CHECK(meshId > 0U);
+            IX_TEST_CHECK(renderer.GetMeshLodCount(meshId) >= 3U);
+            IX_TEST_CHECK(renderer.GetMeshLodCount(meshId) == opt.GetLodCount());
+            IX_TEST_CHECK(renderer.GetMeshTotalMeshletCount(meshId) == opt.GetTotalMeshletCount());
+
+            MaterialData mat{};
+            mat.name = "V2Mat";
+            const u32 matId = renderer.RegisterMaterial(mat);
+            IX_TEST_CHECK(matId > 0U);
+
+            Scene scene{};
+            const Entity e = scene.CreateEntity("V2Sphere");
+            scene.GetRegistry().emplace<MeshComponent>(e, MeshComponent{meshId, matId, v2View.localBounds, true});
+            scene.UpdateWorldTransforms();
+
+            const RhiTextureHandle rt = device->CreateTexture(rtDesc);
+            IX_TEST_CHECK(rt.IsValid());
+
+            Camera cam{};
+            (void)cam.SetPerspective(math::ToRadians(60.0f), 1280.0f / 720.0f, 0.1f, 200.0f);
+
+            // Near camera -> LOD0 in PrimaryVertex
+            cam.SetPosition(Vec3{0.0f, 0.0f, 1.2f});
+            cam.LookAt(Vec3{0.0f, 0.0f, 0.0f});
+            {
+                IRhiCommandList* cmd = device->BeginCommandList();
+                IX_TEST_CHECK(cmd != nullptr);
+                ForwardPlusFrameConfig fc{};
+                fc.enableIbl                = false;
+                fc.shadows.enabled          = false;
+                fc.postProcess.bloomEnabled = false;
+                fc.geometryPath             = GeometryPipelinePath::PrimaryVertex;
+                IX_TEST_CHECK(renderer.RenderToTexture(*cmd, 0U, rt, rtDesc,
+                                                       RhiTextureLayout::Undefined,
+                                                       RhiTextureLayout::ShaderReadOnly,
+                                                       scene, cam, fc));
+                IX_TEST_CHECK(cmd->End());
+                IX_TEST_CHECK(device->SubmitCommandList(cmd));
+                ForwardPlusFrameMetrics m{};
+                IX_TEST_CHECK(renderer.CollectFrameMetrics(0U, m));
+                IX_TEST_CHECK(!m.meshShaderPathActive);
+                IX_TEST_CHECK(m.lodEntityCounts[0] == 1U);
+                IX_TEST_CHECK(m.submittedMeshletDraws > 0U);
+            }
+
+            // Far camera -> coarser LOD (> 0) in PrimaryVertex
+            cam.SetPosition(Vec3{0.0f, 0.0f, 60.0f});
+            cam.LookAt(Vec3{0.0f, 0.0f, 0.0f});
+            {
+                IRhiCommandList* cmd = device->BeginCommandList();
+                IX_TEST_CHECK(cmd != nullptr);
+                ForwardPlusFrameConfig fc{};
+                fc.enableIbl                = false;
+                fc.shadows.enabled          = false;
+                fc.postProcess.bloomEnabled = false;
+                fc.geometryPath             = GeometryPipelinePath::PrimaryVertex;
+                IX_TEST_CHECK(renderer.RenderToTexture(*cmd, 1U, rt, rtDesc,
+                                                       RhiTextureLayout::Undefined,
+                                                       RhiTextureLayout::ShaderReadOnly,
+                                                       scene, cam, fc));
+                IX_TEST_CHECK(cmd->End());
+                IX_TEST_CHECK(device->SubmitCommandList(cmd));
+                ForwardPlusFrameMetrics m{};
+                IX_TEST_CHECK(renderer.CollectFrameMetrics(1U, m));
+                IX_TEST_CHECK(!m.meshShaderPathActive);
+                IX_TEST_CHECK(m.lodEntityCounts[0] == 0U);
+                IX_TEST_CHECK((m.lodEntityCounts[1] + m.lodEntityCounts[2] + m.lodEntityCounts[3]) == 1U);
+            }
+
+            // Tier 2 OpportunisticMeshShader
+            cam.SetPosition(Vec3{0.0f, 0.0f, 2.0f});
+            cam.LookAt(Vec3{0.0f, 0.0f, 0.0f});
+            {
+                IRhiCommandList* cmd = device->BeginCommandList();
+                IX_TEST_CHECK(cmd != nullptr);
+                ForwardPlusFrameConfig fc{};
+                fc.enableIbl                = false;
+                fc.shadows.enabled          = false;
+                fc.postProcess.bloomEnabled = false;
+                fc.geometryPath             = GeometryPipelinePath::OpportunisticMeshShader;
+                IX_TEST_CHECK(renderer.RenderToTexture(*cmd, 0U, rt, rtDesc,
+                                                       RhiTextureLayout::Undefined,
+                                                       RhiTextureLayout::ShaderReadOnly,
+                                                       scene, cam, fc));
+                IX_TEST_CHECK(cmd->End());
+                IX_TEST_CHECK(device->SubmitCommandList(cmd));
+                ForwardPlusFrameMetrics m{};
+                IX_TEST_CHECK(renderer.CollectFrameMetrics(0U, m));
+                if (hw.gpu.supportsMeshShaders) {
+                    IX_TEST_CHECK(m.meshShaderPathActive);
+                    IX_TEST_CHECK(m.submittedMeshTaskDispatches > 0U);
+                }
+            }
+
+            device->DestroyTexture(rt);
+            renderer.Shutdown();
+
+            const RhiResourceStats stats = device->GetResourceStats();
+            IX_TEST_CHECK(!stats.HasLeaks());
+            IX_TEST_CHECK(stats.allocatedGpuBytes == 0U);
+        }
+
+        // Tier 1 fallback: requesting OpportunisticMeshShader falls back cleanly to PrimaryVertex
+        {
+            ForwardPlusRendererConfig cfg{};
+            cfg.width               = 1280U;
+            cfg.height              = 720U;
+            cfg.outputFormat        = RhiFormat::RGBA8_SRGB;
+            cfg.tierPolicy          = tier1Policy;
+            cfg.bloomMipCount       = 0U;
+            cfg.enableGpuTimestamps = false;
+
+            ForwardPlusRenderer renderer{};
+            IX_TEST_CHECK(renderer.Initialize(*device, cfg, shaders));
+
+            const u32 meshId = renderer.RegisterBakedMesh(v2View);
+            IX_TEST_CHECK(meshId > 0U);
+
+            MaterialData mat{};
+            mat.name = "V2Tier1Mat";
+            const u32 matId = renderer.RegisterMaterial(mat);
+            IX_TEST_CHECK(matId > 0U);
+
+            Scene scene{};
+            const Entity e = scene.CreateEntity("V2SphereTier1");
+            scene.GetRegistry().emplace<MeshComponent>(e, MeshComponent{meshId, matId, v2View.localBounds, true});
+            scene.UpdateWorldTransforms();
+
+            const RhiTextureHandle rt = device->CreateTexture(rtDesc);
+            IX_TEST_CHECK(rt.IsValid());
+
+            Camera cam{};
+            (void)cam.SetPerspective(math::ToRadians(60.0f), 1.0f, 0.1f, 200.0f);
+            cam.SetPosition(Vec3{0.0f, 0.0f, 2.0f});
+            cam.LookAt(Vec3{0.0f, 0.0f, 0.0f});
+
+            IRhiCommandList* cmd = device->BeginCommandList();
+            IX_TEST_CHECK(cmd != nullptr);
+            ForwardPlusFrameConfig fc{};
+            fc.enableIbl                = false;
+            fc.shadows.enabled          = false;
+            fc.postProcess.bloomEnabled = false;
+            fc.geometryPath             = GeometryPipelinePath::OpportunisticMeshShader;
+            IX_TEST_CHECK(renderer.RenderToTexture(*cmd, 0U, rt, rtDesc,
+                                                   RhiTextureLayout::Undefined,
+                                                   RhiTextureLayout::ShaderReadOnly,
+                                                   scene, cam, fc));
+            IX_TEST_CHECK(cmd->End());
+            IX_TEST_CHECK(device->SubmitCommandList(cmd));
+            ForwardPlusFrameMetrics m{};
+            IX_TEST_CHECK(renderer.CollectFrameMetrics(0U, m));
+            IX_TEST_CHECK(!m.meshShaderPathActive);
+            IX_TEST_CHECK(m.submittedMeshletDraws > 0U);
+
+            device->DestroyTexture(rt);
+            renderer.Shutdown();
+
+            const RhiResourceStats stats = device->GetResourceStats();
+            IX_TEST_CHECK(!stats.HasLeaks());
+            IX_TEST_CHECK(stats.allocatedGpuBytes == 0U);
+        }
+    }
+
+    archive.Close();
+    std::filesystem::remove(pakPath, ec);
+    IX_TEST_CHECK(!std::filesystem::exists(pakPath));
+}
+
 } // namespace
 
 int main() {
@@ -319,6 +645,7 @@ int main() {
 
     TestMappedFileLifecycleAndErrors();
     TestPakWriterArchiveAlignmentAndViews();
+    TestIxMeshV2RoundTripCorruptionAndNullRhi();
 
     if (g_failedChecks == 0) {
         IX_LOG_INFO("Tests", "ALL PAK & MAPPED FILE TESTS PASSED.");

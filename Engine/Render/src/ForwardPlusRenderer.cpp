@@ -2,10 +2,16 @@
 
 #include <ixion/core/Log.h>
 #include <ixion/engine/MeshComponent.h>
+#include <ixion/engine/MeshOptimizer.h>
+
+#include <glm/geometric.hpp>
+#include <glm/matrix.hpp>
 
 #include <algorithm>
 #include <cmath>
+#include <cstring>
 #include <fstream>
+#include <limits>
 #include <locale>
 #include <sstream>
 #include <unordered_map>
@@ -62,6 +68,32 @@ struct TextureCacheKeyHash {
     }
 };
 
+Vec4 ComputeBoundingSphereFromAabb(const AABB& bounds) noexcept {
+    if (!bounds.IsValid()) {
+        return Vec4{0.0f, 0.0f, 0.0f, 0.0f};
+    }
+    const Vec3 center  = bounds.Center();
+    const Vec3 extents = bounds.Extents();
+    const f32  radius  = std::sqrt(extents.x * extents.x + extents.y * extents.y + extents.z * extents.z);
+    return Vec4{center.x, center.y, center.z, radius};
+}
+
+bool FrustumIntersectsSphere(const Frustum& frustum, const Vec3& center, f32 radius) noexcept {
+    for (const FrustumPlane& plane : frustum.planes) {
+        if (plane.SignedDistance(center) < -radius) {
+            return false;
+        }
+    }
+    return true;
+}
+
+void DestroyBufferIfValid(IRhiDevice& device, RhiBufferHandle& handle) noexcept {
+    if (handle.IsValid()) {
+        device.DestroyBuffer(handle);
+        handle = {};
+    }
+}
+
 } // namespace
 
 bool LoadForwardPlusShadersFromDirectory(const std::filesystem::path& shaderDir,
@@ -110,7 +142,36 @@ bool LoadForwardPlusShadersFromDirectory(const std::filesystem::path& shaderDir,
         }
     }
 
+    // Optional VK_EXT_mesh_shader SPIR-V modules (missing files do not fail primary path loading)
+    std::error_code ec{};
+    const std::filesystem::path taskPath      = shaderDir / "meshlet_opportunistic.task.spv";
+    const std::filesystem::path meshPath      = shaderDir / "meshlet_opportunistic.mesh.spv";
+    const std::filesystem::path depthMeshPath = shaderDir / "meshlet_depth.mesh.spv";
+    if (std::filesystem::is_regular_file(taskPath, ec) &&
+        std::filesystem::is_regular_file(meshPath, ec) &&
+        std::filesystem::is_regular_file(depthMeshPath, ec)) {
+        std::vector<u32> taskWords{};
+        std::vector<u32> meshWords{};
+        std::vector<u32> depthMeshWords{};
+        if (LoadSpirvBinary(taskPath, taskWords, nullptr) &&
+            LoadSpirvBinary(meshPath, meshWords, nullptr) &&
+            LoadSpirvBinary(depthMeshPath, depthMeshWords, nullptr)) {
+            outStorage.meshletTask      = std::move(taskWords);
+            outStorage.meshletMesh      = std::move(meshWords);
+            outStorage.meshletDepthMesh = std::move(depthMeshWords);
+        }
+    }
+
     return outStorage.IsValid();
+}
+
+const char* ToString(GeometryPipelinePath path) noexcept {
+    switch (path) {
+        case GeometryPipelinePath::Auto:                    return "Auto";
+        case GeometryPipelinePath::PrimaryVertex:           return "PrimaryVertex";
+        case GeometryPipelinePath::OpportunisticMeshShader: return "MeshShader";
+    }
+    return "Unknown";
 }
 
 RhiFormat ToRhiFormat(IxTexPixelFormat format) noexcept {
@@ -170,6 +231,227 @@ void ForwardPlusRenderer::DestroyHdrTargets() noexcept {
     }
 }
 
+void ForwardPlusRenderer::DestroyMeshShaderBuffers() noexcept {
+    if (m_device != nullptr) {
+        for (u32 f = 0U; f < kRgMaxFramesInFlight; ++f) {
+            DestroyBufferIfValid(*m_device, m_meshFrameObjectBuffers[f]);
+            m_meshFrameObjectCapacities[f]      = 0U;
+            m_meshGeometryBindingNeedsUpdate[f] = true;
+        }
+        DestroyBufferIfValid(*m_device, m_globalMeshletTriangleBuffer);
+        DestroyBufferIfValid(*m_device, m_globalMeshletVertexBuffer);
+        DestroyBufferIfValid(*m_device, m_globalMeshletBuffer);
+        DestroyBufferIfValid(*m_device, m_globalVertexBuffer);
+    }
+    m_globalVertexBufferBytes          = 0U;
+    m_globalMeshletBufferBytes         = 0U;
+    m_globalMeshletVertexBufferBytes   = 0U;
+    m_globalMeshletTriangleBufferBytes = 0U;
+    m_globalGeometryDirty              = !m_globalVertices.empty();
+}
+
+bool ForwardPlusRenderer::SupportsMeshShaderPath() const noexcept {
+    return m_initialized &&
+           m_device != nullptr &&
+           m_device->GetGpuCapabilities().supportsMeshShaders &&
+           m_tierPolicy.allowMeshShaders &&
+           m_forwardPlusPass.SupportsMeshShaders();
+}
+
+void ForwardPlusRenderer::AppendMeshletsToGlobalPool(std::span<const Vertex3D> vertices,
+                                                     std::span<const MeshletDescriptor> meshlets,
+                                                     std::span<const u32> meshletVertices,
+                                                     std::span<const u8> meshletTriangles,
+                                                     u32& outVertexBase,
+                                                     u32& outMeshletBase,
+                                                     u32& outMeshletVertexBase,
+                                                     u32& outMeshletTriangleBaseByte) {
+    outVertexBase              = static_cast<u32>(m_globalVertices.size());
+    outMeshletBase             = static_cast<u32>(m_globalMeshlets.size());
+    outMeshletVertexBase       = static_cast<u32>(m_globalMeshletVertices.size());
+    outMeshletTriangleBaseByte = static_cast<u32>(m_globalMeshletTrianglesU32.size() * sizeof(u32));
+
+    m_globalVertices.insert(m_globalVertices.end(), vertices.begin(), vertices.end());
+    m_globalMeshlets.insert(m_globalMeshlets.end(), meshlets.begin(), meshlets.end());
+    m_globalMeshletVertices.insert(m_globalMeshletVertices.end(), meshletVertices.begin(), meshletVertices.end());
+
+    const usize wordCount = (meshletTriangles.size() + 3U) / 4U;
+    if (wordCount > 0U) {
+        const usize prevWords = m_globalMeshletTrianglesU32.size();
+        m_globalMeshletTrianglesU32.resize(prevWords + wordCount, 0U);
+        std::memcpy(m_globalMeshletTrianglesU32.data() + prevWords,
+                    meshletTriangles.data(),
+                    meshletTriangles.size());
+    }
+    m_globalGeometryDirty = true;
+}
+
+void ForwardPlusRenderer::AppendRawFallbackToGlobalPool(std::span<const Vertex3D> vertices,
+                                                        std::span<const u32> indices,
+                                                        const Vec4& boundingSphere,
+                                                        u32& outVertexBase,
+                                                        u32& outMeshletBase,
+                                                        u32& outMeshletCount,
+                                                        u32& outMeshletVertexBase,
+                                                        u32& outMeshletTriangleBaseByte) {
+    // Partition raw triangle list into <= 21-triangle chunks (<= 63 unique verts <= 64, <= 21 tris <= 124)
+    constexpr u32 kMaxChunkTris = 21U;
+    const u32 totalTris = static_cast<u32>(indices.size() / 3U);
+
+    std::vector<MeshletDescriptor> rawMeshlets{};
+    std::vector<u32>               rawMeshletVerts{};
+    std::vector<u8>                rawMeshletTris{};
+    rawMeshlets.reserve((totalTris + kMaxChunkTris - 1U) / kMaxChunkTris);
+    rawMeshletVerts.reserve(static_cast<usize>(totalTris) * 3U);
+    rawMeshletTris.reserve(static_cast<usize>(totalTris) * 4U);
+
+    u32 triCursor = 0U;
+    while (triCursor < totalTris) {
+        const u32 chunkTris = std::min(kMaxChunkTris, totalTris - triCursor);
+        MeshletDescriptor desc{};
+        desc.vertexOffset      = static_cast<u32>(rawMeshletVerts.size());
+        desc.triangleOffset    = static_cast<u32>(rawMeshletTris.size()); // Always multiple of 4
+        desc.vertexCount       = chunkTris * 3U;
+        desc.triangleCount     = chunkTris;
+        desc.boundingSphere    = boundingSphere;
+        desc.coneApexAndCutoff = Vec4{0.0f, 0.0f, 0.0f, 1.0f}; // Disable cone cull on raw fallback
+        desc.coneAxisAndPad    = Vec4{0.0f, 0.0f, 0.0f, 0.0f};
+
+        for (u32 t = 0U; t < chunkTris; ++t) {
+            const usize baseIdx = static_cast<usize>(triCursor + t) * 3U;
+            rawMeshletVerts.push_back(indices[baseIdx + 0U]);
+            rawMeshletVerts.push_back(indices[baseIdx + 1U]);
+            rawMeshletVerts.push_back(indices[baseIdx + 2U]);
+            rawMeshletTris.push_back(static_cast<u8>(t * 3U + 0U));
+            rawMeshletTris.push_back(static_cast<u8>(t * 3U + 1U));
+            rawMeshletTris.push_back(static_cast<u8>(t * 3U + 2U));
+        }
+        while ((rawMeshletTris.size() % 4U) != 0U) {
+            rawMeshletTris.push_back(0U);
+        }
+
+        rawMeshlets.push_back(desc);
+        triCursor += chunkTris;
+    }
+
+    outMeshletCount = static_cast<u32>(rawMeshlets.size());
+    AppendMeshletsToGlobalPool(vertices,
+                               rawMeshlets,
+                               rawMeshletVerts,
+                               rawMeshletTris,
+                               outVertexBase,
+                               outMeshletBase,
+                               outMeshletVertexBase,
+                               outMeshletTriangleBaseByte);
+}
+
+bool ForwardPlusRenderer::EnsureMeshShaderBuffersReady(u32 slot, u32 requiredObjectCount) noexcept {
+    if (!SupportsMeshShaderPath() || m_device == nullptr) {
+        return false;
+    }
+    if (m_globalVertices.empty() || m_globalMeshlets.empty() ||
+        m_globalMeshletVertices.empty() || m_globalMeshletTrianglesU32.empty()) {
+        return false;
+    }
+
+    const u32  safeSlot        = slot % kRgMaxFramesInFlight;
+    const u32  targetObjCap    = std::max<u32>(requiredObjectCount, 256U);
+    const bool needFrameResize = !m_meshFrameObjectBuffers[safeSlot].IsValid() ||
+                                 (m_meshFrameObjectCapacities[safeSlot] < targetObjCap);
+    const bool needGlobalUpload = m_globalGeometryDirty ||
+                                  !m_globalVertexBuffer.IsValid() ||
+                                  !m_globalMeshletBuffer.IsValid() ||
+                                  !m_globalMeshletVertexBuffer.IsValid() ||
+                                  !m_globalMeshletTriangleBuffer.IsValid();
+
+    if (!needGlobalUpload && !needFrameResize && !m_meshGeometryBindingNeedsUpdate[safeSlot]) {
+        return true;
+    }
+
+    // WaitIdle guarantees no in-flight command list references old global buffers or descriptor sets
+    m_device->WaitIdle();
+
+    if (needGlobalUpload) {
+        DestroyBufferIfValid(*m_device, m_globalMeshletTriangleBuffer);
+        DestroyBufferIfValid(*m_device, m_globalMeshletVertexBuffer);
+        DestroyBufferIfValid(*m_device, m_globalMeshletBuffer);
+        DestroyBufferIfValid(*m_device, m_globalVertexBuffer);
+
+        const usize vbBytes  = m_globalVertices.size() * sizeof(Vertex3D);
+        const usize mbBytes  = m_globalMeshlets.size() * sizeof(MeshletDescriptor);
+        const usize mvbBytes = m_globalMeshletVertices.size() * sizeof(u32);
+        const usize mtbBytes = m_globalMeshletTrianglesU32.size() * sizeof(u32);
+
+        m_globalVertexBuffer = m_device->CreateBuffer(RhiBufferDesc{
+            vbBytes, RhiBufferUsage::Storage | RhiBufferUsage::TransferDst, RhiMemoryUsage::GpuOnly, "GlobalMeshVertexSSBO"
+        });
+        m_globalMeshletBuffer = m_device->CreateBuffer(RhiBufferDesc{
+            mbBytes, RhiBufferUsage::Storage | RhiBufferUsage::TransferDst, RhiMemoryUsage::GpuOnly, "GlobalMeshletSSBO"
+        });
+        m_globalMeshletVertexBuffer = m_device->CreateBuffer(RhiBufferDesc{
+            mvbBytes, RhiBufferUsage::Storage | RhiBufferUsage::TransferDst, RhiMemoryUsage::GpuOnly, "GlobalMeshletVertexSSBO"
+        });
+        m_globalMeshletTriangleBuffer = m_device->CreateBuffer(RhiBufferDesc{
+            mtbBytes, RhiBufferUsage::Storage | RhiBufferUsage::TransferDst, RhiMemoryUsage::GpuOnly, "GlobalMeshletTriangleSSBO"
+        });
+
+        if (!m_globalVertexBuffer.IsValid() || !m_globalMeshletBuffer.IsValid() ||
+            !m_globalMeshletVertexBuffer.IsValid() || !m_globalMeshletTriangleBuffer.IsValid() ||
+            !m_device->UploadBufferData(m_globalVertexBuffer, m_globalVertices.data(), vbBytes, 0U) ||
+            !m_device->UploadBufferData(m_globalMeshletBuffer, m_globalMeshlets.data(), mbBytes, 0U) ||
+            !m_device->UploadBufferData(m_globalMeshletVertexBuffer, m_globalMeshletVertices.data(), mvbBytes, 0U) ||
+            !m_device->UploadBufferData(m_globalMeshletTriangleBuffer, m_globalMeshletTrianglesU32.data(), mtbBytes, 0U)) {
+            DestroyBufferIfValid(*m_device, m_globalMeshletTriangleBuffer);
+            DestroyBufferIfValid(*m_device, m_globalMeshletVertexBuffer);
+            DestroyBufferIfValid(*m_device, m_globalMeshletBuffer);
+            DestroyBufferIfValid(*m_device, m_globalVertexBuffer);
+            return false;
+        }
+
+        m_globalVertexBufferBytes          = vbBytes;
+        m_globalMeshletBufferBytes         = mbBytes;
+        m_globalMeshletVertexBufferBytes   = mvbBytes;
+        m_globalMeshletTriangleBufferBytes = mtbBytes;
+        m_globalGeometryDirty              = false;
+        m_meshGeometryBindingNeedsUpdate.fill(true);
+    }
+
+    if (needFrameResize) {
+        const u32 newCap = std::max(targetObjCap, m_meshFrameObjectCapacities[safeSlot] * 2U);
+        const usize bufBytes = sizeof(GpuMeshShaderFrameHeader) +
+                               static_cast<usize>(newCap) * sizeof(GpuMeshShaderDrawObject);
+        DestroyBufferIfValid(*m_device, m_meshFrameObjectBuffers[safeSlot]);
+        m_meshFrameObjectBuffers[safeSlot] = m_device->CreateBuffer(RhiBufferDesc{
+            bufBytes,
+            RhiBufferUsage::Storage,
+            RhiMemoryUsage::CpuToGpu,
+            "MeshShaderFrameAndObjectsSSBO"
+        });
+        if (!m_meshFrameObjectBuffers[safeSlot].IsValid()) {
+            m_meshFrameObjectCapacities[safeSlot] = 0U;
+            return false;
+        }
+        m_meshFrameObjectCapacities[safeSlot]      = newCap;
+        m_meshGeometryBindingNeedsUpdate[safeSlot] = true;
+    }
+
+    for (u32 f = 0U; f < kRgMaxFramesInFlight; ++f) {
+        if (m_meshGeometryBindingNeedsUpdate[f] && m_meshFrameObjectBuffers[f].IsValid()) {
+            if (!m_forwardPlusPass.UpdateMeshShaderGeometryBindings(f,
+                                                                    m_meshFrameObjectBuffers[f],
+                                                                    m_globalVertexBuffer,
+                                                                    m_globalMeshletBuffer,
+                                                                    m_globalMeshletVertexBuffer,
+                                                                    m_globalMeshletTriangleBuffer)) {
+                return false;
+            }
+            m_meshGeometryBindingNeedsUpdate[f] = false;
+        }
+    }
+
+    return true;
+}
+
 bool ForwardPlusRenderer::Initialize(IRhiDevice& device,
                                      const ForwardPlusRendererConfig& config,
                                      const ForwardPlusShaderBytecode& shaders) noexcept {
@@ -188,10 +470,14 @@ bool ForwardPlusRenderer::Initialize(IRhiDevice& device,
     m_height              = config.height;
     m_outputFormat        = config.outputFormat;
     m_tierPolicy          = config.tierPolicy;
-    m_iblDesc             = config.iblDesc;
-    m_enableGpuTimestamps = config.enableGpuTimestamps;
-    m_lastIblEnabled      = true;
-    m_lastIblIntensity    = 1.0f;
+    m_iblDesc                   = config.iblDesc;
+    m_enableGpuTimestamps       = config.enableGpuTimestamps;
+    m_enableMeshletOptimization = config.enableMeshletOptimization;
+    m_meshOptimizeOptions       = config.meshOptimizeOptions;
+    m_lastIblEnabled            = true;
+    m_lastIblIntensity          = 1.0f;
+    m_frameCounter              = 0ULL;
+    m_entityLodCache.clear();
 
     try {
         m_iblBrdfSpirv.assign(shaders.iblBrdfLut.begin(), shaders.iblBrdfLut.end());
@@ -261,6 +547,24 @@ bool ForwardPlusRenderer::Initialize(IRhiDevice& device,
             return false;
         }
 
+        // Opportunistic VK_EXT_mesh_shader initialization (ADR-004 / ADR-005):
+        // enabled ONLY when GPU supports it, TierPolicy allows it, and all 3 .spv modules are present.
+        if (device.GetGpuCapabilities().supportsMeshShaders &&
+            m_tierPolicy.allowMeshShaders &&
+            shaders.HasMeshShaders()) {
+            if (m_forwardPlusPass.InitializeMeshShaders(m_clusterSystem,
+                                                        m_materials.GetLayout(),
+                                                        m_shadowPass.GetSetLayout(),
+                                                        shaders.meshletTask,
+                                                        shaders.meshletMesh,
+                                                        shaders.meshletDepthMesh)) {
+                IX_LOG_INFO("ForwardPlusRenderer", "Opportunistic VK_EXT_mesh_shader path enabled.");
+            } else {
+                IX_LOG_WARN("ForwardPlusRenderer",
+                            "Opportunistic VK_EXT_mesh_shader initialization failed; falling back to PrimaryVertex.");
+            }
+        }
+
         const u32 bloomMips = m_tierPolicy.enableBloom ? config.bloomMipCount : 0U;
         const PostProcessShaderBytecode ppShaders{
             shaders.bloomDownsample,
@@ -298,6 +602,10 @@ bool ForwardPlusRenderer::Initialize(IRhiDevice& device,
         m_localLightsScratch.reserve(256U);
         m_drawItemsScratch.reserve(512U);
         m_shadowItemsScratch.reserve(512U);
+        m_meshObjectsScratch.reserve(512U);
+        m_meshDispatchScratch.reserve(512U);
+        m_meshFrameObjectCapacities.fill(0U);
+        m_meshGeometryBindingNeedsUpdate.fill(true);
         m_frameCpuStats.fill(FrameCpuStats{});
 
         m_initialized = true;
@@ -313,23 +621,22 @@ void ForwardPlusRenderer::Shutdown() noexcept {
         m_device->WaitIdle();
 
         for (GpuMeshEntry& mesh : m_meshes) {
-            if (mesh.indexBuffer.IsValid()) {
-                m_device->DestroyBuffer(mesh.indexBuffer);
-                mesh.indexBuffer = {};
-            }
-            if (mesh.vertexBuffer.IsValid()) {
-                m_device->DestroyBuffer(mesh.vertexBuffer);
-                mesh.vertexBuffer = {};
-            }
+            DestroyBufferIfValid(*m_device, mesh.meshletTriangleBuffer);
+            DestroyBufferIfValid(*m_device, mesh.meshletVertexBuffer);
+            DestroyBufferIfValid(*m_device, mesh.meshletBuffer);
+            DestroyBufferIfValid(*m_device, mesh.indexBuffer);
+            DestroyBufferIfValid(*m_device, mesh.vertexBuffer);
         }
         m_meshes.clear();
         m_materialRecords.clear();
+        m_entityLodCache.clear();
 
         if (m_renderGraph) {
             m_renderGraph->Shutdown();
             m_renderGraph.reset();
         }
 
+        DestroyMeshShaderBuffers();
         DestroyHdrTargets();
         m_postProcess.Shutdown();
         m_forwardPlusPass.Shutdown();
@@ -338,6 +645,17 @@ void ForwardPlusRenderer::Shutdown() noexcept {
         m_materials.Shutdown();
         m_iblResources.Destroy(*m_device);
     }
+
+    m_globalVertices.clear();
+    m_globalMeshlets.clear();
+    m_globalMeshletVertices.clear();
+    m_globalMeshletTrianglesU32.clear();
+    m_globalGeometryDirty = false;
+    m_meshObjectsScratch.clear();
+    m_meshDispatchScratch.clear();
+    m_meshFrameUploadStaging.clear();
+    m_meshFrameObjectCapacities.fill(0U);
+    m_meshGeometryBindingNeedsUpdate.fill(true);
 
     m_iblBrdfSpirv.clear();
     m_iblEquirectSpirv.clear();
@@ -348,10 +666,12 @@ void ForwardPlusRenderer::Shutdown() noexcept {
     m_shadowItemsScratch.clear();
     m_frameCpuStats.fill(FrameCpuStats{});
 
-    m_device      = nullptr;
-    m_initialized = false;
-    m_width       = 0U;
-    m_height      = 0U;
+    m_device       = nullptr;
+    m_initialized  = false;
+    m_width        = 0U;
+    m_height       = 0U;
+    m_frameCounter = 0ULL;
+    m_entityLodCache.clear();
 }
 
 bool ForwardPlusRenderer::OnResize(u32 newWidth, u32 newHeight) noexcept {
@@ -384,9 +704,184 @@ bool ForwardPlusRenderer::OnResize(u32 newWidth, u32 newHeight) noexcept {
     return true;
 }
 
+u32 ForwardPlusRenderer::RegisterOptimizedMesh(const OptimizedMeshData& optimizedMesh) noexcept {
+    if (!m_initialized || m_device == nullptr) {
+        return 0U;
+    }
+
+    std::string valErr{};
+    if (!ValidateOptimizedMeshIntegrity(optimizedMesh, &valErr)) {
+        IX_LOG_WARN("ForwardPlusRenderer",
+                    "RegisterOptimizedMesh rejected invalid OptimizedMeshData: %s",
+                    valErr.empty() ? "validation failed" : valErr.c_str());
+        return 0U;
+    }
+
+    RhiBufferHandle vb{};
+    RhiBufferHandle ib{};
+    RhiBufferHandle mb{};
+    RhiBufferHandle mvb{};
+    RhiBufferHandle mtb{};
+
+    auto cleanupBuffers = [&]() noexcept {
+        DestroyBufferIfValid(*m_device, mtb);
+        DestroyBufferIfValid(*m_device, mvb);
+        DestroyBufferIfValid(*m_device, mb);
+        DestroyBufferIfValid(*m_device, ib);
+        DestroyBufferIfValid(*m_device, vb);
+    };
+
+    try {
+        // 1. Expand u32 index buffer contiguously in strict LOD -> Meshlet -> Triangle order
+        std::vector<u32>             expandedIndices{};
+        std::vector<GpuMeshLodEntry> lodEntries{};
+        std::vector<GpuMeshletEntry> meshletEntries{};
+
+        expandedIndices.reserve(optimizedMesh.lodIndices.size());
+        lodEntries.reserve(optimizedMesh.lods.size());
+        meshletEntries.reserve(optimizedMesh.meshlets.size());
+
+        for (const MeshLodLevel& srcLod : optimizedMesh.lods) {
+            GpuMeshLodEntry lodEntry{};
+            lodEntry.expandedIndexOffset = static_cast<u32>(expandedIndices.size());
+            lodEntry.meshletOffset       = static_cast<u32>(meshletEntries.size());
+            lodEntry.meshletCount        = srcLod.meshletCount;
+            lodEntry.screenError         = srcLod.screenError;
+
+            for (u32 m = 0U; m < srcLod.meshletCount; ++m) {
+                const MeshletDescriptor& desc = optimizedMesh.meshlets[srcLod.meshletOffset + m];
+
+                GpuMeshletEntry me{};
+                me.expandedIndexOffset = static_cast<u32>(expandedIndices.size());
+                me.expandedIndexCount  = desc.triangleCount * 3U;
+                me.boundingSphere      = desc.boundingSphere;
+                me.coneApexAndCutoff   = desc.coneApexAndCutoff;
+                me.coneAxisAndPad      = desc.coneAxisAndPad;
+
+                for (u32 t = 0U; t < desc.triangleCount; ++t) {
+                    const usize triBase = static_cast<usize>(desc.triangleOffset) + static_cast<usize>(t) * 3U;
+                    const u32   i0      = optimizedMesh.meshletVertices[desc.vertexOffset + optimizedMesh.meshletTriangles[triBase + 0U]];
+                    const u32   i1      = optimizedMesh.meshletVertices[desc.vertexOffset + optimizedMesh.meshletTriangles[triBase + 1U]];
+                    const u32   i2      = optimizedMesh.meshletVertices[desc.vertexOffset + optimizedMesh.meshletTriangles[triBase + 2U]];
+                    expandedIndices.push_back(i0);
+                    expandedIndices.push_back(i1);
+                    expandedIndices.push_back(i2);
+                }
+
+                meshletEntries.push_back(me);
+            }
+
+            lodEntry.expandedIndexCount = static_cast<u32>(expandedIndices.size()) - lodEntry.expandedIndexOffset;
+            lodEntries.push_back(lodEntry);
+        }
+
+        if (expandedIndices.empty() || lodEntries.empty() || meshletEntries.empty()) {
+            return 0U;
+        }
+
+        // 2. Allocate and upload GPU buffers (including meshlet SSBOs ready for M7-3 / Month 8)
+        const usize vbBytes  = optimizedMesh.vertices.size() * sizeof(Vertex3D);
+        const usize ibBytes  = expandedIndices.size() * sizeof(u32);
+        const usize mbBytes  = optimizedMesh.meshlets.size() * sizeof(MeshletDescriptor);
+        const usize mvbBytes = optimizedMesh.meshletVertices.size() * sizeof(u32);
+        const usize mtbBytes = optimizedMesh.meshletTriangles.size() * sizeof(u8);
+
+        const char* baseName = optimizedMesh.name.empty() ? "ForwardPlusOptMesh" : optimizedMesh.name.c_str();
+
+        vb = m_device->CreateBuffer(RhiBufferDesc{
+            vbBytes,
+            RhiBufferUsage::Vertex | RhiBufferUsage::Storage | RhiBufferUsage::TransferDst,
+            RhiMemoryUsage::GpuOnly,
+            baseName
+        });
+        ib = m_device->CreateBuffer(RhiBufferDesc{
+            ibBytes,
+            RhiBufferUsage::Index | RhiBufferUsage::TransferDst,
+            RhiMemoryUsage::GpuOnly,
+            baseName
+        });
+        mb = m_device->CreateBuffer(RhiBufferDesc{
+            mbBytes,
+            RhiBufferUsage::Storage | RhiBufferUsage::TransferDst,
+            RhiMemoryUsage::GpuOnly,
+            "ForwardPlusMeshletsSSBO"
+        });
+        mvb = m_device->CreateBuffer(RhiBufferDesc{
+            mvbBytes,
+            RhiBufferUsage::Storage | RhiBufferUsage::TransferDst,
+            RhiMemoryUsage::GpuOnly,
+            "ForwardPlusMeshletVerticesSSBO"
+        });
+        mtb = m_device->CreateBuffer(RhiBufferDesc{
+            mtbBytes,
+            RhiBufferUsage::Storage | RhiBufferUsage::TransferDst,
+            RhiMemoryUsage::GpuOnly,
+            "ForwardPlusMeshletTrianglesSSBO"
+        });
+
+        if (!vb.IsValid() || !ib.IsValid() || !mb.IsValid() || !mvb.IsValid() || !mtb.IsValid()) {
+            cleanupBuffers();
+            return 0U;
+        }
+
+        if (!m_device->UploadBufferData(vb, optimizedMesh.vertices.data(), vbBytes, 0U) ||
+            !m_device->UploadBufferData(ib, expandedIndices.data(), ibBytes, 0U) ||
+            !m_device->UploadBufferData(mb, optimizedMesh.meshlets.data(), mbBytes, 0U) ||
+            !m_device->UploadBufferData(mvb, optimizedMesh.meshletVertices.data(), mvbBytes, 0U) ||
+            !m_device->UploadBufferData(mtb, optimizedMesh.meshletTriangles.data(), mtbBytes, 0U)) {
+            cleanupBuffers();
+            return 0U;
+        }
+
+        GpuMeshEntry entry{};
+        entry.vertexBuffer          = vb;
+        entry.indexBuffer           = ib;
+        entry.meshletBuffer         = mb;
+        entry.meshletVertexBuffer   = mvb;
+        entry.meshletTriangleBuffer = mtb;
+        entry.indexCount            = lodEntries[0].expandedIndexCount;
+        entry.localBounds           = optimizedMesh.localBounds;
+        entry.boundingSphere        = optimizedMesh.boundingSphere;
+
+        AppendMeshletsToGlobalPool(optimizedMesh.vertices,
+                                   optimizedMesh.meshlets,
+                                   optimizedMesh.meshletVertices,
+                                   optimizedMesh.meshletTriangles,
+                                   entry.globalVertexBaseOffset,
+                                   entry.globalMeshletBaseOffset,
+                                   entry.globalMeshletVertexBaseOffset,
+                                   entry.globalMeshletTriangleBaseByteOffset);
+
+        for (usize l = 0U; l < lodEntries.size(); ++l) {
+            lodEntries[l].globalMeshletOffset = entry.globalMeshletBaseOffset + optimizedMesh.lods[l].meshletOffset;
+            lodEntries[l].globalMeshletCount  = optimizedMesh.lods[l].meshletCount;
+        }
+
+        entry.lods               = std::move(lodEntries);
+        entry.meshlets           = std::move(meshletEntries);
+        entry.lodQueryProxy.lods = optimizedMesh.lods;
+
+        m_meshes.push_back(std::move(entry));
+        return static_cast<u32>(m_meshes.size()); // 1-based ID
+    } catch (...) {
+        cleanupBuffers();
+        return 0U;
+    }
+}
+
 u32 ForwardPlusRenderer::RegisterMesh(const MeshData& mesh) noexcept {
     if (!m_initialized || m_device == nullptr || !mesh.IsValid()) {
         return 0U;
+    }
+
+    if (m_enableMeshletOptimization) {
+        OptimizedMeshData optimized{};
+        if (BuildOptimizedMesh(mesh, optimized, m_meshOptimizeOptions)) {
+            const u32 optId = RegisterOptimizedMesh(optimized);
+            if (optId != 0U) {
+                return optId;
+            }
+        }
     }
 
     const usize vbBytes = mesh.vertices.size() * sizeof(Vertex3D);
@@ -395,7 +890,7 @@ u32 ForwardPlusRenderer::RegisterMesh(const MeshData& mesh) noexcept {
     const char* name = mesh.name.empty() ? "ForwardPlusMesh" : mesh.name.c_str();
     const RhiBufferHandle vb = m_device->CreateBuffer(RhiBufferDesc{
         vbBytes,
-        RhiBufferUsage::Vertex | RhiBufferUsage::TransferDst,
+        RhiBufferUsage::Vertex | RhiBufferUsage::Storage | RhiBufferUsage::TransferDst,
         RhiMemoryUsage::GpuOnly,
         name
     });
@@ -423,12 +918,33 @@ u32 ForwardPlusRenderer::RegisterMesh(const MeshData& mesh) noexcept {
     }
 
     try {
-        m_meshes.push_back(GpuMeshEntry{
-            vb,
-            ib,
-            static_cast<u32>(mesh.indices.size()),
-            mesh.localBounds
+        const u32  idxCount = static_cast<u32>(mesh.indices.size());
+        const Vec4 sphere   = ComputeBoundingSphereFromAabb(mesh.localBounds);
+
+        GpuMeshEntry entry{};
+        entry.vertexBuffer   = vb;
+        entry.indexBuffer    = ib;
+        entry.indexCount     = idxCount;
+        entry.localBounds    = mesh.localBounds;
+        entry.boundingSphere = sphere;
+
+        u32 globalMeshletCount = 0U;
+        AppendRawFallbackToGlobalPool(mesh.vertices,
+                                      mesh.indices,
+                                      sphere,
+                                      entry.globalVertexBaseOffset,
+                                      entry.globalMeshletBaseOffset,
+                                      globalMeshletCount,
+                                      entry.globalMeshletVertexBaseOffset,
+                                      entry.globalMeshletTriangleBaseByteOffset);
+
+        entry.lods.push_back(GpuMeshLodEntry{
+            0U, idxCount, 0U, 1U, entry.globalMeshletBaseOffset, globalMeshletCount, 0.0f
         });
+        entry.meshlets.push_back(GpuMeshletEntry{0U, idxCount, sphere, Vec4{0.0f, 0.0f, 0.0f, 1.0f}, Vec4{0.0f, 0.0f, 0.0f, 0.0f}});
+        entry.lodQueryProxy.lods.push_back(MeshLodLevel{0U, idxCount, 0U, 1U, 0.0f, 0U});
+
+        m_meshes.push_back(std::move(entry));
         return static_cast<u32>(m_meshes.size()); // 1-based ID
     } catch (...) {
         m_device->DestroyBuffer(ib);
@@ -442,12 +958,158 @@ u32 ForwardPlusRenderer::RegisterBakedMesh(const BakedMeshView& meshView) noexce
         return 0U;
     }
 
+    if (meshView.HasMeshletsAndLods()) {
+        if (meshView.meshletVertices.empty() || meshView.meshletTriangles.empty()) {
+            return 0U;
+        }
+
+        RhiBufferHandle vb{};
+        RhiBufferHandle ib{};
+        RhiBufferHandle mb{};
+        RhiBufferHandle mvb{};
+        RhiBufferHandle mtb{};
+
+        auto cleanupBuffers = [&]() noexcept {
+            DestroyBufferIfValid(*m_device, mtb);
+            DestroyBufferIfValid(*m_device, mvb);
+            DestroyBufferIfValid(*m_device, mb);
+            DestroyBufferIfValid(*m_device, ib);
+            DestroyBufferIfValid(*m_device, vb);
+        };
+
+        try {
+            std::vector<GpuMeshLodEntry> lodEntries{};
+            std::vector<GpuMeshletEntry> meshletEntries{};
+            lodEntries.reserve(meshView.lods.size());
+            meshletEntries.reserve(meshView.meshlets.size());
+
+            for (const MeshLodLevel& srcLod : meshView.lods) {
+                if (srcLod.meshletCount == 0U ||
+                    static_cast<u64>(srcLod.meshletOffset) + static_cast<u64>(srcLod.meshletCount) >
+                        static_cast<u64>(meshView.meshlets.size())) {
+                    return 0U;
+                }
+
+                GpuMeshLodEntry lodEntry{};
+                lodEntry.expandedIndexOffset = srcLod.indexOffset;
+                lodEntry.expandedIndexCount  = srcLod.indexCount;
+                lodEntry.meshletOffset       = static_cast<u32>(meshletEntries.size());
+                lodEntry.meshletCount        = srcLod.meshletCount;
+                lodEntry.screenError         = srcLod.screenError;
+
+                u32 runningIndexOffset = srcLod.indexOffset;
+                for (u32 m = 0U; m < srcLod.meshletCount; ++m) {
+                    const MeshletDescriptor& desc = meshView.meshlets[static_cast<usize>(srcLod.meshletOffset) + m];
+                    GpuMeshletEntry me{};
+                    me.expandedIndexOffset = runningIndexOffset;
+                    me.expandedIndexCount  = desc.triangleCount * 3U;
+                    me.boundingSphere      = desc.boundingSphere;
+                    me.coneApexAndCutoff   = desc.coneApexAndCutoff;
+                    me.coneAxisAndPad      = desc.coneAxisAndPad;
+                    runningIndexOffset    += me.expandedIndexCount;
+                    meshletEntries.push_back(me);
+                }
+
+                lodEntries.push_back(lodEntry);
+            }
+
+            if (lodEntries.empty() || meshletEntries.empty()) {
+                return 0U;
+            }
+
+            const usize vbBytes  = meshView.vertices.size() * sizeof(Vertex3D);
+            const usize ibBytes  = meshView.indices.size() * sizeof(u32);
+            const usize mbBytes  = meshView.meshlets.size() * sizeof(MeshletDescriptor);
+            const usize mvbBytes = meshView.meshletVertices.size() * sizeof(u32);
+            const usize mtbBytes = meshView.meshletTriangles.size() * sizeof(u8);
+
+            vb = m_device->CreateBuffer(RhiBufferDesc{
+                vbBytes,
+                RhiBufferUsage::Vertex | RhiBufferUsage::Storage | RhiBufferUsage::TransferDst,
+                RhiMemoryUsage::GpuOnly,
+                "ForwardPlusBakedMeshV2VB"
+            });
+            ib = m_device->CreateBuffer(RhiBufferDesc{
+                ibBytes,
+                RhiBufferUsage::Index | RhiBufferUsage::TransferDst,
+                RhiMemoryUsage::GpuOnly,
+                "ForwardPlusBakedMeshV2IB"
+            });
+            mb = m_device->CreateBuffer(RhiBufferDesc{
+                mbBytes,
+                RhiBufferUsage::Storage | RhiBufferUsage::TransferDst,
+                RhiMemoryUsage::GpuOnly,
+                "ForwardPlusBakedMeshletsSSBO"
+            });
+            mvb = m_device->CreateBuffer(RhiBufferDesc{
+                mvbBytes,
+                RhiBufferUsage::Storage | RhiBufferUsage::TransferDst,
+                RhiMemoryUsage::GpuOnly,
+                "ForwardPlusBakedMeshletVerticesSSBO"
+            });
+            mtb = m_device->CreateBuffer(RhiBufferDesc{
+                mtbBytes,
+                RhiBufferUsage::Storage | RhiBufferUsage::TransferDst,
+                RhiMemoryUsage::GpuOnly,
+                "ForwardPlusBakedMeshletTrianglesSSBO"
+            });
+
+            if (!vb.IsValid() || !ib.IsValid() || !mb.IsValid() || !mvb.IsValid() || !mtb.IsValid()) {
+                cleanupBuffers();
+                return 0U;
+            }
+
+            if (!m_device->UploadBufferData(vb, meshView.vertices.data(), vbBytes, 0U) ||
+                !m_device->UploadBufferData(ib, meshView.indices.data(), ibBytes, 0U) ||
+                !m_device->UploadBufferData(mb, meshView.meshlets.data(), mbBytes, 0U) ||
+                !m_device->UploadBufferData(mvb, meshView.meshletVertices.data(), mvbBytes, 0U) ||
+                !m_device->UploadBufferData(mtb, meshView.meshletTriangles.data(), mtbBytes, 0U)) {
+                cleanupBuffers();
+                return 0U;
+            }
+
+            GpuMeshEntry entry{};
+            entry.vertexBuffer          = vb;
+            entry.indexBuffer           = ib;
+            entry.meshletBuffer         = mb;
+            entry.meshletVertexBuffer   = mvb;
+            entry.meshletTriangleBuffer = mtb;
+            entry.indexCount            = lodEntries[0].expandedIndexCount;
+            entry.localBounds           = meshView.localBounds;
+            entry.boundingSphere        = meshView.boundingSphere;
+
+            AppendMeshletsToGlobalPool(meshView.vertices,
+                                       meshView.meshlets,
+                                       meshView.meshletVertices,
+                                       meshView.meshletTriangles,
+                                       entry.globalVertexBaseOffset,
+                                       entry.globalMeshletBaseOffset,
+                                       entry.globalMeshletVertexBaseOffset,
+                                       entry.globalMeshletTriangleBaseByteOffset);
+
+            for (usize l = 0U; l < lodEntries.size(); ++l) {
+                lodEntries[l].globalMeshletOffset = entry.globalMeshletBaseOffset + meshView.lods[l].meshletOffset;
+                lodEntries[l].globalMeshletCount  = meshView.lods[l].meshletCount;
+            }
+
+            entry.lods     = std::move(lodEntries);
+            entry.meshlets = std::move(meshletEntries);
+            entry.lodQueryProxy.lods.assign(meshView.lods.begin(), meshView.lods.end());
+
+            m_meshes.push_back(std::move(entry));
+            return static_cast<u32>(m_meshes.size()); // 1-based ID
+        } catch (...) {
+            cleanupBuffers();
+            return 0U;
+        }
+    }
+
     const usize vbBytes = meshView.vertices.size() * sizeof(Vertex3D);
     const usize ibBytes = meshView.indices.size() * sizeof(u32);
 
     const RhiBufferHandle vb = m_device->CreateBuffer(RhiBufferDesc{
         vbBytes,
-        RhiBufferUsage::Vertex | RhiBufferUsage::TransferDst,
+        RhiBufferUsage::Vertex | RhiBufferUsage::Storage | RhiBufferUsage::TransferDst,
         RhiMemoryUsage::GpuOnly,
         "ForwardPlusBakedMeshVB"
     });
@@ -475,18 +1137,64 @@ u32 ForwardPlusRenderer::RegisterBakedMesh(const BakedMeshView& meshView) noexce
     }
 
     try {
-        m_meshes.push_back(GpuMeshEntry{
-            vb,
-            ib,
-            static_cast<u32>(meshView.indices.size()),
-            meshView.localBounds
+        const u32  idxCount = static_cast<u32>(meshView.indices.size());
+        const Vec4 sphere   = ComputeBoundingSphereFromAabb(meshView.localBounds);
+
+        GpuMeshEntry entry{};
+        entry.vertexBuffer   = vb;
+        entry.indexBuffer    = ib;
+        entry.indexCount     = idxCount;
+        entry.localBounds    = meshView.localBounds;
+        entry.boundingSphere = sphere;
+
+        u32 globalMeshletCount = 0U;
+        AppendRawFallbackToGlobalPool(meshView.vertices,
+                                      meshView.indices,
+                                      sphere,
+                                      entry.globalVertexBaseOffset,
+                                      entry.globalMeshletBaseOffset,
+                                      globalMeshletCount,
+                                      entry.globalMeshletVertexBaseOffset,
+                                      entry.globalMeshletTriangleBaseByteOffset);
+
+        entry.lods.push_back(GpuMeshLodEntry{
+            0U, idxCount, 0U, 1U, entry.globalMeshletBaseOffset, globalMeshletCount, 0.0f
         });
+        entry.meshlets.push_back(GpuMeshletEntry{0U, idxCount, sphere, Vec4{0.0f, 0.0f, 0.0f, 1.0f}, Vec4{0.0f, 0.0f, 0.0f, 0.0f}});
+        entry.lodQueryProxy.lods.push_back(MeshLodLevel{0U, idxCount, 0U, 1U, 0.0f, 0U});
+
+        m_meshes.push_back(std::move(entry));
         return static_cast<u32>(m_meshes.size()); // 1-based ID
     } catch (...) {
         m_device->DestroyBuffer(ib);
         m_device->DestroyBuffer(vb);
         return 0U;
     }
+}
+
+u32 ForwardPlusRenderer::GetMeshLodCount(u32 meshAssetId) const noexcept {
+    if (meshAssetId == 0U || static_cast<usize>(meshAssetId) > m_meshes.size()) {
+        return 0U;
+    }
+    return static_cast<u32>(m_meshes[static_cast<usize>(meshAssetId - 1U)].lods.size());
+}
+
+u32 ForwardPlusRenderer::GetMeshTotalMeshletCount(u32 meshAssetId) const noexcept {
+    if (meshAssetId == 0U || static_cast<usize>(meshAssetId) > m_meshes.size()) {
+        return 0U;
+    }
+    return static_cast<u32>(m_meshes[static_cast<usize>(meshAssetId - 1U)].meshlets.size());
+}
+
+u32 ForwardPlusRenderer::GetMeshLodMeshletCount(u32 meshAssetId, u32 lodIndex) const noexcept {
+    if (meshAssetId == 0U || static_cast<usize>(meshAssetId) > m_meshes.size()) {
+        return 0U;
+    }
+    const GpuMeshEntry& mesh = m_meshes[static_cast<usize>(meshAssetId - 1U)];
+    if (static_cast<usize>(lodIndex) >= mesh.lods.size()) {
+        return 0U;
+    }
+    return mesh.lods[static_cast<usize>(lodIndex)].meshletCount;
 }
 
 u32 ForwardPlusRenderer::RegisterTexture(const ImageData& image,
@@ -681,6 +1389,11 @@ GltfUploadResult ForwardPlusRenderer::UploadBakedPakScene(const PakArchive& pak,
                 return result;
             }
             ++result.uploadedMeshes;
+            if (meshView.HasMeshletsAndLods()) {
+                ++result.uploadedMeshV2Count;
+                result.uploadedLodCount     += static_cast<u32>(meshView.lods.size());
+                result.uploadedMeshletCount += static_cast<u32>(meshView.meshlets.size());
+            }
         }
 
         // 2. Upload & cache baked textures with tier mip-skip and safe fallback on unsupported formats
@@ -1080,13 +1793,32 @@ bool ForwardPlusRenderer::RenderFrameInternal(IRhiCommandList& cmd,
     const SceneUniformData sceneUbo = BuildSceneUniform(
         camera, sunDir, sunColor, sunIntensity, config.ambientStrength, config.timeSeconds);
 
-    // 3. Collect renderable meshes: CPU Frustum Culling for camera, full set for CSM shadow casters
+    // 3. Collect renderable meshes: live LOD selection, CPU object frustum culling, and Primary vs. Mesh Shader submission
     m_drawItemsScratch.clear();
     m_shadowItemsScratch.clear();
+    m_meshObjectsScratch.clear();
+    m_meshDispatchScratch.clear();
+    ++m_frameCounter;
 
-    const Frustum frustum = camera.ComputeFrustum();
-    const u32     matCount = m_materials.GetRegisteredMaterialCount();
-    u32           culledMeshes = 0U;
+    const bool useMeshShaders = (config.geometryPath != GeometryPipelinePath::PrimaryVertex) &&
+                                SupportsMeshShaderPath();
+
+    const Frustum frustum         = camera.ComputeFrustum();
+    const Vec3    cameraPos       = camera.GetPosition();
+    const Vec3    cameraForward   = camera.GetForward();
+    const bool    isOrthoCam      = (camera.GetProjection() == CameraProjection::Orthographic);
+    const f32     cameraFovY      = camera.GetFovYRadians();
+    const f32     viewportHeight  = static_cast<f32>(m_height);
+    const u32     matCount        = m_materials.GetRegisteredMaterialCount();
+    const bool    perMeshletMode  = (config.debugMode == ForwardPlusDebugMode::MeshletId);
+
+    u32                                submittedMeshes = 0U;
+    u32                                culledMeshes    = 0U;
+    u32                                totalMeshlets   = 0U;
+    u32                                visibleMeshlets = 0U;
+    u32                                culledMeshlets  = 0U;
+    u32                                visitedEntities = 0U;
+    std::array<u32, kMaxMeshLodLevels> lodEntityCounts{};
 
     const auto meshView = scene.GetRegistry().view<const TransformComponent, const MeshComponent>();
     for (const Entity entity : meshView) {
@@ -1098,18 +1830,64 @@ bool ForwardPlusRenderer::RenderFrameInternal(IRhiCommandList& cmd,
         }
 
         const GpuMeshEntry& gpuMesh = m_meshes[static_cast<usize>(meshComp.meshAssetId - 1U)];
-        const u32 matId = (meshComp.materialAssetId < matCount) ? meshComp.materialAssetId : 0U;
+        if (gpuMesh.lods.empty()) {
+            continue;
+        }
+
+        ++visitedEntities;
+        const u32  matId = (meshComp.materialAssetId < matCount) ? meshComp.materialAssetId : 0U;
         const bool isDoubleSided =
             (static_cast<usize>(matId) < m_materialRecords.size()) ? m_materialRecords[matId].data.doubleSided : false;
 
-        // Shadow casters are not frustum-culled by the camera so off-screen geometry still casts shadows inward
+        const Mat4& world    = tfComp.worldMatrix;
+        const f32   sx       = glm::length(Vec3(world[0]));
+        const f32   sy       = glm::length(Vec3(world[1]));
+        const f32   sz       = glm::length(Vec3(world[2]));
+        const f32   maxScale = std::max({sx, sy, sz});
+        const f32   minScale = std::min({sx, sy, sz});
+        const f32   det3     = glm::determinant(Mat3(world));
+
+        // Select discrete LOD (consistent between ZPrepass, ForwardPlusOpaque, and ShadowMapPass)
+        const u32 lodCount = static_cast<u32>(gpuMesh.lods.size());
+        const u32 entKey   = static_cast<u32>(entt::to_integral(entity));
+        u32       lodIndex = 0U;
+        if (config.forcedLod >= 0) {
+            lodIndex = std::min(static_cast<u32>(config.forcedLod), lodCount - 1U);
+        } else if (config.enableLodSelection && lodCount > 1U) {
+            const Vec3 localCenter{gpuMesh.boundingSphere.x, gpuMesh.boundingSphere.y, gpuMesh.boundingSphere.z};
+            const Vec3 worldCenter = Vec3(world * Vec4(localCenter, 1.0f));
+            const f32  worldRadius = gpuMesh.boundingSphere.w * maxScale;
+            const f32  distance    = std::max(glm::length(worldCenter - cameraPos) - worldRadius, 0.05f);
+
+            u32 prevLod = 0U;
+            if (const auto it = m_entityLodCache.find(entKey); it != m_entityLodCache.end()) {
+                prevLod = it->second.lod;
+            }
+            lodIndex = SelectMeshLodByProjectedError(gpuMesh.lodQueryProxy,
+                                                     distance,
+                                                     maxScale,
+                                                     cameraFovY,
+                                                     viewportHeight,
+                                                     config.lodMaxPixelError,
+                                                     prevLod,
+                                                     config.lodHysteresis);
+            lodIndex = std::min(lodIndex, lodCount - 1U);
+            m_entityLodCache[entKey] = EntityLodCacheEntry{lodIndex, m_frameCounter};
+        } else {
+            m_entityLodCache[entKey] = EntityLodCacheEntry{0U, m_frameCounter};
+        }
+
+        const GpuMeshLodEntry& lod = gpuMesh.lods[static_cast<usize>(lodIndex)];
+
+        // Shadow casters use the resolved LOD and are not frustum-culled by the camera
         if (sunCastsShadows && m_shadowPass.IsActive()) {
             ShadowDrawItem shadowItem{};
             shadowItem.vertexBuffer  = gpuMesh.vertexBuffer;
             shadowItem.indexBuffer   = gpuMesh.indexBuffer;
-            shadowItem.indexCount    = gpuMesh.indexCount;
+            shadowItem.indexCount    = lod.expandedIndexCount;
+            shadowItem.firstIndex    = lod.expandedIndexOffset;
             shadowItem.useU16Indices = false;
-            shadowItem.model         = tfComp.worldMatrix;
+            shadowItem.model         = world;
             shadowItem.doubleSided   = isDoubleSided;
             m_shadowItemsScratch.push_back(shadowItem);
         }
@@ -1117,7 +1895,7 @@ bool ForwardPlusRenderer::RenderFrameInternal(IRhiCommandList& cmd,
         if (config.enableFrustumCulling) {
             const AABB& boundsSrc = meshComp.localBounds.IsValid() ? meshComp.localBounds : gpuMesh.localBounds;
             if (boundsSrc.IsValid()) {
-                const AABB worldBounds = boundsSrc.TransformBy(tfComp.worldMatrix);
+                const AABB worldBounds = boundsSrc.TransformBy(world);
                 if (!frustum.IntersectsAABB(worldBounds)) {
                     ++culledMeshes;
                     continue;
@@ -1125,15 +1903,173 @@ bool ForwardPlusRenderer::RenderFrameInternal(IRhiCommandList& cmd,
             }
         }
 
-        ForwardPlusBindlessDrawItem drawItem{};
-        drawItem.pushConstants = BuildObjectPushConstants(tfComp.worldMatrix);
-        drawItem.vertexBuffer  = gpuMesh.vertexBuffer;
-        drawItem.indexBuffer   = gpuMesh.indexBuffer;
-        drawItem.indexCount    = gpuMesh.indexCount;
-        drawItem.materialId    = matId;
-        drawItem.useU16Indices = false;
-        drawItem.doubleSided   = isDoubleSided;
-        m_drawItemsScratch.push_back(drawItem);
+        ++submittedMeshes;
+        if (lodIndex < kMaxMeshLodLevels) {
+            ++lodEntityCounts[lodIndex];
+        }
+
+        const ObjectPushConstants basePc = BuildObjectPushConstants(world);
+        const Mat3                world3 = Mat3(world);
+        const bool canConeCull           = !isDoubleSided &&
+                                           (det3 > 0.0f) &&
+                                           (minScale > 1e-5f) &&
+                                           ((maxScale / minScale) <= 1.05f);
+
+        if (useMeshShaders) {
+            totalMeshlets   += lod.globalMeshletCount;
+            visibleMeshlets += lod.globalMeshletCount; // Meshlet culling runs on GPU in meshlet_opportunistic.task
+
+            if (lod.globalMeshletCount > 0U) {
+                const u32 objIndex = static_cast<u32>(m_meshObjectsScratch.size());
+                GpuMeshShaderDrawObject obj{};
+                obj.model                         = basePc.model;
+                obj.normalMatrix                  = basePc.normalMatrix;
+                obj.normalMatrix[3][3]            = maxScale;
+                obj.materialId                    = matId;
+                obj.lodLevel                      = lodIndex;
+                obj.meshletOffset                 = lod.globalMeshletOffset;
+                obj.meshletCount                  = lod.globalMeshletCount;
+                obj.vertexBaseOffset              = gpuMesh.globalVertexBaseOffset;
+                obj.meshletVertexBaseOffset       = gpuMesh.globalMeshletVertexBaseOffset;
+                obj.meshletTriangleBaseByteOffset = gpuMesh.globalMeshletTriangleBaseByteOffset;
+                obj.cullFlags                     = ((canConeCull && !isOrthoCam) ? 1U : 0U) |
+                                                    (isDoubleSided ? 2U : 0U);
+                m_meshObjectsScratch.push_back(obj);
+
+                ForwardPlusMeshShaderDispatchItem disp{};
+                disp.drawObjectIndex = objIndex;
+                disp.meshletCount    = lod.globalMeshletCount;
+                disp.doubleSided     = isDoubleSided;
+                m_meshDispatchScratch.push_back(disp);
+            }
+            continue;
+        }
+
+        totalMeshlets += lod.meshletCount;
+
+        auto isMeshletCulled = [&](const GpuMeshletEntry& me) noexcept -> bool {
+            // 1. Frustum sphere test
+            if (config.enableFrustumCulling && me.boundingSphere.w > 0.0f) {
+                const Vec3 mWorldCenter = Vec3(world * Vec4(me.boundingSphere.x, me.boundingSphere.y, me.boundingSphere.z, 1.0f));
+                const f32  mWorldRadius = me.boundingSphere.w * maxScale;
+                if (!FrustumIntersectsSphere(frustum, mWorldCenter, mWorldRadius)) {
+                    return true;
+                }
+            }
+
+            // 2. Backface normal-cone culling (disabled for double-sided, non-uniform scale, mirrored, or degenerate cone)
+            if (canConeCull && me.coneApexAndCutoff.w < 1.0f) {
+                const Vec3 rawAxis = world3 * Vec3(me.coneAxisAndPad.x, me.coneAxisAndPad.y, me.coneAxisAndPad.z);
+                const f32  axisLen = glm::length(rawAxis);
+                if (axisLen > 1e-5f) {
+                    const Vec3 worldAxis = rawAxis / axisLen;
+                    if (isOrthoCam) {
+                        if (glm::dot(cameraForward, worldAxis) >= me.coneApexAndCutoff.w) {
+                            return true;
+                        }
+                    } else {
+                        const Vec3 worldApex = Vec3(world * Vec4(me.coneApexAndCutoff.x, me.coneApexAndCutoff.y, me.coneApexAndCutoff.z, 1.0f));
+                        const Vec3 toApex    = worldApex - cameraPos;
+                        const f32  dist      = glm::length(toApex);
+                        if (dist > 1e-5f && glm::dot(toApex, worldAxis) >= me.coneApexAndCutoff.w * dist) {
+                            return true;
+                        }
+                    }
+                }
+            }
+
+            return false;
+        };
+
+        if (perMeshletMode) {
+            for (u32 m = 0U; m < lod.meshletCount; ++m) {
+                const u32              mIdx = lod.meshletOffset + m;
+                const GpuMeshletEntry& me   = gpuMesh.meshlets[static_cast<usize>(mIdx)];
+                if (config.enableMeshletCulling && isMeshletCulled(me)) {
+                    ++culledMeshlets;
+                    continue;
+                }
+                ++visibleMeshlets;
+                ForwardPlusBindlessDrawItem drawItem{};
+                drawItem.pushConstants = PackObjectPushConstants(basePc.model, basePc.normalMatrix, matId, lodIndex, mIdx);
+                drawItem.vertexBuffer  = gpuMesh.vertexBuffer;
+                drawItem.indexBuffer   = gpuMesh.indexBuffer;
+                drawItem.indexCount    = me.expandedIndexCount;
+                drawItem.firstIndex    = me.expandedIndexOffset;
+                drawItem.materialId    = matId;
+                drawItem.useU16Indices = false;
+                drawItem.doubleSided   = isDoubleSided;
+                m_drawItemsScratch.push_back(drawItem);
+            }
+        } else if (!config.enableMeshletCulling) {
+            visibleMeshlets += lod.meshletCount;
+            ForwardPlusBindlessDrawItem drawItem{};
+            drawItem.pushConstants = PackObjectPushConstants(basePc.model, basePc.normalMatrix, matId, lodIndex, lod.meshletOffset);
+            drawItem.vertexBuffer  = gpuMesh.vertexBuffer;
+            drawItem.indexBuffer   = gpuMesh.indexBuffer;
+            drawItem.indexCount    = lod.expandedIndexCount;
+            drawItem.firstIndex    = lod.expandedIndexOffset;
+            drawItem.materialId    = matId;
+            drawItem.useU16Indices = false;
+            drawItem.doubleSided   = isDoubleSided;
+            m_drawItemsScratch.push_back(drawItem);
+        } else {
+            // Coalesce contiguous visible meshlets into minimal DrawIndexed spans
+            bool hasOpenRange = false;
+            u32  rangeFirst   = 0U;
+            u32  rangeCount   = 0U;
+            u32  rangeFirstId = 0U;
+
+            auto flushRange = [&]() {
+                if (!hasOpenRange || rangeCount == 0U) {
+                    return;
+                }
+                ForwardPlusBindlessDrawItem drawItem{};
+                drawItem.pushConstants = PackObjectPushConstants(basePc.model, basePc.normalMatrix, matId, lodIndex, rangeFirstId);
+                drawItem.vertexBuffer  = gpuMesh.vertexBuffer;
+                drawItem.indexBuffer   = gpuMesh.indexBuffer;
+                drawItem.indexCount    = rangeCount;
+                drawItem.firstIndex    = rangeFirst;
+                drawItem.materialId    = matId;
+                drawItem.useU16Indices = false;
+                drawItem.doubleSided   = isDoubleSided;
+                m_drawItemsScratch.push_back(drawItem);
+                hasOpenRange = false;
+                rangeCount   = 0U;
+            };
+
+            for (u32 m = 0U; m < lod.meshletCount; ++m) {
+                const u32              mIdx = lod.meshletOffset + m;
+                const GpuMeshletEntry& me   = gpuMesh.meshlets[static_cast<usize>(mIdx)];
+                if (isMeshletCulled(me)) {
+                    ++culledMeshlets;
+                    flushRange();
+                    continue;
+                }
+                ++visibleMeshlets;
+                if (hasOpenRange && (rangeFirst + rangeCount == me.expandedIndexOffset)) {
+                    rangeCount += me.expandedIndexCount;
+                } else {
+                    flushRange();
+                    hasOpenRange = true;
+                    rangeFirst   = me.expandedIndexOffset;
+                    rangeCount   = me.expandedIndexCount;
+                    rangeFirstId = mIdx;
+                }
+            }
+            flushRange();
+        }
+    }
+
+    // Prune destroyed entities from LOD hysteresis cache when stale entries accumulate
+    if (m_entityLodCache.size() > static_cast<usize>(visitedEntities) + 64U) {
+        for (auto it = m_entityLodCache.begin(); it != m_entityLodCache.end(); ) {
+            if (it->second.lastFrame != m_frameCounter) {
+                it = m_entityLodCache.erase(it);
+            } else {
+                ++it;
+            }
+        }
     }
 
     // 4. Pre-bind PostProcess descriptors OUTSIDE any RenderPass (0 updates in steady state)
@@ -1151,6 +2087,9 @@ bool ForwardPlusRenderer::RenderFrameInternal(IRhiCommandList& cmd,
 
     ShadowSettings effectiveShadows = config.shadows;
     effectiveShadows.enabled        = sunCastsShadows;
+    if (config.debugMode == ForwardPlusDebugMode::CsmCascades) {
+        effectiveShadows.debugCascades = true;
+    }
 
     RgTextureHandle rgShadow{};
     if (!m_shadowPass.AddToRenderGraph(*m_renderGraph,
@@ -1208,21 +2147,114 @@ bool ForwardPlusRenderer::RenderFrameInternal(IRhiCommandList& cmd,
         return false;
     }
 
-    if (!m_forwardPlusPass.AddBindlessToRenderGraph(*m_renderGraph,
-                                                    slot,
-                                                    sceneUbo,
-                                                    clusterHandles,
-                                                    m_materials,
-                                                    rgHdr,
-                                                    rgDepth,
-                                                    m_drawItemsScratch,
-                                                    config.enableDepthPrepass,
-                                                    config.clearColor,
-                                                    &m_shadowPass,
-                                                    rgShadow,
-                                                    config.wireframe)) {
-        IX_LOG_ERROR("ForwardPlusRenderer", "ForwardPlusPass::AddBindlessToRenderGraph failed.");
-        return false;
+    if (useMeshShaders) {
+        ForwardPlusMeshShaderGeometryHandles geomHandles{};
+        if (!m_meshObjectsScratch.empty()) {
+            const u32 objCount = static_cast<u32>(m_meshObjectsScratch.size());
+            if (!EnsureMeshShaderBuffersReady(slot, objCount)) {
+                IX_LOG_ERROR("ForwardPlusRenderer", "Failed to prepare global/frame Mesh Shader geometry buffers.");
+                return false;
+            }
+
+            GpuMeshShaderFrameHeader header{};
+            for (u32 p = 0U; p < 6U; ++p) {
+                header.frustumPlanes[p] = Vec4{
+                    frustum.planes[p].normal.x,
+                    frustum.planes[p].normal.y,
+                    frustum.planes[p].normal.z,
+                    frustum.planes[p].distance
+                };
+            }
+            header.cameraPositionAndFlags = Vec4{cameraPos.x, cameraPos.y, cameraPos.z, 0.0f};
+            header.enableFrustumCull      = config.enableFrustumCulling ? 1U : 0U;
+            header.enableConeCull         = config.enableMeshletCulling ? 1U : 0U;
+            header.objectCount            = objCount;
+            header.pad0                   = 0U;
+
+            const usize objectsBytes = static_cast<usize>(objCount) * sizeof(GpuMeshShaderDrawObject);
+            const usize totalBytes   = sizeof(GpuMeshShaderFrameHeader) + objectsBytes;
+            m_meshFrameUploadStaging.resize(totalBytes);
+            std::memcpy(m_meshFrameUploadStaging.data(), &header, sizeof(GpuMeshShaderFrameHeader));
+            std::memcpy(m_meshFrameUploadStaging.data() + sizeof(GpuMeshShaderFrameHeader),
+                        m_meshObjectsScratch.data(),
+                        objectsBytes);
+
+            if (!m_device->UploadBufferData(m_meshFrameObjectBuffers[slot],
+                                            m_meshFrameUploadStaging.data(),
+                                            totalBytes,
+                                            0U)) {
+                IX_LOG_ERROR("ForwardPlusRenderer", "Failed to upload MeshShaderFrameAndObjectsSSBO.");
+                return false;
+            }
+
+            const usize frameBufBytes = sizeof(GpuMeshShaderFrameHeader) +
+                                        static_cast<usize>(m_meshFrameObjectCapacities[slot]) * sizeof(GpuMeshShaderDrawObject);
+            geomHandles.frameObjects = m_renderGraph->ImportBuffer(
+                "MeshShaderFrameObjects",
+                m_meshFrameObjectBuffers[slot],
+                RhiBufferDesc{frameBufBytes, RhiBufferUsage::Storage, RhiMemoryUsage::CpuToGpu, "MeshShaderFrameObjects"},
+                RhiPipelineStageFlags::Host,
+                RhiAccessFlags::HostWrite);
+            geomHandles.globalVertices = m_renderGraph->ImportBuffer(
+                "GlobalMeshVertices",
+                m_globalVertexBuffer,
+                RhiBufferDesc{m_globalVertexBufferBytes, RhiBufferUsage::Storage | RhiBufferUsage::TransferDst, RhiMemoryUsage::GpuOnly, "GlobalMeshVertices"},
+                RhiPipelineStageFlags::Transfer,
+                RhiAccessFlags::TransferWrite);
+            geomHandles.globalMeshlets = m_renderGraph->ImportBuffer(
+                "GlobalMeshlets",
+                m_globalMeshletBuffer,
+                RhiBufferDesc{m_globalMeshletBufferBytes, RhiBufferUsage::Storage | RhiBufferUsage::TransferDst, RhiMemoryUsage::GpuOnly, "GlobalMeshlets"},
+                RhiPipelineStageFlags::Transfer,
+                RhiAccessFlags::TransferWrite);
+            geomHandles.globalMeshletVertices = m_renderGraph->ImportBuffer(
+                "GlobalMeshletVertices",
+                m_globalMeshletVertexBuffer,
+                RhiBufferDesc{m_globalMeshletVertexBufferBytes, RhiBufferUsage::Storage | RhiBufferUsage::TransferDst, RhiMemoryUsage::GpuOnly, "GlobalMeshletVertices"},
+                RhiPipelineStageFlags::Transfer,
+                RhiAccessFlags::TransferWrite);
+            geomHandles.globalMeshletTriangles = m_renderGraph->ImportBuffer(
+                "GlobalMeshletTriangles",
+                m_globalMeshletTriangleBuffer,
+                RhiBufferDesc{m_globalMeshletTriangleBufferBytes, RhiBufferUsage::Storage | RhiBufferUsage::TransferDst, RhiMemoryUsage::GpuOnly, "GlobalMeshletTriangles"},
+                RhiPipelineStageFlags::Transfer,
+                RhiAccessFlags::TransferWrite);
+        }
+
+        if (!m_forwardPlusPass.AddMeshShaderToRenderGraph(*m_renderGraph,
+                                                          slot,
+                                                          sceneUbo,
+                                                          clusterHandles,
+                                                          m_materials,
+                                                          geomHandles,
+                                                          rgHdr,
+                                                          rgDepth,
+                                                          m_meshDispatchScratch,
+                                                          config.enableDepthPrepass,
+                                                          config.clearColor,
+                                                          &m_shadowPass,
+                                                          rgShadow,
+                                                          config.wireframe)) {
+            IX_LOG_ERROR("ForwardPlusRenderer", "ForwardPlusPass::AddMeshShaderToRenderGraph failed.");
+            return false;
+        }
+    } else {
+        if (!m_forwardPlusPass.AddBindlessToRenderGraph(*m_renderGraph,
+                                                        slot,
+                                                        sceneUbo,
+                                                        clusterHandles,
+                                                        m_materials,
+                                                        rgHdr,
+                                                        rgDepth,
+                                                        m_drawItemsScratch,
+                                                        config.enableDepthPrepass,
+                                                        config.clearColor,
+                                                        &m_shadowPass,
+                                                        rgShadow,
+                                                        config.wireframe)) {
+            IX_LOG_ERROR("ForwardPlusRenderer", "ForwardPlusPass::AddBindlessToRenderGraph failed.");
+            return false;
+        }
     }
 
     if (!m_postProcess.AddToRenderGraph(*m_renderGraph, slot, rgHdr, rgOutput, effectivePost)) {
@@ -1242,12 +2274,19 @@ bool ForwardPlusRenderer::RenderFrameInternal(IRhiCommandList& cmd,
 
     const RgCompiledStats& rgStats = m_renderGraph->GetCompiledStats();
     FrameCpuStats&         cpu     = m_frameCpuStats[slot];
-    cpu.submittedMeshes            = static_cast<u32>(m_drawItemsScratch.size());
+    cpu.submittedMeshes            = submittedMeshes;
     cpu.culledMeshes               = culledMeshes;
     cpu.shadowCasters              = static_cast<u32>(m_shadowItemsScratch.size());
     cpu.activeLocalLights          = activeLocalLights;
     cpu.executedGraphPasses        = rgStats.executedPasses;
     cpu.culledGraphPasses          = rgStats.culledPasses;
+    cpu.totalMeshlets               = totalMeshlets;
+    cpu.visibleMeshlets             = visibleMeshlets;
+    cpu.culledMeshlets              = culledMeshlets;
+    cpu.submittedMeshletDraws       = useMeshShaders ? 0U : static_cast<u32>(m_drawItemsScratch.size());
+    cpu.meshShaderPathActive        = useMeshShaders;
+    cpu.submittedMeshTaskDispatches = useMeshShaders ? static_cast<u32>(m_meshDispatchScratch.size()) : 0U;
+    cpu.lodEntityCounts             = lodEntityCounts;
 
     return true;
 }
@@ -1262,13 +2301,20 @@ bool ForwardPlusRenderer::CollectFrameMetrics(u32 completedFrameIndex,
     const u32            slot = completedFrameIndex % kRgMaxFramesInFlight;
     const FrameCpuStats& cpu  = m_frameCpuStats[slot];
 
-    outMetrics.submittedMeshes     = cpu.submittedMeshes;
-    outMetrics.culledMeshes        = cpu.culledMeshes;
-    outMetrics.shadowCasters       = cpu.shadowCasters;
-    outMetrics.activeLocalLights   = cpu.activeLocalLights;
-    outMetrics.executedGraphPasses = cpu.executedGraphPasses;
-    outMetrics.culledGraphPasses   = cpu.culledGraphPasses;
-    outMetrics.totalGpuTimeMs      = 0.0;
+    outMetrics.submittedMeshes       = cpu.submittedMeshes;
+    outMetrics.culledMeshes          = cpu.culledMeshes;
+    outMetrics.shadowCasters         = cpu.shadowCasters;
+    outMetrics.activeLocalLights     = cpu.activeLocalLights;
+    outMetrics.executedGraphPasses   = cpu.executedGraphPasses;
+    outMetrics.culledGraphPasses     = cpu.culledGraphPasses;
+    outMetrics.totalMeshlets               = cpu.totalMeshlets;
+    outMetrics.visibleMeshlets             = cpu.visibleMeshlets;
+    outMetrics.culledMeshlets              = cpu.culledMeshlets;
+    outMetrics.submittedMeshletDraws       = cpu.submittedMeshletDraws;
+    outMetrics.meshShaderPathActive        = cpu.meshShaderPathActive;
+    outMetrics.submittedMeshTaskDispatches = cpu.submittedMeshTaskDispatches;
+    outMetrics.lodEntityCounts             = cpu.lodEntityCounts;
+    outMetrics.totalGpuTimeMs        = 0.0;
 
     if (m_renderGraph->CollectGpuTimings(slot, outMetrics.passTimings)) {
         for (const RgPassTiming& t : outMetrics.passTimings) {

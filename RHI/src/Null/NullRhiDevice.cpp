@@ -55,6 +55,7 @@ bool NullRhiCommandList::Begin() noexcept {
     m_closed                  = false;
     m_inRenderPass            = false;
     m_drawCount               = 0;
+    m_meshTaskCount           = 0;
     m_debugLabelDepth         = 0;
     m_recordedDebugLabelCount = 0;
     m_boundGraphicsPipeline   = {};
@@ -179,6 +180,20 @@ void NullRhiCommandList::DrawIndexed(u32 indexCount,
     if (m_recording && m_inRenderPass) {
         ++m_drawCount;
     }
+}
+
+void NullRhiCommandList::DrawMeshTasks(u32 groupCountX, u32 groupCountY, u32 groupCountZ) noexcept {
+    if (!m_recording || !m_inRenderPass || m_device == nullptr) {
+        return;
+    }
+    if (groupCountX == 0U || groupCountY == 0U || groupCountZ == 0U) {
+        return;
+    }
+    if (!m_boundGraphicsPipeline.IsValid() || !m_device->IsMeshPipeline(m_boundGraphicsPipeline)) {
+        return;
+    }
+    ++m_drawCount;
+    ++m_meshTaskCount;
 }
 
 void NullRhiCommandList::SetDepthBias(f32 constantFactor, f32 clamp, f32 slopeFactor) noexcept {
@@ -354,6 +369,7 @@ NullRhiDevice::NullRhiDevice(const RhiDeviceDesc& desc) noexcept
 {
     (void)desc;
     m_gpuCaps.probed                = false;
+    m_gpuCaps.supportsMeshShaders   = true;
     m_gpuCaps.supportsWireframe     = true;
     m_gpuCaps.supportsBcCompression = true;
     m_gpuCaps.supportsAstcLdr       = true;
@@ -549,6 +565,32 @@ bool NullRhiDevice::UploadTextureData(RhiTextureHandle handle,
         return false;
     }
     return UploadTextureMipData(handle, 0U, 0U, data, sizeBytes);
+}
+
+bool NullRhiDevice::ReadbackTextureData(RhiTextureHandle handle,
+                                        void* outData,
+                                        usize sizeBytes,
+                                        RhiTextureLayout currentLayout) noexcept {
+    (void)currentLayout;
+    const NullTextureEntry* entry = m_textures.Get(handle);
+    if (entry == nullptr || outData == nullptr || sizeBytes == 0U) {
+        return false;
+    }
+    if (entry->type != RhiTextureType::Texture2D ||
+        entry->format == RhiFormat::Unknown ||
+        IsDepthFormat(entry->format) ||
+        IsCompressedFormat(entry->format)) {
+        return false;
+    }
+    if (!HasFlag(entry->usage, RhiTextureUsage::TransferSrc)) {
+        return false;
+    }
+    const usize expectedBytes = ComputeTextureMipSizeBytes(entry->format, entry->width, entry->height);
+    if (expectedBytes == 0U || sizeBytes < expectedBytes) {
+        return false;
+    }
+    std::memset(outData, 0x40, expectedBytes);
+    return true;
 }
 
 RhiSamplerHandle NullRhiDevice::CreateSampler(const RhiSamplerDesc& desc) noexcept {
@@ -808,6 +850,81 @@ RhiPipelineHandle NullRhiDevice::CreateComputePipeline(const RhiComputePipelineD
     return m_pipelines.Emplace(entry);
 }
 
+RhiPipelineHandle NullRhiDevice::CreateMeshPipeline(const RhiMeshPipelineDesc& desc) noexcept {
+    if (!m_gpuCaps.supportsMeshShaders) {
+        return {};
+    }
+    const NullShaderEntry* ms = m_shaders.Get(desc.meshShader);
+    if (ms == nullptr || ms->stage != RhiShaderStage::Mesh) {
+        return {};
+    }
+    if (desc.taskShader.IsValid()) {
+        const NullShaderEntry* ts = m_shaders.Get(desc.taskShader);
+        if (ts == nullptr || ts->stage != RhiShaderStage::Task) {
+            return {};
+        }
+    }
+    if (desc.colorFormat == RhiFormat::Unknown && desc.depthFormat == RhiFormat::Unknown) {
+        return {};
+    }
+    if (desc.colorFormat != RhiFormat::Unknown && IsDepthFormat(desc.colorFormat)) {
+        return {};
+    }
+    if (desc.depthFormat != RhiFormat::Unknown && !IsDepthFormat(desc.depthFormat)) {
+        return {};
+    }
+    if (desc.colorFormat != RhiFormat::Unknown) {
+        const NullShaderEntry* fs = m_shaders.Get(desc.fragmentShader);
+        if (fs == nullptr || fs->stage != RhiShaderStage::Fragment) {
+            return {};
+        }
+    } else if (desc.fragmentShader.IsValid()) {
+        const NullShaderEntry* fs = m_shaders.Get(desc.fragmentShader);
+        if (fs == nullptr || fs->stage != RhiShaderStage::Fragment) {
+            return {};
+        }
+    }
+    if (desc.descriptorSetLayouts.size() > kMaxDescriptorSetsPerPipeline ||
+        desc.pushConstantRanges.size() > kMaxPushConstantRangesPerPipeline) {
+        return {};
+    }
+    if (desc.blendMode != RhiBlendMode::None && desc.blendMode != RhiBlendMode::Alpha) {
+        return {};
+    }
+    if (desc.polygonMode != RhiPolygonMode::Fill && desc.polygonMode != RhiPolygonMode::Line) {
+        return {};
+    }
+    if (desc.polygonMode == RhiPolygonMode::Line && !m_gpuCaps.supportsWireframe) {
+        return {};
+    }
+
+    NullPipelineEntry entry{};
+    entry.bindPoint      = RhiPipelineBindPoint::Graphics;
+    entry.isMeshPipeline = true;
+    entry.taskShader     = desc.taskShader;
+    entry.meshShader     = desc.meshShader;
+    entry.fragmentShader = desc.fragmentShader;
+
+    for (usize i = 0; i < desc.descriptorSetLayouts.size(); ++i) {
+        if (m_descriptorSetLayouts.Get(desc.descriptorSetLayouts[i]) == nullptr) {
+            return {};
+        }
+        entry.descriptorSetLayouts[i] = desc.descriptorSetLayouts[i];
+    }
+    entry.descriptorSetLayoutCount = static_cast<u32>(desc.descriptorSetLayouts.size());
+
+    for (usize i = 0; i < desc.pushConstantRanges.size(); ++i) {
+        const RhiPushConstantRange& range = desc.pushConstantRanges[i];
+        if (!IsValidPushConstantRange(range.stages, range.offset, range.size)) {
+            return {};
+        }
+        entry.pushConstantRanges[i] = range;
+    }
+    entry.pushConstantRangeCount = static_cast<u32>(desc.pushConstantRanges.size());
+
+    return m_pipelines.Emplace(entry);
+}
+
 void NullRhiDevice::DestroyPipeline(RhiPipelineHandle handle) noexcept {
     (void)m_pipelines.Remove(handle);
 }
@@ -861,6 +978,13 @@ void NullRhiDevice::WaitIdle() noexcept {
 bool NullRhiDevice::IsPipelineBindPoint(RhiPipelineHandle pipeline, RhiPipelineBindPoint expectedBindPoint) const noexcept {
     const NullPipelineEntry* pipeEntry = m_pipelines.Get(pipeline);
     return pipeEntry != nullptr && pipeEntry->bindPoint == expectedBindPoint;
+}
+
+bool NullRhiDevice::IsMeshPipeline(RhiPipelineHandle pipeline) const noexcept {
+    const NullPipelineEntry* pipeEntry = m_pipelines.Get(pipeline);
+    return pipeEntry != nullptr &&
+           pipeEntry->bindPoint == RhiPipelineBindPoint::Graphics &&
+           pipeEntry->isMeshPipeline;
 }
 
 bool NullRhiDevice::ValidateBindDescriptorSet(u32 setIndex,

@@ -5,6 +5,7 @@
 #include "ixion/core/MappedFile.h"
 #include "ixion/core/Types.h"
 #include "ixion/engine/MeshData.h"
+#include "ixion/engine/MeshletData.h"
 #include "ixion/engine/PakFormat.h"
 
 #include <array>
@@ -24,12 +25,22 @@ struct PakEntryView {
 };
 
 struct BakedMeshView {
-    std::span<const Vertex3D> vertices{};
-    std::span<const u32>      indices{};
-    AABB                      localBounds{};
+    std::span<const Vertex3D>          vertices{};
+    std::span<const u32>               indices{};
+    AABB                               localBounds{};
+    u32                                formatVersion = kIxMeshFormatVersionV1;
+    Vec4                               boundingSphere{0.0f, 0.0f, 0.0f, 0.0f};
+    std::span<const MeshLodLevel>      lods{};
+    std::span<const MeshletDescriptor> meshlets{};
+    std::span<const u32>               meshletVertices{};
+    std::span<const u8>                meshletTriangles{};
 
     bool IsValid() const noexcept {
         return !vertices.empty() && !indices.empty();
+    }
+
+    bool HasMeshletsAndLods() const noexcept {
+        return formatVersion >= kIxMeshFormatVersionV2 && !lods.empty() && !meshlets.empty();
     }
 };
 
@@ -72,6 +83,10 @@ public:
     static bool BuildMeshBlob(const MeshData& mesh,
                               std::vector<u8>& outBlob,
                               std::string* outError = nullptr) noexcept;
+
+    static bool BuildOptimizedMeshBlob(const OptimizedMeshData& mesh,
+                                       std::vector<u8>& outBlob,
+                                       std::string* outError = nullptr) noexcept;
 
 private:
     struct PendingEntry {

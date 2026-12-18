@@ -35,7 +35,9 @@ enum class ViewPreset : u32 {
     PbrIbl         = 0U,
     DebugLambert   = 1U,
     ClusterHeatmap = 2U,
-    CsmCascades    = 3U
+    CsmCascades    = 3U,
+    MeshletId      = 4U,
+    LodLevel       = 5U
 };
 
 const char* ViewPresetName(ViewPreset preset) noexcept {
@@ -44,6 +46,8 @@ const char* ViewPresetName(ViewPreset preset) noexcept {
         case ViewPreset::DebugLambert:   return "DebugLambert";
         case ViewPreset::ClusterHeatmap: return "ClusterHeatmap";
         case ViewPreset::CsmCascades:    return "CsmCascades";
+        case ViewPreset::MeshletId:      return "MeshletId";
+        case ViewPreset::LodLevel:       return "LodLevel";
     }
     return "Unknown";
 }
@@ -51,15 +55,19 @@ const char* ViewPresetName(ViewPreset preset) noexcept {
 struct SandboxOptions {
     std::string scenePath{};
     std::string hdrPath{};
-    u32         demoLights      = 24U;
-    ViewPreset  initialView     = ViewPreset::PbrIbl;
-    bool        noShadows       = false;
-    bool        noBloom         = false;
-    bool        noIbl           = false;
-    bool        forceTbdr       = false;
-    bool        startFreeFly    = false;
-    u64         maxFrames       = 0ULL; // 0 == unlimited
-    u64         metricsInterval = 120ULL;
+    u32         demoLights       = 24U;
+    ViewPreset  initialView      = ViewPreset::PbrIbl;
+    bool        noShadows        = false;
+    bool        noBloom          = false;
+    bool        noIbl            = false;
+    bool        forceTbdr        = false;
+    bool        startFreeFly     = false;
+    i32                  forcedLod        = -1;
+    bool                 noMeshletCull    = false;
+    f32                  lodMaxPixelError = 1.5f;
+    GeometryPipelinePath geometryPath     = GeometryPipelinePath::Auto;
+    u64                  maxFrames        = 0ULL; // 0 == unlimited
+    u64         metricsInterval  = 120ULL;
 };
 
 struct AnimatedLightRecord {
@@ -88,6 +96,24 @@ SandboxOptions ParseSandboxArgs(int argc, char** argv) noexcept {
             opts.initialView = ViewPreset::ClusterHeatmap;
         } else if (std::strcmp(arg, "--debug-cascades") == 0) {
             opts.initialView = ViewPreset::CsmCascades;
+        } else if (std::strcmp(arg, "--meshlet-debug") == 0) {
+            opts.initialView = ViewPreset::MeshletId;
+        } else if (std::strcmp(arg, "--lod-debug") == 0) {
+            opts.initialView = ViewPreset::LodLevel;
+        } else if (std::strncmp(arg, "--force-lod=", 12) == 0) {
+            const long long val = std::strtoll(arg + 12, nullptr, 10);
+            opts.forcedLod      = static_cast<i32>(std::clamp(val, 0LL, 3LL));
+        } else if (std::strcmp(arg, "--no-meshlet-cull") == 0) {
+            opts.noMeshletCull = true;
+        } else if (std::strcmp(arg, "--mesh-shader") == 0) {
+            opts.geometryPath = GeometryPipelinePath::OpportunisticMeshShader;
+        } else if (std::strcmp(arg, "--primary-vertex") == 0) {
+            opts.geometryPath = GeometryPipelinePath::PrimaryVertex;
+        } else if (std::strncmp(arg, "--lod-error=", 12) == 0) {
+            const f32 val = std::strtof(arg + 12, nullptr);
+            if (std::isfinite(val) && val > 0.0f) {
+                opts.lodMaxPixelError = std::clamp(val, 0.05f, 32.0f);
+            }
         } else if (std::strcmp(arg, "--no-shadows") == 0) {
             opts.noShadows = true;
         } else if (std::strcmp(arg, "--no-bloom") == 0) {
@@ -143,8 +169,14 @@ void ApplyViewPreset(ViewPreset preset, ForwardPlusFrameConfig& cfg) noexcept {
             cfg.debugMode = ForwardPlusDebugMode::ClusterHeatmap;
             break;
         case ViewPreset::CsmCascades:
-            cfg.debugMode             = ForwardPlusDebugMode::Pbr;
+            cfg.debugMode             = ForwardPlusDebugMode::CsmCascades;
             cfg.shadows.debugCascades = true;
+            break;
+        case ViewPreset::MeshletId:
+            cfg.debugMode = ForwardPlusDebugMode::MeshletId;
+            break;
+        case ViewPreset::LodLevel:
+            cfg.debugMode = ForwardPlusDebugMode::LodLevel;
             break;
     }
 }
@@ -156,15 +188,25 @@ void LogTelemetry(u64 frameCount,
                   const ForwardPlusFrameConfig& cfg,
                   ViewPreset preset) {
     IX_LOG_INFO("ForwardPlusSandbox",
-                "Frame %llu | %.1f FPS | CPU %.2f ms | GPU %.3f ms | draws=%u culled=%u shadows=%u lights=%u | passes=%u/%u | view=%s zpre=%s csm=%s bloom=%s ibl=%s",
+                "Frame %llu | %.1f FPS | CPU %.2f ms | GPU %.3f ms | geoPath=%s | meshes=%u culled=%u shadows=%u lights=%u | meshlets=%u/%u (culled=%u draws=%u taskDispatches=%u) | lods=[%u/%u/%u/%u] | passes=%u/%u | view=%s zpre=%s csm=%s bloom=%s ibl=%s",
                 static_cast<unsigned long long>(frameCount),
                 fps,
                 avgCpuMs,
                 m.totalGpuTimeMs,
+                m.meshShaderPathActive ? "MeshShader" : "PrimaryVertex",
                 m.submittedMeshes,
                 m.culledMeshes,
                 m.shadowCasters,
                 m.activeLocalLights,
+                m.visibleMeshlets,
+                m.totalMeshlets,
+                m.culledMeshlets,
+                m.submittedMeshletDraws,
+                m.submittedMeshTaskDispatches,
+                m.lodEntityCounts[0],
+                m.lodEntityCounts[1],
+                m.lodEntityCounts[2],
+                m.lodEntityCounts[3],
                 m.executedGraphPasses,
                 m.culledGraphPasses,
                 ViewPresetName(preset),
@@ -247,9 +289,9 @@ void BuildProceduralCalibrationScene(ForwardPlusRenderer& renderer,
                                      AABB& outBounds) {
     auto& reg = scene.GetRegistry();
 
-    // Meshes
+    // Meshes (24x48 UV sphere -> ~2,208 tris, 4 LODs + multiple meshlets)
     const MeshData planeMesh  = CreatePlaneMesh(24.0f, 24.0f, 8.0f);
-    const MeshData sphereMesh = CreateUvSphereMesh(24U, 32U, 0.5f);
+    const MeshData sphereMesh = CreateUvSphereMesh(24U, 48U, 0.5f);
     const MeshData cubeMesh   = CreateUnitCubeMesh();
 
     const u32 planeId  = renderer.RegisterMesh(planeMesh);
@@ -337,7 +379,7 @@ int main(int argc, char** argv) {
     IX_LOG_INFO("ForwardPlusSandbox",
                 "Starting Ixion Forward+ Interactive Sandbox (100%% Ixion::Render + Ixion::RHI, zero raw graphics API calls)...");
     IX_LOG_INFO("ForwardPlusSandbox",
-                "Controls: RMB+Drag=Look | WASD/Space/Ctrl=Move | Up/Down=Zoom | Left/Right=Orbit/FreeFly | Enter=CycleView | Shift+Enter=Bloom | Ctrl+Enter=CSM | Shift+Left=ZPrepass | Shift+Right=IBL | ESC=Exit");
+                "Controls: RMB+Drag=Look | WASD/Space/Ctrl=Move | Up/Down=Zoom | Left/Right=Orbit/FreeFly | Enter=CycleView | M=GeoPath | Shift+Enter=Bloom | Ctrl+Enter=CSM | Shift+Left=ZPrepass | Shift+Right=IBL | ESC=Exit");
 
     WindowDesc winDesc{};
     winDesc.title     = "Ixion Engine - Forward+ PBR/IBL/CSM/Bloom Sandbox (Enter: View, Shift+Enter: Bloom, Ctrl+Enter: CSM, ESC: Exit)";
@@ -527,6 +569,10 @@ int main(int argc, char** argv) {
     frameCfg.enableIbl                  = !opts.noIbl;
     frameCfg.enableDepthPrepass         = opts.forceTbdr ? false : policy.enableDepthPrepass;
     frameCfg.enableFrustumCulling       = true;
+    frameCfg.forcedLod                  = opts.forcedLod;
+    frameCfg.enableMeshletCulling       = !opts.noMeshletCull;
+    frameCfg.lodMaxPixelError           = opts.lodMaxPixelError;
+    frameCfg.geometryPath               = opts.geometryPath;
 
     InputState              input{};
     bool                    needsResize      = false;
@@ -569,9 +615,27 @@ int main(int argc, char** argv) {
                 IX_LOG_INFO("ForwardPlusSandbox", "CSM Shadows toggled: %s",
                             frameCfg.shadows.enabled ? "ON" : "OFF");
             } else {
-                activeView = static_cast<ViewPreset>((static_cast<u32>(activeView) + 1U) % 4U);
+                activeView = static_cast<ViewPreset>((static_cast<u32>(activeView) + 1U) % 6U);
                 ApplyViewPreset(activeView, frameCfg);
                 IX_LOG_INFO("ForwardPlusSandbox", "Visualization switched to: %s", ViewPresetName(activeView));
+            }
+        }
+
+        if (input.IsKeyPressed(KeyCode::M)) {
+            const bool currentlyMesh =
+                (frameCfg.geometryPath == GeometryPipelinePath::OpportunisticMeshShader) ||
+                (frameCfg.geometryPath == GeometryPipelinePath::Auto && renderer.SupportsMeshShaderPath());
+            if (currentlyMesh) {
+                frameCfg.geometryPath = GeometryPipelinePath::PrimaryVertex;
+                IX_LOG_INFO("ForwardPlusSandbox", "Geometry path switched to: PrimaryVertex");
+            } else {
+                frameCfg.geometryPath = GeometryPipelinePath::OpportunisticMeshShader;
+                if (renderer.SupportsMeshShaderPath()) {
+                    IX_LOG_INFO("ForwardPlusSandbox", "Geometry path switched to: MeshShader (EXT)");
+                } else {
+                    IX_LOG_WARN("ForwardPlusSandbox",
+                                "MeshShader requested, but unsupported on active GPU/Tier; falling back to PrimaryVertex.");
+                }
             }
         }
 

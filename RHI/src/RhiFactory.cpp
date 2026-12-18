@@ -56,6 +56,17 @@ const char* ToString(RhiFormat format) noexcept {
     return "Unknown";
 }
 
+const char* ToString(RhiShaderStage stage) noexcept {
+    switch (stage) {
+        case RhiShaderStage::Vertex:   return "Vertex";
+        case RhiShaderStage::Fragment: return "Fragment";
+        case RhiShaderStage::Compute:  return "Compute";
+        case RhiShaderStage::Task:     return "Task";
+        case RhiShaderStage::Mesh:     return "Mesh";
+    }
+    return "Unknown";
+}
+
 bool IsBcCompressedFormat(RhiFormat format) noexcept {
     return format == RhiFormat::BC7_SRGB || format == RhiFormat::BC7_UNORM;
 }

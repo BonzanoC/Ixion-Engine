@@ -3,6 +3,7 @@
 #include "VulkanHelpers.h"
 #include "ixion/core/Log.h"
 
+#include <array>
 #include <vector>
 
 namespace ixion {
@@ -487,6 +488,32 @@ void VulkanCommandList::DrawIndexed(u32 indexCount,
         return;
     }
     vkCmdDrawIndexed(m_commandBuffers[m_currentSlot], indexCount, instanceCount, firstIndex, vertexOffset, firstInstance);
+}
+
+void VulkanCommandList::DrawMeshTasks(u32 groupCountX, u32 groupCountY, u32 groupCountZ) noexcept {
+#if !defined(VK_EXT_MESH_SHADER_EXTENSION_NAME)
+    (void)groupCountX;
+    (void)groupCountY;
+    (void)groupCountZ;
+    return;
+#else
+    if (!m_recording || !m_inRenderPass || groupCountX == 0U || groupCountY == 0U || groupCountZ == 0U) {
+        return;
+    }
+
+    const VulkanPipelineEntry* pipeEntry = m_device.GetPipelineEntry(m_boundGraphicsPipeline);
+    if (pipeEntry == nullptr || pipeEntry->pipeline == VK_NULL_HANDLE ||
+        pipeEntry->bindPoint != RhiPipelineBindPoint::Graphics || !pipeEntry->isMeshPipeline) {
+        return;
+    }
+
+    const PFN_vkCmdDrawMeshTasksEXT drawMeshFn = m_device.GetCmdDrawMeshTasksFn();
+    if (drawMeshFn == nullptr) {
+        return;
+    }
+
+    drawMeshFn(m_commandBuffers[m_currentSlot], groupCountX, groupCountY, groupCountZ);
+#endif
 }
 
 void VulkanCommandList::SetDepthBias(f32 constantFactor, f32 clamp, f32 slopeFactor) noexcept {

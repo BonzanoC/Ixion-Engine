@@ -536,7 +536,7 @@ bool ShadowMapPass::AddToRenderGraph(RenderGraph& graph,
                                       &pc);
                     cmd.BindVertexBuffer(0U, item.vertexBuffer, 0U);
                     cmd.BindIndexBuffer(item.indexBuffer, 0U, item.useU16Indices);
-                    cmd.DrawIndexed(item.indexCount, 1U, 0U, 0, 0U);
+                    cmd.DrawIndexed(item.indexCount, 1U, item.firstIndex, 0, 0U);
                 }
             });
 

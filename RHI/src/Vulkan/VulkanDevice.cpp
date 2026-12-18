@@ -304,6 +304,99 @@ void RecordTextureUpload(VkCommandBuffer cmd, const void* rawCtx) {
                          1, &toSampled);
 }
 
+const char* PhysicalDeviceTypeToString(VkPhysicalDeviceType type) noexcept {
+    switch (type) {
+        case VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU:   return "Discrete";
+        case VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU: return "Integrated";
+        case VK_PHYSICAL_DEVICE_TYPE_VIRTUAL_GPU:    return "Virtual";
+        case VK_PHYSICAL_DEVICE_TYPE_CPU:            return "CPU";
+        case VK_PHYSICAL_DEVICE_TYPE_OTHER:
+        default:                                     return "Other";
+    }
+}
+
+struct TextureReadbackContext {
+    VkImage       srcImage      = VK_NULL_HANDLE;
+    VkBuffer      stagingBuffer = VK_NULL_HANDLE;
+    VkImageLayout currentLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    u32           width         = 0;
+    u32           height        = 0;
+};
+
+void RecordTextureReadback(VkCommandBuffer cmd, const void* rawCtx) {
+    const auto* ctx = static_cast<const TextureReadbackContext*>(rawCtx);
+
+    // 1. Ensure prior writes are visible and transition mip 0, layer 0 to TRANSFER_SRC_OPTIMAL
+    VkImageMemoryBarrier toTransfer{};
+    toTransfer.sType                           = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+    toTransfer.oldLayout                       = ctx->currentLayout;
+    toTransfer.newLayout                       = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+    toTransfer.srcQueueFamilyIndex             = VK_QUEUE_FAMILY_IGNORED;
+    toTransfer.dstQueueFamilyIndex             = VK_QUEUE_FAMILY_IGNORED;
+    toTransfer.image                           = ctx->srcImage;
+    toTransfer.subresourceRange.aspectMask     = VK_IMAGE_ASPECT_COLOR_BIT;
+    toTransfer.subresourceRange.baseMipLevel   = 0;
+    toTransfer.subresourceRange.levelCount     = 1;
+    toTransfer.subresourceRange.baseArrayLayer = 0;
+    toTransfer.subresourceRange.layerCount     = 1;
+    toTransfer.srcAccessMask                   = VK_ACCESS_MEMORY_WRITE_BIT;
+    toTransfer.dstAccessMask                   = VK_ACCESS_TRANSFER_READ_BIT;
+
+    vkCmdPipelineBarrier(cmd,
+                         VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+                         VK_PIPELINE_STAGE_TRANSFER_BIT,
+                         0,
+                         0, nullptr,
+                         0, nullptr,
+                         1, &toTransfer);
+
+    // 2. Copy mip 0, layer 0 into host-visible staging buffer
+    VkBufferImageCopy region{};
+    region.bufferOffset                    = 0;
+    region.bufferRowLength                 = 0;
+    region.bufferImageHeight               = 0;
+    region.imageSubresource.aspectMask     = VK_IMAGE_ASPECT_COLOR_BIT;
+    region.imageSubresource.mipLevel       = 0;
+    region.imageSubresource.baseArrayLayer = 0;
+    region.imageSubresource.layerCount     = 1;
+    region.imageOffset                     = {0, 0, 0};
+    region.imageExtent                     = {ctx->width, ctx->height, 1};
+
+    vkCmdCopyImageToBuffer(cmd,
+                           ctx->srcImage,
+                           VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                           ctx->stagingBuffer,
+                           1,
+                           &region);
+
+    // 3. Restore original layout when different from TRANSFER_SRC_OPTIMAL (and not UNDEFINED)
+    if (ctx->currentLayout != VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL &&
+        ctx->currentLayout != VK_IMAGE_LAYOUT_UNDEFINED) {
+        VkImageMemoryBarrier restore{};
+        restore.sType                           = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+        restore.oldLayout                       = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+        restore.newLayout                       = ctx->currentLayout;
+        restore.srcQueueFamilyIndex             = VK_QUEUE_FAMILY_IGNORED;
+        restore.dstQueueFamilyIndex             = VK_QUEUE_FAMILY_IGNORED;
+        restore.image                           = ctx->srcImage;
+        restore.subresourceRange.aspectMask     = VK_IMAGE_ASPECT_COLOR_BIT;
+        restore.subresourceRange.baseMipLevel   = 0;
+        restore.subresourceRange.levelCount     = 1;
+        restore.subresourceRange.baseArrayLayer = 0;
+        restore.subresourceRange.layerCount     = 1;
+        restore.srcAccessMask                   = VK_ACCESS_TRANSFER_READ_BIT;
+        restore.dstAccessMask                   = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
+
+        vkCmdPipelineBarrier(cmd,
+                             VK_PIPELINE_STAGE_TRANSFER_BIT,
+                             VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+                             0,
+                             0, nullptr,
+                             0, nullptr,
+                             1, &restore);
+    }
+}
+
 } // namespace
 
 VulkanDevice::VulkanDevice(const RhiDeviceDesc& desc) noexcept {
@@ -342,8 +435,9 @@ VulkanDevice::VulkanDevice(const RhiDeviceDesc& desc) noexcept {
         return;
     }
 
-    IX_LOG_INFO("RHI", "VulkanDevice initialized (queueFamily=%u, validation=%s, debugUtils=%s, VMA=ON, mem=%s, bindless=%s(max=%u), timestamps=%s(period=%.2fns), wireframe=%s).",
+    IX_LOG_INFO("RHI", "VulkanDevice initialized (queueFamily=%u, deviceType=%s, validation=%s, debugUtils=%s, VMA=ON, mem=%s, bindless=%s(max=%u), timestamps=%s(period=%.2fns), wireframe=%s, BC=%s, ASTC=%s, meshShader=%s).",
                 m_graphicsQueueFamily,
+                PhysicalDeviceTypeToString(m_physicalDeviceType),
                 m_validationEnabled ? "ON" : "OFF",
                 m_debugUtilsEnabled ? "ON" : "OFF",
                 m_gpuCaps.isUma ? "UMA" : "Discrete",
@@ -351,7 +445,10 @@ VulkanDevice::VulkanDevice(const RhiDeviceDesc& desc) noexcept {
                 m_gpuCaps.maxBindlessTextures,
                 m_gpuCaps.supportsTimestampQueries ? "ON" : "OFF",
                 m_gpuCaps.timestampPeriodNs,
-                m_gpuCaps.supportsWireframe ? "ON" : "OFF");
+                m_gpuCaps.supportsWireframe ? "ON" : "OFF",
+                m_gpuCaps.supportsBcCompression ? "yes" : "no",
+                m_gpuCaps.supportsAstcLdr ? "yes" : "no",
+                m_gpuCaps.supportsMeshShaders ? "ON" : "OFF");
 }
 
 VulkanDevice::~VulkanDevice() {
@@ -502,7 +599,12 @@ void VulkanDevice::Cleanup() noexcept {
 
     m_vkCmdBeginDebugUtilsLabelEXT = nullptr;
     m_vkCmdEndDebugUtilsLabelEXT   = nullptr;
+#if defined(VK_EXT_MESH_SHADER_EXTENSION_NAME)
+    m_vkCmdDrawMeshTasksEXT        = nullptr;
+#endif
     m_debugUtilsEnabled            = false;
+    m_supportsSwapchain            = false;
+    m_physicalDeviceType           = VK_PHYSICAL_DEVICE_TYPE_OTHER;
     m_physicalDevice               = VK_NULL_HANDLE;
     m_graphicsQueueFamily          = UINT32_MAX;
 }
@@ -517,14 +619,23 @@ bool VulkanDevice::CreateInstance(const RhiDeviceDesc& desc) noexcept {
     appInfo.apiVersion         = VK_API_VERSION_1_3;
 
     std::vector<const char*> extensions{};
-    extensions.push_back(VK_KHR_SURFACE_EXTENSION_NAME);
-
+#if !defined(IXION_VULKAN_HEADLESS)
+    if (IsInstanceExtensionAvailable(VK_KHR_SURFACE_EXTENSION_NAME)) {
+        extensions.push_back(VK_KHR_SURFACE_EXTENSION_NAME);
+    }
 #if defined(VK_USE_PLATFORM_WIN32_KHR)
-    extensions.push_back(VK_KHR_WIN32_SURFACE_EXTENSION_NAME);
+    if (IsInstanceExtensionAvailable(VK_KHR_WIN32_SURFACE_EXTENSION_NAME)) {
+        extensions.push_back(VK_KHR_WIN32_SURFACE_EXTENSION_NAME);
+    }
 #elif defined(VK_USE_PLATFORM_WAYLAND_KHR)
-    extensions.push_back(VK_KHR_WAYLAND_SURFACE_EXTENSION_NAME);
+    if (IsInstanceExtensionAvailable(VK_KHR_WAYLAND_SURFACE_EXTENSION_NAME)) {
+        extensions.push_back(VK_KHR_WAYLAND_SURFACE_EXTENSION_NAME);
+    }
 #elif defined(VK_USE_PLATFORM_XLIB_KHR)
-    extensions.push_back(VK_KHR_XLIB_SURFACE_EXTENSION_NAME);
+    if (IsInstanceExtensionAvailable(VK_KHR_XLIB_SURFACE_EXTENSION_NAME)) {
+        extensions.push_back(VK_KHR_XLIB_SURFACE_EXTENSION_NAME);
+    }
+#endif
 #endif
 
     std::vector<const char*> layers{};
@@ -552,7 +663,7 @@ bool VulkanDevice::CreateInstance(const RhiDeviceDesc& desc) noexcept {
     createInfo.sType                   = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO;
     createInfo.pApplicationInfo        = &appInfo;
     createInfo.enabledExtensionCount   = static_cast<u32>(extensions.size());
-    createInfo.ppEnabledExtensionNames = extensions.data();
+    createInfo.ppEnabledExtensionNames = extensions.empty() ? nullptr : extensions.data();
     createInfo.enabledLayerCount       = static_cast<u32>(layers.size());
     createInfo.ppEnabledLayerNames     = layers.empty() ? nullptr : layers.data();
 
@@ -608,9 +719,10 @@ bool VulkanDevice::PickPhysicalDevice(bool preferDiscreteGpu) noexcept {
         return false;
     }
 
-    VkPhysicalDevice bestDevice      = VK_NULL_HANDLE;
-    u32              bestQueueFamily = UINT32_MAX;
-    u32              bestScore       = 0;
+    VkPhysicalDevice bestDevice            = VK_NULL_HANDLE;
+    u32              bestQueueFamily       = UINT32_MAX;
+    u32              bestScore             = 0;
+    bool             bestSupportsSwapchain = false;
 
     for (const VkPhysicalDevice candidate : devices) {
         const u32 queueFamily = FindGraphicsPresentQueueFamily(candidate);
@@ -622,34 +734,52 @@ bool VulkanDevice::PickPhysicalDevice(bool preferDiscreteGpu) noexcept {
         vkEnumerateDeviceExtensionProperties(candidate, nullptr, &extCount, nullptr);
         std::vector<VkExtensionProperties> exts(extCount);
         vkEnumerateDeviceExtensionProperties(candidate, nullptr, &extCount, exts.data());
-        if (!HasDeviceExtension(exts, VK_KHR_SWAPCHAIN_EXTENSION_NAME)) {
+        const bool hasSwapchain = HasDeviceExtension(exts, VK_KHR_SWAPCHAIN_EXTENSION_NAME);
+#if !defined(IXION_VULKAN_HEADLESS)
+        if (!hasSwapchain) {
             continue;
         }
+#endif
 
         VkPhysicalDeviceProperties props{};
         vkGetPhysicalDeviceProperties(candidate, &props);
 
-        u32 score = 10;
-        if (preferDiscreteGpu && props.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU) {
-            score += 1000;
-        } else if (props.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU) {
-            score += 200;
+        u32 score = 10U;
+        switch (props.deviceType) {
+            case VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU:
+                score = preferDiscreteGpu ? 1000U : 300U;
+                break;
+            case VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU:
+                score = 200U;
+                break;
+            case VK_PHYSICAL_DEVICE_TYPE_VIRTUAL_GPU:
+                score = 100U;
+                break;
+            case VK_PHYSICAL_DEVICE_TYPE_CPU:
+                score = 20U; // Mesa Lavapipe / llvmpipe software Vulkan ICD
+                break;
+            case VK_PHYSICAL_DEVICE_TYPE_OTHER:
+            default:
+                score = 10U;
+                break;
         }
 
         if (score > bestScore) {
-            bestScore       = score;
-            bestDevice      = candidate;
-            bestQueueFamily = queueFamily;
+            bestScore             = score;
+            bestDevice            = candidate;
+            bestQueueFamily       = queueFamily;
+            bestSupportsSwapchain = hasSwapchain;
         }
     }
 
     if (bestDevice == VK_NULL_HANDLE) {
-        IX_LOG_ERROR("Vulkan", "No suitable Vulkan physical device supports graphics + swapchain.");
+        IX_LOG_ERROR("Vulkan", "No suitable Vulkan physical device supports required graphics queues.");
         return false;
     }
 
     m_physicalDevice      = bestDevice;
     m_graphicsQueueFamily = bestQueueFamily;
+    m_supportsSwapchain   = bestSupportsSwapchain;
     ProbePhysicalDeviceCapabilities(m_physicalDevice);
     return true;
 }
@@ -658,30 +788,60 @@ void VulkanDevice::ProbePhysicalDeviceCapabilities(VkPhysicalDevice device) noex
     VkPhysicalDeviceProperties baseProps{};
     vkGetPhysicalDeviceProperties(device, &baseProps);
     m_physicalApiVersion = baseProps.apiVersion;
-
-    VkPhysicalDeviceVulkan12Properties vk12Props{};
-    vk12Props.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_PROPERTIES;
-
-    VkPhysicalDeviceProperties2 props2{};
-    props2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
-    if (baseProps.apiVersion >= VK_API_VERSION_1_2) {
-        props2.pNext = &vk12Props;
-    }
-    vkGetPhysicalDeviceProperties2(device, &props2);
+    m_physicalDeviceType = baseProps.deviceType;
 
     u32 extCount = 0;
     vkEnumerateDeviceExtensionProperties(device, nullptr, &extCount, nullptr);
     std::vector<VkExtensionProperties> exts(extCount);
     vkEnumerateDeviceExtensionProperties(device, nullptr, &extCount, exts.data());
+#if defined(VK_EXT_MESH_SHADER_EXTENSION_NAME)
+    const bool hasMeshShaderExt = HasDeviceExtension(exts, VK_EXT_MESH_SHADER_EXTENSION_NAME);
+#endif
+
+    VkPhysicalDeviceVulkan12Properties vk12Props{};
+    vk12Props.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_PROPERTIES;
+
+#if defined(VK_EXT_MESH_SHADER_EXTENSION_NAME)
+    VkPhysicalDeviceMeshShaderPropertiesEXT meshShaderProps{};
+    meshShaderProps.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MESH_SHADER_PROPERTIES_EXT;
+#endif
+
+    VkPhysicalDeviceProperties2 props2{};
+    props2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
+    void** propsNextTail = &props2.pNext;
+    if (baseProps.apiVersion >= VK_API_VERSION_1_2) {
+        *propsNextTail = &vk12Props;
+        propsNextTail  = &vk12Props.pNext;
+    }
+#if defined(VK_EXT_MESH_SHADER_EXTENSION_NAME)
+    if (hasMeshShaderExt) {
+        *propsNextTail = &meshShaderProps;
+        propsNextTail  = &meshShaderProps.pNext;
+    }
+#endif
+    vkGetPhysicalDeviceProperties2(device, &props2);
 
     VkPhysicalDeviceVulkan12Features vk12Features{};
     vk12Features.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES;
 
+#if defined(VK_EXT_MESH_SHADER_EXTENSION_NAME)
+    VkPhysicalDeviceMeshShaderFeaturesEXT meshShaderFeatures{};
+    meshShaderFeatures.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MESH_SHADER_FEATURES_EXT;
+#endif
+
     VkPhysicalDeviceFeatures2 features2{};
     features2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+    void** featuresNextTail = &features2.pNext;
     if (baseProps.apiVersion >= VK_API_VERSION_1_2) {
-        features2.pNext = &vk12Features;
+        *featuresNextTail = &vk12Features;
+        featuresNextTail  = &vk12Features.pNext;
     }
+#if defined(VK_EXT_MESH_SHADER_EXTENSION_NAME)
+    if (hasMeshShaderExt) {
+        *featuresNextTail = &meshShaderFeatures;
+        featuresNextTail  = &meshShaderFeatures.pNext;
+    }
+#endif
     vkGetPhysicalDeviceFeatures2(device, &features2);
 
     u32 queueFamilyCount = 0;
@@ -729,6 +889,17 @@ void VulkanDevice::ProbePhysicalDeviceCapabilities(VkPhysicalDevice device) noex
     const bool supportsBindless   = supportsBindlessFeatures && (maxBindlessTextures > 0U);
     const bool supportsTimestamps = (baseProps.limits.timestampPeriod > 0.0f) && (timestampValidBits > 0U);
 
+#if defined(VK_EXT_MESH_SHADER_EXTENSION_NAME)
+    const bool supportsMeshShaders =
+        hasMeshShaderExt &&
+        (meshShaderFeatures.taskShader == VK_TRUE) &&
+        (meshShaderFeatures.meshShader == VK_TRUE) &&
+        (meshShaderProps.maxMeshOutputVertices >= 64U) &&
+        (meshShaderProps.maxMeshOutputPrimitives >= 124U);
+#else
+    const bool supportsMeshShaders = false;
+#endif
+
     m_gpuCaps                           = {};
     m_gpuCaps.probed                    = true;
     m_gpuCaps.supportsVulkan            = true;
@@ -736,7 +907,7 @@ void VulkanDevice::ProbePhysicalDeviceCapabilities(VkPhysicalDevice device) noex
                                           HasDeviceExtension(exts, VK_KHR_BUFFER_DEVICE_ADDRESS_EXTENSION_NAME);
     m_gpuCaps.supportsDrawIndirectCount = (vk12Features.drawIndirectCount == VK_TRUE) ||
                                           HasDeviceExtension(exts, VK_KHR_DRAW_INDIRECT_COUNT_EXTENSION_NAME);
-    m_gpuCaps.supportsMeshShaders       = HasDeviceExtension(exts, VK_EXT_MESH_SHADER_EXTENSION_NAME);
+    m_gpuCaps.supportsMeshShaders       = supportsMeshShaders;
     m_gpuCaps.isTbdr                    = DetectTbdrArchitecture(baseProps);
     m_gpuCaps.isUma                     = (baseProps.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU) ||
                                           (hasDeviceLocalHostVisible && !hasPureDeviceLocal);
@@ -753,13 +924,17 @@ void VulkanDevice::ProbePhysicalDeviceCapabilities(VkPhysicalDevice device) noex
     m_supportsImageCubeArray            = (features2.features.imageCubeArray == VK_TRUE);
     m_maxSamplerAnisotropy              = m_supportsSamplerAnisotropy ? baseProps.limits.maxSamplerAnisotropy : 0.0f;
 
-    IX_LOG_INFO("Vulkan", "Selected GPU: %s (API %u.%u.%u, vendor=0x%04X, maxAniso=%.1f)",
+    IX_LOG_INFO("Vulkan", "Selected GPU: %s (type=%s, API %u.%u.%u, vendor=0x%04X, maxAniso=%.1f, BC=%s, ASTC=%s, meshShader=%s)",
                 baseProps.deviceName,
+                PhysicalDeviceTypeToString(baseProps.deviceType),
                 VK_API_VERSION_MAJOR(baseProps.apiVersion),
                 VK_API_VERSION_MINOR(baseProps.apiVersion),
                 VK_API_VERSION_PATCH(baseProps.apiVersion),
                 baseProps.vendorID,
-                m_maxSamplerAnisotropy);
+                m_maxSamplerAnisotropy,
+                m_gpuCaps.supportsBcCompression ? "yes" : "no",
+                m_gpuCaps.supportsAstcLdr ? "yes" : "no",
+                m_gpuCaps.supportsMeshShaders ? "ON" : "OFF");
 }
 
 bool VulkanDevice::CreateLogicalDevice() noexcept {
@@ -770,9 +945,17 @@ bool VulkanDevice::CreateLogicalDevice() noexcept {
     queueInfo.queueCount       = 1;
     queueInfo.pQueuePriorities = &queuePriority;
 
-    const char* deviceExtensions[] = {
-        VK_KHR_SWAPCHAIN_EXTENSION_NAME
-    };
+    std::vector<const char*> deviceExtensions{};
+#if !defined(IXION_VULKAN_HEADLESS)
+    if (m_supportsSwapchain) {
+        deviceExtensions.push_back(VK_KHR_SWAPCHAIN_EXTENSION_NAME);
+    }
+#endif
+#if defined(VK_EXT_MESH_SHADER_EXTENSION_NAME)
+    if (m_gpuCaps.supportsMeshShaders) {
+        deviceExtensions.push_back(VK_EXT_MESH_SHADER_EXTENSION_NAME);
+    }
+#endif
 
     VkPhysicalDeviceFeatures enabledFeatures{};
     enabledFeatures.samplerAnisotropy          = m_supportsSamplerAnisotropy ? VK_TRUE : VK_FALSE;
@@ -787,8 +970,8 @@ bool VulkanDevice::CreateLogicalDevice() noexcept {
     createInfo.queueCreateInfoCount    = 1;
     createInfo.pQueueCreateInfos       = &queueInfo;
     createInfo.pEnabledFeatures        = &enabledFeatures;
-    createInfo.enabledExtensionCount   = 1;
-    createInfo.ppEnabledExtensionNames = deviceExtensions;
+    createInfo.enabledExtensionCount   = static_cast<u32>(deviceExtensions.size());
+    createInfo.ppEnabledExtensionNames = deviceExtensions.empty() ? nullptr : deviceExtensions.data();
     createInfo.enabledLayerCount       = 0;
     createInfo.ppEnabledLayerNames     = nullptr;
 
@@ -814,13 +997,26 @@ bool VulkanDevice::CreateLogicalDevice() noexcept {
         features2.pNext = &supportedVulkan13;
         vkGetPhysicalDeviceFeatures2(m_physicalDevice, &features2);
 
-        if (supportedVulkan13.shaderDemoteToHelperInvocation == VK_TRUE) {
+        if (supportedVulkan13.shaderDemoteToHelperInvocation == VK_TRUE ||
+            supportedVulkan13.maintenance4 == VK_TRUE) {
             enabledVulkan13.sType                          = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES;
-            enabledVulkan13.shaderDemoteToHelperInvocation = VK_TRUE;
+            enabledVulkan13.shaderDemoteToHelperInvocation = supportedVulkan13.shaderDemoteToHelperInvocation;
+            enabledVulkan13.maintenance4                   = supportedVulkan13.maintenance4;
             *pNextTail = &enabledVulkan13;
             pNextTail  = &enabledVulkan13.pNext;
         }
     }
+
+#if defined(VK_EXT_MESH_SHADER_EXTENSION_NAME)
+    VkPhysicalDeviceMeshShaderFeaturesEXT enabledMeshShader{};
+    if (m_gpuCaps.supportsMeshShaders) {
+        enabledMeshShader.sType      = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MESH_SHADER_FEATURES_EXT;
+        enabledMeshShader.taskShader = VK_TRUE;
+        enabledMeshShader.meshShader = VK_TRUE;
+        *pNextTail = &enabledMeshShader;
+        pNextTail  = &enabledMeshShader.pNext;
+    }
+#endif
 
     const VkResult res = vkCreateDevice(m_physicalDevice, &createInfo, nullptr, &m_device);
     if (res != VK_SUCCESS) {
@@ -829,12 +1025,25 @@ bool VulkanDevice::CreateLogicalDevice() noexcept {
     }
 
     vkGetDeviceQueue(m_device, m_graphicsQueueFamily, 0, &m_graphicsQueue);
+
+#if defined(VK_EXT_MESH_SHADER_EXTENSION_NAME)
+    if (m_gpuCaps.supportsMeshShaders) {
+        m_vkCmdDrawMeshTasksEXT = reinterpret_cast<PFN_vkCmdDrawMeshTasksEXT>(
+            vkGetDeviceProcAddr(m_device, "vkCmdDrawMeshTasksEXT"));
+        if (m_vkCmdDrawMeshTasksEXT == nullptr) {
+            IX_LOG_WARN("Vulkan", "vkCmdDrawMeshTasksEXT could not be resolved; disabling mesh shader support.");
+            m_gpuCaps.supportsMeshShaders = false;
+        }
+    }
+#endif
     return true;
 }
 
 bool VulkanDevice::CreateMemoryAllocatorAndTransferPool() noexcept {
     VmaAllocatorCreateInfo allocInfo{};
-    allocInfo.vulkanApiVersion = VK_API_VERSION_1_3;
+    allocInfo.vulkanApiVersion = (m_physicalApiVersion >= VK_API_VERSION_1_1)
+                                     ? std::min<u32>(m_physicalApiVersion, VK_API_VERSION_1_3)
+                                     : VK_API_VERSION_1_1;
     allocInfo.physicalDevice   = m_physicalDevice;
     allocInfo.device           = m_device;
     allocInfo.instance         = m_instance;
@@ -977,8 +1186,13 @@ RhiResourceStats VulkanDevice::GetResourceStats() const noexcept {
 }
 
 std::unique_ptr<IRhiSwapchain> VulkanDevice::CreateSwapchain(const RhiSwapchainDesc& desc) noexcept {
-    if (!IsValid() || !desc.windowHandle.IsValid()) {
-        IX_LOG_ERROR("Vulkan", "CreateSwapchain failed: invalid device or window handle.");
+#if defined(IXION_VULKAN_HEADLESS)
+    (void)desc;
+    IX_LOG_WARN("Vulkan", "CreateSwapchain is unavailable when IXION_VULKAN_HEADLESS is enabled.");
+    return nullptr;
+#else
+    if (!IsValid() || !m_supportsSwapchain || !desc.windowHandle.IsValid()) {
+        IX_LOG_ERROR("Vulkan", "CreateSwapchain failed: invalid device, unsupported swapchain, or invalid window handle.");
         return nullptr;
     }
 
@@ -987,6 +1201,7 @@ std::unique_ptr<IRhiSwapchain> VulkanDevice::CreateSwapchain(const RhiSwapchainD
         return nullptr;
     }
     return swapchain;
+#endif
 }
 
 RhiBufferHandle VulkanDevice::CreateBuffer(const RhiBufferDesc& desc) noexcept {
@@ -1160,7 +1375,9 @@ RhiTextureHandle VulkanDevice::CreateTexture(const RhiTextureDesc& desc) noexcep
 
     VkImageCreateInfo imageInfo{};
     imageInfo.sType         = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
-    imageInfo.flags         = (desc.type == RhiTextureType::TextureCube) ? VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT : 0U;
+    imageInfo.flags         = (desc.type == RhiTextureType::TextureCube)
+                                  ? static_cast<VkImageCreateFlags>(VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT)
+                                  : static_cast<VkImageCreateFlags>(0U);
     imageInfo.imageType     = VK_IMAGE_TYPE_2D;
     imageInfo.format        = vkFormat;
     imageInfo.extent        = {desc.width, desc.height, 1};
@@ -1450,6 +1667,75 @@ bool VulkanDevice::UploadTextureData(RhiTextureHandle handle,
     return UploadTextureMipData(handle, 0U, 0U, data, sizeBytes);
 }
 
+bool VulkanDevice::ReadbackTextureData(RhiTextureHandle handle,
+                                       void* outData,
+                                       usize sizeBytes,
+                                       RhiTextureLayout currentLayout) noexcept {
+    if (!IsValid() || outData == nullptr || sizeBytes == 0U) {
+        return false;
+    }
+
+    const VulkanTextureEntry* entry = m_textures.Get(handle);
+    if (entry == nullptr || entry->image == VK_NULL_HANDLE) {
+        return false;
+    }
+    if (entry->type != RhiTextureType::Texture2D ||
+        entry->isDepth ||
+        entry->rhiFormat == RhiFormat::Unknown ||
+        IsCompressedFormat(entry->rhiFormat) ||
+        !HasFlag(entry->usage, RhiTextureUsage::TransferSrc)) {
+        return false;
+    }
+
+    const usize expectedBytes = ComputeTextureMipSizeBytes(entry->rhiFormat, entry->width, entry->height);
+    if (expectedBytes == 0U || sizeBytes < expectedBytes) {
+        return false;
+    }
+
+    VkBufferCreateInfo stagingBufInfo{};
+    stagingBufInfo.sType       = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+    stagingBufInfo.size        = static_cast<VkDeviceSize>(expectedBytes);
+    stagingBufInfo.usage       = VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+    stagingBufInfo.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+
+    VmaAllocationCreateInfo stagingAllocCreate{};
+    stagingAllocCreate.usage = VMA_MEMORY_USAGE_AUTO;
+    stagingAllocCreate.flags = VMA_ALLOCATION_CREATE_HOST_ACCESS_RANDOM_BIT |
+                               VMA_ALLOCATION_CREATE_MAPPED_BIT;
+
+    VkBuffer          stagingBuffer = VK_NULL_HANDLE;
+    VmaAllocation     stagingAlloc  = VK_NULL_HANDLE;
+    VmaAllocationInfo stagingInfo{};
+    if (vmaCreateBuffer(m_allocator, &stagingBufInfo, &stagingAllocCreate, &stagingBuffer, &stagingAlloc, &stagingInfo) != VK_SUCCESS ||
+        stagingInfo.pMappedData == nullptr) {
+        if (stagingBuffer != VK_NULL_HANDLE) {
+            vmaDestroyBuffer(m_allocator, stagingBuffer, stagingAlloc);
+        }
+        IX_LOG_ERROR("Vulkan", "ReadbackTextureData failed to allocate staging buffer (%zu bytes).", expectedBytes);
+        return false;
+    }
+
+    TextureReadbackContext ctx{};
+    ctx.srcImage      = entry->image;
+    ctx.stagingBuffer = stagingBuffer;
+    ctx.currentLayout = rhi::vk::ToVkImageLayout(currentLayout);
+    ctx.width         = entry->width;
+    ctx.height        = entry->height;
+
+    bool ok = ExecuteImmediateCommands(&ctx, RecordTextureReadback);
+    if (ok) {
+        if (vmaInvalidateAllocation(m_allocator, stagingAlloc, 0, static_cast<VkDeviceSize>(expectedBytes)) != VK_SUCCESS) {
+            IX_LOG_ERROR("Vulkan", "vmaInvalidateAllocation failed during ReadbackTextureData.");
+            ok = false;
+        } else {
+            std::memcpy(outData, stagingInfo.pMappedData, expectedBytes);
+        }
+    }
+
+    vmaDestroyBuffer(m_allocator, stagingBuffer, stagingAlloc);
+    return ok;
+}
+
 RhiSamplerHandle VulkanDevice::CreateSampler(const RhiSamplerDesc& desc) noexcept {
     if (!IsValid() || !std::isfinite(desc.maxAnisotropy) || desc.maxAnisotropy < 0.0f) {
         return {};
@@ -1562,7 +1848,9 @@ RhiDescriptorSetLayoutHandle VulkanDevice::CreateDescriptorSetLayout(const RhiDe
     VkDescriptorSetLayoutCreateInfo layoutInfo{};
     layoutInfo.sType        = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
     layoutInfo.pNext        = hasAnyBindingFlags ? &flagsInfo : nullptr;
-    layoutInfo.flags        = desc.updateAfterBindPool ? VK_DESCRIPTOR_SET_LAYOUT_CREATE_UPDATE_AFTER_BIND_POOL_BIT : 0U;
+    layoutInfo.flags        = desc.updateAfterBindPool
+                                  ? static_cast<VkDescriptorSetLayoutCreateFlags>(VK_DESCRIPTOR_SET_LAYOUT_CREATE_UPDATE_AFTER_BIND_POOL_BIT)
+                                  : static_cast<VkDescriptorSetLayoutCreateFlags>(0U);
     layoutInfo.bindingCount = desc.bindingCount;
     layoutInfo.pBindings    = vkBindings.data();
 
@@ -1884,6 +2172,11 @@ VkRenderPass VulkanDevice::GetOrCreateOffscreenRenderPass(const VulkanRenderPass
     std::vector<VkAttachmentDescription> attachments{};
     attachments.reserve(key.colorAttachmentCount + 1U);
 
+#if defined(IXION_VULKAN_HEADLESS)
+    const bool useSwapchainLayout = false;
+#else
+    const bool useSwapchainLayout = key.isSwapchain && m_supportsSwapchain;
+#endif
     std::array<VkAttachmentReference, kMaxColorAttachments> colorRefs{};
     for (u32 i = 0; i < key.colorAttachmentCount; ++i) {
         if (key.colorFormats[i] == VK_FORMAT_UNDEFINED) {
@@ -1896,7 +2189,7 @@ VkRenderPass VulkanDevice::GetOrCreateOffscreenRenderPass(const VulkanRenderPass
         colorAtt.storeOp        = rhi::vk::ToVkStoreOp(key.colorStoreOps[i]);
         colorAtt.stencilLoadOp  = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
         colorAtt.stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
-        if (key.isSwapchain) {
+        if (useSwapchainLayout) {
             colorAtt.initialLayout = (key.colorLoadOps[i] == RhiLoadOp::Load)
                                          ? VK_IMAGE_LAYOUT_PRESENT_SRC_KHR
                                          : VK_IMAGE_LAYOUT_UNDEFINED;
@@ -2307,6 +2600,227 @@ RhiPipelineHandle VulkanDevice::CreateGraphicsPipeline(const RhiGraphicsPipeline
     entry.pushConstantRanges       = storedPushRanges;
     entry.pushConstantRangeCount   = static_cast<u32>(desc.pushConstantRanges.size());
     return m_pipelines.Emplace(entry);
+}
+
+RhiPipelineHandle VulkanDevice::CreateMeshPipeline(const RhiMeshPipelineDesc& desc) noexcept {
+#if !defined(VK_EXT_MESH_SHADER_EXTENSION_NAME)
+    (void)desc;
+    IX_LOG_WARN("Vulkan", "CreateMeshPipeline rejected: VK_EXT_mesh_shader headers unavailable in this build.");
+    return {};
+#else
+    if (!IsValid()) {
+        return {};
+    }
+
+    if (!m_gpuCaps.supportsMeshShaders || m_vkCmdDrawMeshTasksEXT == nullptr) {
+        IX_LOG_WARN("Vulkan", "CreateMeshPipeline rejected: physical device does not support VK_EXT_mesh_shader.");
+        return {};
+    }
+
+    const VulkanShaderEntry* ms = m_shaders.Get(desc.meshShader);
+    if (ms == nullptr || ms->stage != RhiShaderStage::Mesh) {
+        IX_LOG_WARN("Vulkan", "CreateMeshPipeline rejected: missing or non-Mesh meshShader.");
+        return {};
+    }
+
+    const VulkanShaderEntry* ts = nullptr;
+    if (desc.taskShader.IsValid()) {
+        ts = m_shaders.Get(desc.taskShader);
+        if (ts == nullptr || ts->stage != RhiShaderStage::Task) {
+            IX_LOG_WARN("Vulkan", "CreateMeshPipeline rejected: taskShader is invalid or not Task stage.");
+            return {};
+        }
+    }
+
+    if (desc.colorFormat == RhiFormat::Unknown && desc.depthFormat == RhiFormat::Unknown) {
+        return {};
+    }
+    if (desc.colorFormat != RhiFormat::Unknown && rhi::vk::IsDepthFormat(desc.colorFormat)) {
+        return {};
+    }
+    if (desc.depthFormat != RhiFormat::Unknown && !rhi::vk::IsDepthFormat(desc.depthFormat)) {
+        return {};
+    }
+
+    const VulkanShaderEntry* fs = nullptr;
+    if (desc.colorFormat != RhiFormat::Unknown) {
+        fs = m_shaders.Get(desc.fragmentShader);
+        if (fs == nullptr || fs->stage != RhiShaderStage::Fragment) {
+            IX_LOG_WARN("Vulkan", "CreateMeshPipeline rejected: missing or non-Fragment fragmentShader for color pass.");
+            return {};
+        }
+    } else if (desc.fragmentShader.IsValid()) {
+        fs = m_shaders.Get(desc.fragmentShader);
+        if (fs == nullptr || fs->stage != RhiShaderStage::Fragment) {
+            IX_LOG_WARN("Vulkan", "CreateMeshPipeline rejected: fragmentShader is not Fragment stage.");
+            return {};
+        }
+    }
+
+    if (desc.polygonMode == RhiPolygonMode::Line && !m_gpuCaps.supportsWireframe) {
+        IX_LOG_WARN("Vulkan", "CreateMeshPipeline rejected RhiPolygonMode::Line: physical device does not support fillModeNonSolid.");
+        return {};
+    }
+
+    const VkFormat colorFormat = rhi::vk::ToVkFormat(desc.colorFormat);
+    const VkFormat depthFormat = rhi::vk::ToVkFormat(desc.depthFormat);
+    const bool     hasColor    = (colorFormat != VK_FORMAT_UNDEFINED);
+    const bool     hasDepth    = (depthFormat != VK_FORMAT_UNDEFINED);
+    if (!hasColor && !hasDepth) {
+        return {};
+    }
+
+    std::array<RhiDescriptorSetLayoutHandle, kMaxDescriptorSetsPerPipeline> storedSetLayouts{};
+    std::array<RhiPushConstantRange, kMaxPushConstantRangesPerPipeline>     storedPushRanges{};
+    VkPipelineLayout pipelineLayout = VK_NULL_HANDLE;
+    if (!BuildPipelineLayout(desc.descriptorSetLayouts,
+                             desc.pushConstantRanges,
+                             storedSetLayouts,
+                             storedPushRanges,
+                             pipelineLayout)) {
+        return {};
+    }
+
+    VkRenderPass compatiblePass = VK_NULL_HANDLE;
+    if (hasColor) {
+        compatiblePass = GetOrCreateRenderPass(
+            colorFormat, depthFormat, RhiLoadOp::Clear, RhiStoreOp::Store, RhiLoadOp::Clear, RhiStoreOp::DontCare);
+    } else {
+        VulkanRenderPassKey depthKey{};
+        depthKey.colorAttachmentCount = 0;
+        depthKey.depthFormat          = depthFormat;
+        depthKey.depthLoadOp          = RhiLoadOp::Clear;
+        depthKey.depthStoreOp         = RhiStoreOp::Store;
+        depthKey.depthReadOnly        = false;
+        depthKey.isSwapchain          = false;
+        compatiblePass                = GetOrCreateOffscreenRenderPass(depthKey);
+    }
+    if (compatiblePass == VK_NULL_HANDLE) {
+        vkDestroyPipelineLayout(m_device, pipelineLayout, nullptr);
+        return {};
+    }
+
+    VkPipelineShaderStageCreateInfo stages[3]{};
+    u32 stageCount = 0;
+    if (ts != nullptr) {
+        stages[stageCount].sType  = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+        stages[stageCount].stage  = VK_SHADER_STAGE_TASK_BIT_EXT;
+        stages[stageCount].module = ts->module;
+        stages[stageCount].pName  = ts->entryPoint.c_str();
+        ++stageCount;
+    }
+    stages[stageCount].sType  = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+    stages[stageCount].stage  = VK_SHADER_STAGE_MESH_BIT_EXT;
+    stages[stageCount].module = ms->module;
+    stages[stageCount].pName  = ms->entryPoint.c_str();
+    ++stageCount;
+    if (fs != nullptr) {
+        stages[stageCount].sType  = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+        stages[stageCount].stage  = VK_SHADER_STAGE_FRAGMENT_BIT;
+        stages[stageCount].module = fs->module;
+        stages[stageCount].pName  = fs->entryPoint.c_str();
+        ++stageCount;
+    }
+
+    VkPipelineViewportStateCreateInfo viewportState{};
+    viewportState.sType         = VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO;
+    viewportState.viewportCount = 1;
+    viewportState.scissorCount  = 1;
+
+    VkDynamicState dynamicStates[3] = {
+        VK_DYNAMIC_STATE_VIEWPORT,
+        VK_DYNAMIC_STATE_SCISSOR,
+        VK_DYNAMIC_STATE_DEPTH_BIAS
+    };
+    VkPipelineDynamicStateCreateInfo dynamicState{};
+    dynamicState.sType             = VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO;
+    dynamicState.dynamicStateCount = desc.depthBiasEnable ? 3U : 2U;
+    dynamicState.pDynamicStates    = dynamicStates;
+
+    VkPipelineRasterizationStateCreateInfo rasterizer{};
+    rasterizer.sType                   = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO;
+    rasterizer.depthClampEnable        = VK_FALSE;
+    rasterizer.rasterizerDiscardEnable = VK_FALSE;
+    rasterizer.polygonMode             = rhi::vk::ToVkPolygonMode(desc.polygonMode);
+    rasterizer.lineWidth               = 1.0f;
+    rasterizer.cullMode                = rhi::vk::ToVkCullMode(desc.cullMode);
+    rasterizer.frontFace               = rhi::vk::ToVkFrontFace(desc.frontFace);
+    rasterizer.depthBiasEnable         = desc.depthBiasEnable ? VK_TRUE : VK_FALSE;
+
+    VkPipelineMultisampleStateCreateInfo multisampling{};
+    multisampling.sType                = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO;
+    multisampling.sampleShadingEnable  = VK_FALSE;
+    multisampling.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
+
+    VkPipelineDepthStencilStateCreateInfo depthStencil{};
+    depthStencil.sType                 = VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO;
+    depthStencil.depthTestEnable       = desc.depthTestEnable ? VK_TRUE : VK_FALSE;
+    depthStencil.depthWriteEnable      = desc.depthWriteEnable ? VK_TRUE : VK_FALSE;
+    depthStencil.depthCompareOp        = rhi::vk::ToVkCompareOp(desc.depthCompareOp);
+    depthStencil.depthBoundsTestEnable = VK_FALSE;
+    depthStencil.stencilTestEnable     = VK_FALSE;
+    depthStencil.minDepthBounds        = 0.0f;
+    depthStencil.maxDepthBounds        = 1.0f;
+
+    VkPipelineColorBlendAttachmentState colorBlendAttachment{};
+    colorBlendAttachment.colorWriteMask = VK_COLOR_COMPONENT_R_BIT |
+                                          VK_COLOR_COMPONENT_G_BIT |
+                                          VK_COLOR_COMPONENT_B_BIT |
+                                          VK_COLOR_COMPONENT_A_BIT;
+    if (desc.blendMode == RhiBlendMode::Alpha) {
+        colorBlendAttachment.blendEnable         = VK_TRUE;
+        colorBlendAttachment.srcColorBlendFactor = VK_BLEND_FACTOR_SRC_ALPHA;
+        colorBlendAttachment.dstColorBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
+        colorBlendAttachment.colorBlendOp        = VK_BLEND_OP_ADD;
+        colorBlendAttachment.srcAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
+        colorBlendAttachment.dstAlphaBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
+        colorBlendAttachment.alphaBlendOp        = VK_BLEND_OP_ADD;
+    } else {
+        colorBlendAttachment.blendEnable = VK_FALSE;
+    }
+
+    VkPipelineColorBlendStateCreateInfo colorBlending{};
+    colorBlending.sType           = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO;
+    colorBlending.logicOpEnable   = VK_FALSE;
+    colorBlending.attachmentCount = hasColor ? 1U : 0U;
+    colorBlending.pAttachments    = hasColor ? &colorBlendAttachment : nullptr;
+
+    VkGraphicsPipelineCreateInfo pipelineInfo{};
+    pipelineInfo.sType               = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO;
+    pipelineInfo.stageCount          = stageCount;
+    pipelineInfo.pStages             = stages;
+    pipelineInfo.pVertexInputState   = nullptr;
+    pipelineInfo.pInputAssemblyState = nullptr;
+    pipelineInfo.pViewportState      = &viewportState;
+    pipelineInfo.pRasterizationState = &rasterizer;
+    pipelineInfo.pMultisampleState   = &multisampling;
+    pipelineInfo.pDepthStencilState  = hasDepth ? &depthStencil : nullptr;
+    pipelineInfo.pColorBlendState    = &colorBlending;
+    pipelineInfo.pDynamicState       = &dynamicState;
+    pipelineInfo.layout              = pipelineLayout;
+    pipelineInfo.renderPass          = compatiblePass;
+    pipelineInfo.subpass             = 0;
+
+    VkPipeline pipeline = VK_NULL_HANDLE;
+    const VkResult res = vkCreateGraphicsPipelines(m_device, VK_NULL_HANDLE, 1, &pipelineInfo, nullptr, &pipeline);
+    if (res != VK_SUCCESS) {
+        vkDestroyPipelineLayout(m_device, pipelineLayout, nullptr);
+        IX_LOG_ERROR("Vulkan", "vkCreateGraphicsPipelines (mesh) failed (VkResult=%d).", static_cast<int>(res));
+        return {};
+    }
+
+    VulkanPipelineEntry entry{};
+    entry.bindPoint                = RhiPipelineBindPoint::Graphics;
+    entry.isMeshPipeline           = true;
+    entry.pipeline                 = pipeline;
+    entry.pipelineLayout           = pipelineLayout;
+    entry.renderPass               = compatiblePass;
+    entry.descriptorSetLayouts     = storedSetLayouts;
+    entry.descriptorSetLayoutCount = static_cast<u32>(desc.descriptorSetLayouts.size());
+    entry.pushConstantRanges       = storedPushRanges;
+    entry.pushConstantRangeCount   = static_cast<u32>(desc.pushConstantRanges.size());
+    return m_pipelines.Emplace(entry);
+#endif
 }
 
 void VulkanDevice::DestroyPipeline(RhiPipelineHandle handle) noexcept {

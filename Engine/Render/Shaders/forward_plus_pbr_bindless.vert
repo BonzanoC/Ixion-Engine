@@ -16,7 +16,7 @@ layout(set = 0, binding = 0, std140) uniform SceneUBO {
 
 layout(push_constant) uniform ObjectPush {
     mat4 model;
-    mat4 normalMatrix; // normalMatrix[3][0] transports uint materialId cleanly inside 128 B
+    mat4 normalMatrix; // normalMatrix[3].xyz transports materialId, lodLevel, meshletId inside 128 B
 } uObject;
 
 layout(location = 0) out vec3      fragWorldPos;
@@ -25,6 +25,8 @@ layout(location = 2) out vec2      fragUv;
 layout(location = 3) out vec4      fragTangent;
 layout(location = 4) out float     fragViewDepth;
 layout(location = 5) flat out uint fragMaterialId;
+layout(location = 6) flat out uint fragLodLevel;
+layout(location = 7) flat out uint fragMeshletId;
 
 void main() {
     vec4 worldPos = uObject.model * vec4(inPosition, 1.0);
@@ -37,4 +39,6 @@ void main() {
     fragTangent    = vec4(mat3(uObject.model) * inTangent.xyz, inTangent.w);
     fragViewDepth  = -viewPos.z;
     fragMaterialId = uint(max(uObject.normalMatrix[3][0], 0.0) + 0.5);
+    fragLodLevel   = uint(max(uObject.normalMatrix[3][1], 0.0) + 0.5);
+    fragMeshletId  = uint(max(uObject.normalMatrix[3][2], 0.0) + 0.5);
 }

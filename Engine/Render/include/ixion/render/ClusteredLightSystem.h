@@ -17,7 +17,10 @@ namespace ixion {
 enum class ForwardPlusDebugMode : u32 {
     Pbr            = 0U,
     DebugLambert   = 1U,
-    ClusterHeatmap = 2U
+    ClusterHeatmap = 2U,
+    CsmCascades    = 3U,
+    MeshletId      = 4U,
+    LodLevel       = 5U
 };
 
 struct alignas(16) GpuClusterAabb {

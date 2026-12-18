@@ -7,6 +7,8 @@
 #include <ixion/engine/Material.h>
 #include <ixion/engine/MeshComponent.h>
 #include <ixion/engine/MeshData.h>
+#include <ixion/engine/MeshOptimizer.h>
+#include <ixion/engine/MeshletData.h>
 #include <ixion/engine/Scene.h>
 #include <ixion/render/ForwardPlusRenderer.h>
 #include <ixion/rhi/IRhiDevice.h>
@@ -326,12 +328,380 @@ void TestForwardPlusRendererNullRhi() {
     IX_TEST_CHECK(stats.allocatedGpuBytes == 0U);
 }
 
+void TestMeshletLodAndCullingNullRhi() {
+    RhiDeviceDesc devDesc{};
+    devDesc.preferredBackend = RhiBackend::Null;
+    devDesc.appName          = "IxionMeshletLodNullTests";
+    auto device = CreateRhiDevice(devDesc);
+    IX_TEST_CHECK(device != nullptr);
+    if (!device) {
+        return;
+    }
+
+    const std::array<u32, 4> dummySpirv{0x07230203U, 0x00010600U, 0U, 0U};
+    ForwardPlusShaderBytecode shaders{};
+    shaders.clusterBuild            = dummySpirv;
+    shaders.clusterCull             = dummySpirv;
+    shaders.depthPrepassVert        = dummySpirv;
+    shaders.forwardPlusVert         = dummySpirv;
+    shaders.forwardPlusFrag         = dummySpirv;
+    shaders.forwardPlusBindlessVert = dummySpirv;
+    shaders.forwardPlusBindlessFrag = dummySpirv;
+    shaders.iblBrdfLut              = dummySpirv;
+    shaders.iblEquirectToCube       = dummySpirv;
+    shaders.iblIrradiance           = dummySpirv;
+    shaders.iblPrefilter            = dummySpirv;
+    shaders.shadowDepthVert         = dummySpirv;
+    shaders.bloomDownsample         = dummySpirv;
+    shaders.bloomUpsample           = dummySpirv;
+    shaders.tonemapVert             = dummySpirv;
+    shaders.tonemapFrag             = dummySpirv;
+
+    HardwareCapabilities hw{};
+    hw.gpu.probed         = true;
+    hw.gpu.supportsVulkan = true;
+    hw.gpu.isTbdr         = false;
+
+    ForwardPlusRendererConfig cfg{};
+    cfg.width                      = 1280U;
+    cfg.height                     = 720U;
+    cfg.outputFormat               = RhiFormat::BGRA8_SRGB;
+    cfg.tierPolicy                 = BuildTierPolicy(TierLevel::Tier2, hw);
+    cfg.bloomMipCount              = 4U;
+    cfg.iblDesc.envCubemapSize     = 32U;
+    cfg.iblDesc.irradianceSize     = 16U;
+    cfg.iblDesc.prefilterSize      = 32U;
+    cfg.iblDesc.prefilterMipLevels = 4U;
+    cfg.iblDesc.brdfLutSize        = 32U;
+    cfg.enableGpuTimestamps        = true;
+
+    ForwardPlusRenderer renderer;
+    IX_TEST_CHECK(renderer.Initialize(*device, cfg, shaders));
+
+    // Reject invalid OptimizedMeshData cleanly
+    {
+        OptimizedMeshData invalidOpt{};
+        IX_TEST_CHECK(renderer.RegisterOptimizedMesh(invalidOpt) == 0U);
+    }
+
+    // Build & register dense UV sphere (32x64)
+    const MeshData    denseSphere = CreateUvSphereMesh(32U, 64U, 0.5f);
+    OptimizedMeshData optSphere{};
+    std::string       optErr{};
+    IX_TEST_CHECK(BuildOptimizedMesh(denseSphere, optSphere, {}, &optErr));
+    const u32 optSphereId = renderer.RegisterOptimizedMesh(optSphere);
+    IX_TEST_CHECK(optSphereId > 0U);
+    IX_TEST_CHECK(renderer.GetMeshLodCount(optSphereId) >= 3U);
+    IX_TEST_CHECK(renderer.GetMeshTotalMeshletCount(optSphereId) > 10U);
+    IX_TEST_CHECK(renderer.GetMeshLodMeshletCount(optSphereId, 0U) > 1U);
+    IX_TEST_CHECK(renderer.GetMeshLodCount(0U) == 0U);
+    IX_TEST_CHECK(renderer.GetMeshLodCount(999U) == 0U);
+
+    Scene scene{};
+    const Entity sphereEnt = scene.CreateEntity("DenseOptSphere");
+    scene.GetRegistry().emplace<MeshComponent>(sphereEnt, MeshComponent{optSphereId, 0U, optSphere.localBounds, true});
+    scene.UpdateWorldTransforms();
+
+    const RhiTextureDesc targetDesc{
+        1280U, 720U, 1U, RhiFormat::BGRA8_SRGB,
+        RhiTextureUsage::ColorAttachment | RhiTextureUsage::Sampled, "MeshletNullTarget"
+    };
+    const RhiTextureHandle targetTex = device->CreateTexture(targetDesc);
+    IX_TEST_CHECK(targetTex.IsValid());
+
+    Camera cam{};
+    cam.SetPerspective(math::ToRadians(60.0f), 1280.0f / 720.0f, 0.1f, 300.0f);
+
+    auto runFrame = [&](u32 frameIdx, const Vec3& camPos, const ForwardPlusFrameConfig& fc, ForwardPlusFrameMetrics& outM) {
+        cam.SetPosition(camPos);
+        cam.LookAt(Vec3{0.0f, 0.0f, 0.0f});
+        IRhiCommandList* cmd = device->BeginCommandList();
+        IX_TEST_CHECK(cmd != nullptr);
+        IX_TEST_CHECK(renderer.RenderToTexture(
+            *cmd, frameIdx, targetTex, targetDesc,
+            RhiTextureLayout::Undefined, RhiTextureLayout::ShaderReadOnly,
+            scene, cam, fc));
+        IX_TEST_CHECK(cmd->End());
+        IX_TEST_CHECK(device->SubmitCommandList(cmd, nullptr, 0U));
+        IX_TEST_CHECK(renderer.CollectFrameMetrics(frameIdx, outM));
+    };
+
+    // 1. Close camera (z = 2.0f) in PBR mode with meshlet culling ON -> LOD 0 + backface cone culling + coalesced draws
+    ForwardPlusFrameConfig fc{};
+    fc.debugMode            = ForwardPlusDebugMode::Pbr;
+    fc.enableDepthPrepass   = true;
+    fc.enableLodSelection   = true;
+    fc.forcedLod            = -1;
+    fc.enableMeshletCulling = true;
+
+    ForwardPlusFrameMetrics mClosePbr{};
+    runFrame(0U, Vec3{0.0f, 0.0f, 2.0f}, fc, mClosePbr);
+    IX_TEST_CHECK(mClosePbr.submittedMeshes == 1U);
+    IX_TEST_CHECK(mClosePbr.lodEntityCounts[0] == 1U);
+    IX_TEST_CHECK(mClosePbr.totalMeshlets == renderer.GetMeshLodMeshletCount(optSphereId, 0U));
+    IX_TEST_CHECK(mClosePbr.totalMeshlets > 0U);
+    IX_TEST_CHECK(mClosePbr.visibleMeshlets > 0U);
+    IX_TEST_CHECK(mClosePbr.culledMeshlets > 0U);
+    IX_TEST_CHECK(mClosePbr.visibleMeshlets + mClosePbr.culledMeshlets == mClosePbr.totalMeshlets);
+    IX_TEST_CHECK(mClosePbr.submittedMeshletDraws > 0U);
+
+    // 2. Same close camera in MeshletId mode -> 1 draw per visible meshlet (> coalesced PBR draws)
+    fc.debugMode = ForwardPlusDebugMode::MeshletId;
+    ForwardPlusFrameMetrics mCloseMeshletId{};
+    runFrame(1U, Vec3{0.0f, 0.0f, 2.0f}, fc, mCloseMeshletId);
+    IX_TEST_CHECK(mCloseMeshletId.visibleMeshlets == mClosePbr.visibleMeshlets);
+    IX_TEST_CHECK(mCloseMeshletId.submittedMeshletDraws == mCloseMeshletId.visibleMeshlets);
+    IX_TEST_CHECK(mClosePbr.submittedMeshletDraws < mCloseMeshletId.submittedMeshletDraws);
+
+    // 3. Same close camera in PBR mode with meshlet culling OFF -> 0 culled, single coalesced draw
+    fc.debugMode            = ForwardPlusDebugMode::Pbr;
+    fc.enableMeshletCulling = false;
+    ForwardPlusFrameMetrics mNoCull{};
+    runFrame(0U, Vec3{0.0f, 0.0f, 2.0f}, fc, mNoCull);
+    IX_TEST_CHECK(mNoCull.culledMeshlets == 0U);
+    IX_TEST_CHECK(mNoCull.visibleMeshlets == mNoCull.totalMeshlets);
+    IX_TEST_CHECK(mNoCull.submittedMeshletDraws == 1U);
+
+    // 4. Far camera (z = 80.0f) -> automatic selection picks coarse LOD > 0
+    fc.enableMeshletCulling = true;
+    ForwardPlusFrameMetrics mFar{};
+    runFrame(1U, Vec3{0.0f, 0.0f, 80.0f}, fc, mFar);
+    const u32 coarseCount = mFar.lodEntityCounts[1] + mFar.lodEntityCounts[2] + mFar.lodEntityCounts[3];
+    IX_TEST_CHECK(mFar.lodEntityCounts[0] == 0U);
+    IX_TEST_CHECK(coarseCount == 1U);
+
+    // 5. Forced LOD = 2 at close camera overrides automatic selection
+    fc.forcedLod = 2;
+    fc.debugMode = ForwardPlusDebugMode::LodLevel;
+    ForwardPlusFrameMetrics mForcedLod2{};
+    runFrame(0U, Vec3{0.0f, 0.0f, 2.0f}, fc, mForcedLod2);
+    IX_TEST_CHECK(mForcedLod2.lodEntityCounts[2] == 1U);
+    IX_TEST_CHECK(mForcedLod2.totalMeshlets == renderer.GetMeshLodMeshletCount(optSphereId, 2U));
+
+    IX_LOG_INFO("Tests",
+                "[MeshletLodNullRHI] close(LOD0): meshlets=%u/%u (culled=%u) pbrDraws=%u meshletIdDraws=%u | farLods=[%u/%u/%u/%u] | forcedLod2Meshlets=%u",
+                mClosePbr.visibleMeshlets,
+                mClosePbr.totalMeshlets,
+                mClosePbr.culledMeshlets,
+                mClosePbr.submittedMeshletDraws,
+                mCloseMeshletId.submittedMeshletDraws,
+                mFar.lodEntityCounts[0],
+                mFar.lodEntityCounts[1],
+                mFar.lodEntityCounts[2],
+                mFar.lodEntityCounts[3],
+                mForcedLod2.totalMeshlets);
+
+    device->DestroyTexture(targetTex);
+    renderer.Shutdown();
+
+    const RhiResourceStats stats = device->GetResourceStats();
+    IX_TEST_CHECK(!stats.HasLeaks());
+    IX_TEST_CHECK(stats.liveBuffers == 0U);
+    IX_TEST_CHECK(stats.liveTextures == 0U);
+    IX_TEST_CHECK(stats.allocatedGpuBytes == 0U);
+}
+
+void TestMeshShaderOpportunisticAndTierFallbackNullRhi() {
+    RhiDeviceDesc devDesc{};
+    devDesc.preferredBackend = RhiBackend::Null;
+    devDesc.appName          = "IxionMeshShaderPolicyTests";
+    auto device = CreateRhiDevice(devDesc);
+    IX_TEST_CHECK(device != nullptr);
+    if (!device) {
+        return;
+    }
+    IX_TEST_CHECK(device->GetGpuCapabilities().supportsMeshShaders);
+
+    const std::array<u32, 4> dummySpirv{0x07230203U, 0x00010600U, 0U, 0U};
+    ForwardPlusShaderBytecode shaders{};
+    shaders.clusterBuild            = dummySpirv;
+    shaders.clusterCull             = dummySpirv;
+    shaders.depthPrepassVert        = dummySpirv;
+    shaders.forwardPlusVert         = dummySpirv;
+    shaders.forwardPlusFrag         = dummySpirv;
+    shaders.forwardPlusBindlessVert = dummySpirv;
+    shaders.forwardPlusBindlessFrag = dummySpirv;
+    shaders.iblBrdfLut              = dummySpirv;
+    shaders.iblEquirectToCube       = dummySpirv;
+    shaders.iblIrradiance           = dummySpirv;
+    shaders.iblPrefilter            = dummySpirv;
+    shaders.shadowDepthVert         = dummySpirv;
+    shaders.bloomDownsample         = dummySpirv;
+    shaders.bloomUpsample           = dummySpirv;
+    shaders.tonemapVert             = dummySpirv;
+    shaders.tonemapFrag             = dummySpirv;
+    shaders.meshletTask             = dummySpirv;
+    shaders.meshletMesh             = dummySpirv;
+    shaders.meshletDepthMesh        = dummySpirv;
+    IX_TEST_CHECK(shaders.IsValid());
+    IX_TEST_CHECK(shaders.HasMeshShaders());
+
+    const MeshData denseSphere = CreateUvSphereMesh(32U, 64U, 0.5f);
+    Camera cam{};
+    cam.SetPosition(Vec3{0.0f, 0.0f, 2.5f});
+    cam.LookAt(Vec3{0.0f, 0.0f, 0.0f});
+    cam.SetPerspective(math::ToRadians(60.0f), 1280.0f / 720.0f, 0.1f, 300.0f);
+
+    const RhiTextureDesc targetDesc{
+        1280U, 720U, 1U, RhiFormat::BGRA8_SRGB,
+        RhiTextureUsage::ColorAttachment | RhiTextureUsage::Sampled, "MeshPolicyTarget"
+    };
+
+    // Case A: Tier 2 (allowMeshShaders = true) -> OpportunisticMeshShader active, PrimaryVertex switches cleanly
+    {
+        HardwareCapabilities hw{};
+        hw.gpu.probed              = true;
+        hw.gpu.supportsVulkan      = true;
+        hw.gpu.supportsMeshShaders = true;
+        hw.gpu.isTbdr              = false;
+
+        ForwardPlusRendererConfig cfg{};
+        cfg.width                      = 1280U;
+        cfg.height                     = 720U;
+        cfg.outputFormat               = RhiFormat::BGRA8_SRGB;
+        cfg.tierPolicy                 = BuildTierPolicy(TierLevel::Tier2, hw);
+        cfg.bloomMipCount              = 4U;
+        cfg.iblDesc.envCubemapSize     = 32U;
+        cfg.iblDesc.irradianceSize     = 16U;
+        cfg.iblDesc.prefilterSize      = 32U;
+        cfg.iblDesc.prefilterMipLevels = 4U;
+        cfg.iblDesc.brdfLutSize        = 32U;
+        cfg.enableGpuTimestamps        = true;
+        IX_TEST_CHECK(cfg.tierPolicy.allowMeshShaders);
+
+        ForwardPlusRenderer renderer{};
+        IX_TEST_CHECK(renderer.Initialize(*device, cfg, shaders));
+        IX_TEST_CHECK(renderer.SupportsMeshShaderPath());
+
+        const u32 sphereId = renderer.RegisterMesh(denseSphere);
+        IX_TEST_CHECK(sphereId > 0U);
+
+        Scene scene{};
+        const Entity ent = scene.CreateEntity("Tier2Sphere");
+        scene.GetRegistry().emplace<MeshComponent>(ent, MeshComponent{sphereId, 0U, denseSphere.localBounds, true});
+        scene.UpdateWorldTransforms();
+
+        const RhiTextureHandle targetTex = device->CreateTexture(targetDesc);
+        IX_TEST_CHECK(targetTex.IsValid());
+
+        auto runPath = [&](u32 frameIdx, GeometryPipelinePath path, ForwardPlusFrameMetrics& outM) {
+            ForwardPlusFrameConfig fc{};
+            fc.geometryPath         = path;
+            fc.enableDepthPrepass   = true;
+            fc.enableMeshletCulling = true;
+            IRhiCommandList* cmd = device->BeginCommandList();
+            IX_TEST_CHECK(cmd != nullptr);
+            IX_TEST_CHECK(renderer.RenderToTexture(
+                *cmd, frameIdx, targetTex, targetDesc,
+                RhiTextureLayout::Undefined, RhiTextureLayout::ShaderReadOnly,
+                scene, cam, fc));
+            IX_TEST_CHECK(cmd->End());
+            IX_TEST_CHECK(device->SubmitCommandList(cmd, nullptr, 0U));
+            IX_TEST_CHECK(renderer.CollectFrameMetrics(frameIdx, outM));
+        };
+
+        ForwardPlusFrameMetrics mMesh{};
+        runPath(0U, GeometryPipelinePath::OpportunisticMeshShader, mMesh);
+        IX_TEST_CHECK(mMesh.meshShaderPathActive);
+        IX_TEST_CHECK(mMesh.submittedMeshTaskDispatches >= 1U);
+        IX_TEST_CHECK(mMesh.totalMeshlets > 0U);
+        IX_TEST_CHECK(mMesh.visibleMeshlets == mMesh.totalMeshlets);
+
+        ForwardPlusFrameMetrics mPrimary{};
+        runPath(1U, GeometryPipelinePath::PrimaryVertex, mPrimary);
+        IX_TEST_CHECK(!mPrimary.meshShaderPathActive);
+        IX_TEST_CHECK(mPrimary.submittedMeshTaskDispatches == 0U);
+        IX_TEST_CHECK(mPrimary.submittedMeshletDraws > 0U);
+
+        device->DestroyTexture(targetTex);
+        renderer.Shutdown();
+
+        const RhiResourceStats stats = device->GetResourceStats();
+        IX_TEST_CHECK(!stats.HasLeaks());
+        IX_TEST_CHECK(stats.allocatedGpuBytes == 0U);
+    }
+
+    // Case B: Tier 1 with allowMeshShaders = false -> Mandatory automatic fallback (ADR-004 / ADR-005)
+    {
+        HardwareCapabilities hw{};
+        hw.gpu.probed              = true;
+        hw.gpu.supportsVulkan      = true;
+        hw.gpu.supportsMeshShaders = false;
+        hw.gpu.isTbdr              = true;
+
+        ForwardPlusRendererConfig cfg{};
+        cfg.width                      = 1280U;
+        cfg.height                     = 720U;
+        cfg.outputFormat               = RhiFormat::BGRA8_SRGB;
+        cfg.tierPolicy                 = BuildTierPolicy(TierLevel::Tier1, hw);
+        cfg.bloomMipCount              = 4U;
+        cfg.iblDesc.envCubemapSize     = 32U;
+        cfg.iblDesc.irradianceSize     = 16U;
+        cfg.iblDesc.prefilterSize      = 32U;
+        cfg.iblDesc.prefilterMipLevels = 4U;
+        cfg.iblDesc.brdfLutSize        = 32U;
+        cfg.enableGpuTimestamps        = true;
+        IX_TEST_CHECK(!cfg.tierPolicy.allowMeshShaders);
+
+        ForwardPlusRenderer renderer{};
+        IX_TEST_CHECK(renderer.Initialize(*device, cfg, shaders));
+        IX_TEST_CHECK(!renderer.SupportsMeshShaderPath());
+
+        const u32 sphereId = renderer.RegisterMesh(denseSphere);
+        IX_TEST_CHECK(sphereId > 0U);
+
+        Scene scene{};
+        const Entity ent = scene.CreateEntity("Tier1Sphere");
+        scene.GetRegistry().emplace<MeshComponent>(ent, MeshComponent{sphereId, 0U, denseSphere.localBounds, true});
+        scene.UpdateWorldTransforms();
+
+        const RhiTextureHandle targetTex = device->CreateTexture(targetDesc);
+        IX_TEST_CHECK(targetTex.IsValid());
+
+        auto runPath = [&](u32 frameIdx, GeometryPipelinePath path, ForwardPlusFrameMetrics& outM) {
+            ForwardPlusFrameConfig fc{};
+            fc.geometryPath         = path;
+            fc.enableDepthPrepass   = false;
+            fc.enableMeshletCulling = true;
+            IRhiCommandList* cmd = device->BeginCommandList();
+            IX_TEST_CHECK(cmd != nullptr);
+            IX_TEST_CHECK(renderer.RenderToTexture(
+                *cmd, frameIdx, targetTex, targetDesc,
+                RhiTextureLayout::Undefined, RhiTextureLayout::ShaderReadOnly,
+                scene, cam, fc));
+            IX_TEST_CHECK(cmd->End());
+            IX_TEST_CHECK(device->SubmitCommandList(cmd, nullptr, 0U));
+            IX_TEST_CHECK(renderer.CollectFrameMetrics(frameIdx, outM));
+        };
+
+        ForwardPlusFrameMetrics mAuto{};
+        runPath(0U, GeometryPipelinePath::Auto, mAuto);
+        IX_TEST_CHECK(!mAuto.meshShaderPathActive);
+        IX_TEST_CHECK(mAuto.submittedMeshTaskDispatches == 0U);
+
+        ForwardPlusFrameMetrics mForcedMeshFallback{};
+        runPath(1U, GeometryPipelinePath::OpportunisticMeshShader, mForcedMeshFallback);
+        IX_TEST_CHECK(!mForcedMeshFallback.meshShaderPathActive);
+        IX_TEST_CHECK(mForcedMeshFallback.submittedMeshTaskDispatches == 0U);
+        IX_TEST_CHECK(mForcedMeshFallback.submittedMeshletDraws > 0U);
+
+        device->DestroyTexture(targetTex);
+        renderer.Shutdown();
+
+        const RhiResourceStats stats = device->GetResourceStats();
+        IX_TEST_CHECK(!stats.HasLeaks());
+        IX_TEST_CHECK(stats.allocatedGpuBytes == 0U);
+    }
+}
+
 } // namespace
 
 int main() {
     IX_LOG_INFO("Tests", "Running Ixion ForwardPlusRenderer (CPU / NullRHI) test suite...");
 
     TestForwardPlusRendererNullRhi();
+    TestMeshletLodAndCullingNullRhi();
+    TestMeshShaderOpportunisticAndTierFallbackNullRhi();
 
     if (g_failedChecks == 0) {
         IX_LOG_INFO("Tests", "ALL FORWARD+ RENDERER NULLRHI TESTS PASSED.");

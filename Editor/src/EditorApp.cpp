@@ -138,6 +138,10 @@ EditorLaunchOptions EditorApp::ParseArgs(int argc, char** argv) noexcept {
             opts.hdrPath = arg + 6;
         } else if (std::strcmp(arg, "--wireframe") == 0) {
             opts.startWireframe = true;
+        } else if (std::strcmp(arg, "--mesh-shader") == 0) {
+            opts.initialGeometryPath = GeometryPipelinePath::OpportunisticMeshShader;
+        } else if (std::strcmp(arg, "--primary-vertex") == 0) {
+            opts.initialGeometryPath = GeometryPipelinePath::PrimaryVertex;
         } else if (std::strncmp(arg, "--max-frames=", 13) == 0) {
             const long long val = std::strtoll(arg + 13, nullptr, 10);
             if (val > 0LL) {
@@ -220,7 +224,7 @@ bool EditorApp::Initialize(const EditorLaunchOptions& options) noexcept {
 
     // 2. Platform window (1600x900 resizable)
     WindowDesc winDesc{};
-    winDesc.title     = "Ixion Editor (M6-3)";
+    winDesc.title     = "Ixion Editor";
     winDesc.width     = 1600U;
     winDesc.height    = 900U;
     winDesc.resizable = true;
@@ -334,8 +338,8 @@ bool EditorApp::Initialize(const EditorLaunchOptions& options) noexcept {
     }
 
     // Register built-in primitive meshes in deterministic order matching IxionRuntime:
-    // ID 1 = sphere, ID 2 = cube, ID 3 = plane
-    const MeshData primSphere = CreateUvSphereMesh(24U, 32U, 0.5f);
+    // ID 1 = sphere (24x48 -> ~2,208 tris, 4 LODs + multiple meshlets), ID 2 = cube, ID 3 = plane
+    const MeshData primSphere = CreateUvSphereMesh(24U, 48U, 0.5f);
     const MeshData primCube   = CreateUnitCubeMesh();
     const MeshData primPlane  = CreatePlaneMesh(24.0f, 24.0f, 8.0f);
     m_primitiveSphereMeshId   = m_renderer.RegisterMesh(primSphere);
@@ -375,6 +379,7 @@ bool EditorApp::Initialize(const EditorLaunchOptions& options) noexcept {
     m_frameConfig.postProcess.bloomEnabled = m_tierPolicy.enableBloom;
     m_frameConfig.enableIbl                = true;
     m_frameConfig.wireframe                = m_options.startWireframe && m_renderer.SupportsWireframe();
+    m_frameConfig.geometryPath             = m_options.initialGeometryPath;
     SyncFrameConfigWithProjectModules();
 
     m_dockLayoutInitialized  = false;
@@ -457,8 +462,14 @@ void EditorApp::ApplyViewPreset(ViewPreset preset) noexcept {
             m_frameConfig.debugMode = ForwardPlusDebugMode::ClusterHeatmap;
             break;
         case ViewPreset::CsmCascades:
-            m_frameConfig.debugMode             = ForwardPlusDebugMode::Pbr;
+            m_frameConfig.debugMode             = ForwardPlusDebugMode::CsmCascades;
             m_frameConfig.shadows.debugCascades = true;
+            break;
+        case ViewPreset::MeshletId:
+            m_frameConfig.debugMode = ForwardPlusDebugMode::MeshletId;
+            break;
+        case ViewPreset::LodLevel:
+            m_frameConfig.debugMode = ForwardPlusDebugMode::LodLevel;
             break;
     }
 }
@@ -1414,11 +1425,48 @@ void EditorApp::DrawViewportPanel(u32 activeFrameSlot) noexcept {
             }
             ImGui::SameLine();
 
-            const char* viewNames[] = {"PBR+IBL", "Lambert", "ClusterHeatmap", "CsmCascades"};
-            int         viewIdx     = static_cast<int>(m_viewPreset);
+            const char* viewNames[] = {
+                "PBR+IBL", "Lambert", "ClusterHeatmap", "CsmCascades", "Meshlet ID", "LOD Level"
+            };
+            int viewIdx = static_cast<int>(m_viewPreset);
             ImGui::SetNextItemWidth(130.0f);
-            if (ImGui::Combo("##ViewPreset", &viewIdx, viewNames, 4)) {
+            if (ImGui::Combo("##ViewPreset", &viewIdx, viewNames, 6)) {
                 ApplyViewPreset(static_cast<ViewPreset>(viewIdx));
+            }
+            ImGui::SameLine();
+
+            if (ImGui::Button("LOD/Meshlets")) {
+                ImGui::OpenPopup("LodMeshletsPopover");
+            }
+            if (ImGui::BeginPopup("LodMeshletsPopover")) {
+                const char* geoPathLabels[] = {"Auto", "Primary (Vertex)", "Mesh Shader (EXT)"};
+                int         geoPathIdx      = static_cast<int>(m_frameConfig.geometryPath);
+                ImGui::SetNextItemWidth(160.0f);
+                if (ImGui::Combo("Geometry Path", &geoPathIdx, geoPathLabels, 3)) {
+                    m_frameConfig.geometryPath = static_cast<GeometryPipelinePath>(std::clamp(geoPathIdx, 0, 2));
+                }
+                if (m_renderer.SupportsMeshShaderPath()) {
+                    ImGui::TextColored(ImVec4(0.45f, 0.92f, 0.55f, 1.0f),
+                                       "Mesh Shaders: Supported (%s)",
+                                       ToString(m_tierPolicy.tier));
+                } else {
+                    ImGui::TextColored(ImVec4(0.95f, 0.72f, 0.35f, 1.0f),
+                                       "Mesh Shaders: Unavailable / Fallback to Primary");
+                }
+                ImGui::Separator();
+
+                const char* lodLabels[] = {"Auto", "LOD 0", "LOD 1", "LOD 2", "LOD 3"};
+                int         lodChoice   = (m_frameConfig.forcedLod < 0)
+                                              ? 0
+                                              : std::clamp(m_frameConfig.forcedLod + 1, 1, 4);
+                ImGui::SetNextItemWidth(110.0f);
+                if (ImGui::Combo("LOD", &lodChoice, lodLabels, 5)) {
+                    m_frameConfig.forcedLod = (lodChoice == 0) ? -1 : (lodChoice - 1);
+                }
+                ImGui::Checkbox("Meshlet Cull", &m_frameConfig.enableMeshletCulling);
+                ImGui::SetNextItemWidth(140.0f);
+                ImGui::SliderFloat("LOD Error (px)", &m_frameConfig.lodMaxPixelError, 0.25f, 8.0f, "%.2f");
+                ImGui::EndPopup();
             }
             ImGui::SameLine();
 
@@ -2062,6 +2110,23 @@ void EditorApp::DrawGpuProfilerPanel() noexcept {
                     m_lastMetrics.activeLocalLights,
                     m_lastMetrics.executedGraphPasses,
                     m_lastMetrics.culledGraphPasses);
+        if (m_lastMetrics.meshShaderPathActive) {
+            ImGui::TextColored(ImVec4(0.45f, 0.92f, 0.55f, 1.0f),
+                               "Path: MeshShader (EXT) | TaskDispatches: %u",
+                               m_lastMetrics.submittedMeshTaskDispatches);
+        } else {
+            ImGui::Text("Path: Primary (Vertex) | Draws: %u",
+                        m_lastMetrics.submittedMeshletDraws);
+        }
+        ImGui::Text("Meshlets: %u/%u (culled %u) | Draws: %u | LODs: [%u/%u/%u/%u]",
+                    m_lastMetrics.visibleMeshlets,
+                    m_lastMetrics.totalMeshlets,
+                    m_lastMetrics.culledMeshlets,
+                    m_lastMetrics.submittedMeshletDraws,
+                    m_lastMetrics.lodEntityCounts[0],
+                    m_lastMetrics.lodEntityCounts[1],
+                    m_lastMetrics.lodEntityCounts[2],
+                    m_lastMetrics.lodEntityCounts[3]);
         ImGui::Checkbox("Animate Demo Lights", &m_animateLights);
         ImGui::Separator();
 

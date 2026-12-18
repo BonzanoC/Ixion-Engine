@@ -3,6 +3,7 @@
 #include "ixion/core/Types.h"
 
 #include <string_view>
+#include <type_traits>
 
 namespace ixion {
 
@@ -10,8 +11,27 @@ constexpr u32 kIxPakMagic         = 0x4B505849U; // "IXPK" little-endian
 constexpr u32 kIxMeshMagic        = 0x534D5849U; // "IXMS" little-endian
 constexpr u32 kIxTexMagic         = 0x58545849U; // "IXTX" little-endian
 constexpr u32 kIxPakFormatVersion = 1U;
+inline constexpr u32 kIxMeshFormatVersionV1 = 1U;
+inline constexpr u32 kIxMeshFormatVersionV2 = 2U;
 constexpr u32 kIxPakDataAlignment = 16U;
 constexpr u32 kMaxBakedTextureMips = 16U;
+
+enum class IxMeshFlags : u32 {
+    None               = 0U,
+    HasMeshletsAndLods = 1U << 0
+};
+
+constexpr IxMeshFlags operator|(IxMeshFlags a, IxMeshFlags b) noexcept {
+    return static_cast<IxMeshFlags>(static_cast<u32>(a) | static_cast<u32>(b));
+}
+
+constexpr IxMeshFlags operator&(IxMeshFlags a, IxMeshFlags b) noexcept {
+    return static_cast<IxMeshFlags>(static_cast<u32>(a) & static_cast<u32>(b));
+}
+
+constexpr bool HasFlag(IxMeshFlags mask, IxMeshFlags flag) noexcept {
+    return (static_cast<u32>(mask) & static_cast<u32>(flag)) != 0U;
+}
 
 enum class IxPakAssetType : u32 {
     Raw      = 0U,
@@ -94,6 +114,32 @@ struct IxMeshHeader {
 
 static_assert(sizeof(IxMeshHeader) == 64 && alignof(IxMeshHeader) == 4,
               "Unexpected IxMeshHeader cross-platform ABI layout");
+
+// Extended header located immediately at offset 64 after IxMeshHeader when header.version == 2.
+// Combined header size is 128 B (exact multiple of 16 B for zero-copy mmap alignment).
+struct IxMeshV2ExtHeader {
+    u32 lodCount                 = 0U; // 1 .. kMaxMeshLodLevels
+    u32 meshletCount             = 0U;
+    u32 meshletVertexCount       = 0U;
+    u32 meshletTriangleByteCount = 0U; // Always multiple of 4
+    u32 vertexDataOffset         = 0U; // Relative to .ixmesh blob start, multiple of 16
+    u32 indexDataOffset          = 0U; // Expanded u32 indices (LOD -> Meshlet -> Triangle), multiple of 16
+    u32 lodTableOffset           = 0U; // MeshLodLevel[lodCount], multiple of 16
+    u32 meshletTableOffset       = 0U; // MeshletDescriptor[meshletCount], multiple of 16
+    u32 meshletVertexOffset      = 0U; // u32[meshletVertexCount], multiple of 16
+    u32 meshletTriangleOffset    = 0U; // u8[meshletTriangleByteCount], multiple of 16
+    f32 boundingSphere[4]{0.0f, 0.0f, 0.0f, 0.0f}; // xyz = local center, w = radius
+    u32 reserved[2]{0U, 0U};
+};
+
+static_assert(std::is_standard_layout_v<IxMeshV2ExtHeader>,
+              "IxMeshV2ExtHeader must be standard-layout");
+static_assert(std::is_trivially_copyable_v<IxMeshV2ExtHeader>,
+              "IxMeshV2ExtHeader must be trivially copyable");
+static_assert(sizeof(IxMeshV2ExtHeader) == 64 && alignof(IxMeshV2ExtHeader) == 4,
+              "Unexpected IxMeshV2ExtHeader cross-platform ABI layout");
+static_assert(sizeof(IxMeshHeader) + sizeof(IxMeshV2ExtHeader) == 128,
+              "Combined IxMeshHeader + IxMeshV2ExtHeader must be 128 bytes (16-byte aligned)");
 
 struct IxTexHeader {
     u32 magic       = kIxTexMagic;

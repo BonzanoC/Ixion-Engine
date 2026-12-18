@@ -34,6 +34,20 @@ bool TransitionFallbackShadowToReadOnly(IRhiDevice& device, RhiTextureHandle tex
 
 } // namespace
 
+ObjectPushConstants PackObjectPushConstants(const Mat4& model,
+                                            const Mat4& normalMatrix,
+                                            u32 materialId,
+                                            u32 lodLevel,
+                                            u32 meshletId) noexcept {
+    ObjectPushConstants pc{};
+    pc.model              = model;
+    pc.normalMatrix       = normalMatrix;
+    pc.normalMatrix[3][0] = static_cast<f32>(materialId);
+    pc.normalMatrix[3][1] = static_cast<f32>(lodLevel);
+    pc.normalMatrix[3][2] = static_cast<f32>(meshletId);
+    return pc;
+}
+
 ForwardPlusPass::~ForwardPlusPass() {
     Shutdown();
 }
@@ -492,6 +506,267 @@ bool ForwardPlusPass::InitializeBindlessIbl(RhiDescriptorSetLayoutHandle bindles
     return true;
 }
 
+bool ForwardPlusPass::InitializeMeshShaders(const ClusteredLightSystem& clusterSystem,
+                                            RhiDescriptorSetLayoutHandle bindlessMaterialLayout,
+                                            RhiDescriptorSetLayoutHandle shadowSetLayout,
+                                            std::span<const u32> meshletTaskSpirv,
+                                            std::span<const u32> meshletMeshSpirv,
+                                            std::span<const u32> meshletDepthMeshSpirv) noexcept {
+    if (!m_initialized || !m_bindlessInitialized || m_device == nullptr ||
+        !clusterSystem.IsInitialized() || !bindlessMaterialLayout.IsValid() ||
+        !m_device->GetGpuCapabilities().supportsMeshShaders ||
+        meshletTaskSpirv.empty() || meshletMeshSpirv.empty() || meshletDepthMeshSpirv.empty()) {
+        return false;
+    }
+
+    auto destroyMeshShaders = [&]() noexcept {
+        if (m_device == nullptr) {
+            return;
+        }
+        auto destroyPipe = [&](RhiPipelineHandle& p) noexcept {
+            if (p.IsValid()) {
+                m_device->DestroyPipeline(p);
+                p = {};
+            }
+        };
+        destroyPipe(m_meshWireframePipeline);
+        destroyPipe(m_meshOpaqueDirectDoubleSidedPipeline);
+        destroyPipe(m_meshOpaqueDirectPipeline);
+        destroyPipe(m_meshOpaquePrepassDoubleSidedPipeline);
+        destroyPipe(m_meshOpaquePrepassPipeline);
+        destroyPipe(m_meshDepthPrepassDoubleSidedPipeline);
+        destroyPipe(m_meshDepthPrepassPipeline);
+
+        for (u32 f = 0U; f < kRgMaxFramesInFlight; ++f) {
+            if (m_meshSceneSets[f].IsValid()) {
+                m_device->DestroyDescriptorSet(m_meshSceneSets[f]);
+                m_meshSceneSets[f] = {};
+            }
+            m_frameMeshDispatchItems[f].clear();
+        }
+        if (m_meshSceneSetLayout.IsValid()) {
+            m_device->DestroyDescriptorSetLayout(m_meshSceneSetLayout);
+            m_meshSceneSetLayout = {};
+        }
+        if (m_meshletDepthMeshShader.IsValid()) {
+            m_device->DestroyShader(m_meshletDepthMeshShader);
+            m_meshletDepthMeshShader = {};
+        }
+        if (m_meshletMeshShader.IsValid()) {
+            m_device->DestroyShader(m_meshletMeshShader);
+            m_meshletMeshShader = {};
+        }
+        if (m_meshletTaskShader.IsValid()) {
+            m_device->DestroyShader(m_meshletTaskShader);
+            m_meshletTaskShader = {};
+        }
+        m_meshShadersInitialized = false;
+    };
+
+    if (m_meshShadersInitialized) {
+        destroyMeshShaders();
+    }
+
+    const RhiDescriptorSetLayoutHandle resolvedShadowLayout =
+        shadowSetLayout.IsValid() ? shadowSetLayout : m_ownedFallbackShadowLayout;
+    if (!resolvedShadowLayout.IsValid() || !m_iblSetLayout.IsValid() || !m_bindlessFragShader.IsValid()) {
+        return false;
+    }
+
+    m_meshletTaskShader = m_device->CreateShader(RhiShaderDesc{
+        RhiShaderStage::Task, meshletTaskSpirv, "main", "MeshletOpportunisticTS"
+    });
+    m_meshletMeshShader = m_device->CreateShader(RhiShaderDesc{
+        RhiShaderStage::Mesh, meshletMeshSpirv, "main", "MeshletOpportunisticMS"
+    });
+    m_meshletDepthMeshShader = m_device->CreateShader(RhiShaderDesc{
+        RhiShaderStage::Mesh, meshletDepthMeshSpirv, "main", "MeshletDepthMS"
+    });
+    if (!m_meshletTaskShader.IsValid() || !m_meshletMeshShader.IsValid() || !m_meshletDepthMeshShader.IsValid()) {
+        IX_LOG_WARN("ForwardPlusPass", "InitializeMeshShaders: failed to create Task/Mesh shader modules.");
+        destroyMeshShaders();
+        return false;
+    }
+
+    // Set 0 (bindings 0..4 identical to ForwardPlusPass + bindings 5..9 for Mesh Shader geometry/frame pool)
+    RhiDescriptorSetLayoutDesc meshSceneLayoutDesc{};
+    meshSceneLayoutDesc.bindingCount = 10U;
+    meshSceneLayoutDesc.debugName    = "ForwardPlusMeshSceneSetLayout";
+    meshSceneLayoutDesc.bindings[0]  = RhiDescriptorBinding{
+        0U, RhiDescriptorType::UniformBuffer, 1U,
+        RhiShaderStageFlags::Task | RhiShaderStageFlags::Mesh | RhiShaderStageFlags::Fragment
+    };
+    meshSceneLayoutDesc.bindings[1]  = RhiDescriptorBinding{1U, RhiDescriptorType::UniformBuffer, 1U, RhiShaderStageFlags::Fragment};
+    meshSceneLayoutDesc.bindings[2]  = RhiDescriptorBinding{2U, RhiDescriptorType::StorageBuffer, 1U, RhiShaderStageFlags::Fragment};
+    meshSceneLayoutDesc.bindings[3]  = RhiDescriptorBinding{3U, RhiDescriptorType::StorageBuffer, 1U, RhiShaderStageFlags::Fragment};
+    meshSceneLayoutDesc.bindings[4]  = RhiDescriptorBinding{4U, RhiDescriptorType::StorageBuffer, 1U, RhiShaderStageFlags::Fragment};
+    meshSceneLayoutDesc.bindings[5]  = RhiDescriptorBinding{
+        5U, RhiDescriptorType::StorageBuffer, 1U, RhiShaderStageFlags::Task | RhiShaderStageFlags::Mesh
+    };
+    meshSceneLayoutDesc.bindings[6]  = RhiDescriptorBinding{6U, RhiDescriptorType::StorageBuffer, 1U, RhiShaderStageFlags::Mesh};
+    meshSceneLayoutDesc.bindings[7]  = RhiDescriptorBinding{
+        7U, RhiDescriptorType::StorageBuffer, 1U, RhiShaderStageFlags::Task | RhiShaderStageFlags::Mesh
+    };
+    meshSceneLayoutDesc.bindings[8]  = RhiDescriptorBinding{8U, RhiDescriptorType::StorageBuffer, 1U, RhiShaderStageFlags::Mesh};
+    meshSceneLayoutDesc.bindings[9]  = RhiDescriptorBinding{9U, RhiDescriptorType::StorageBuffer, 1U, RhiShaderStageFlags::Mesh};
+
+    m_meshSceneSetLayout = m_device->CreateDescriptorSetLayout(meshSceneLayoutDesc);
+    if (!m_meshSceneSetLayout.IsValid()) {
+        IX_LOG_WARN("ForwardPlusPass", "InitializeMeshShaders: failed to create Set 0 mesh descriptor layout.");
+        destroyMeshShaders();
+        return false;
+    }
+
+    for (u32 f = 0U; f < kRgMaxFramesInFlight; ++f) {
+        m_meshSceneSets[f] = m_device->CreateDescriptorSet(m_meshSceneSetLayout);
+        m_frameMeshDispatchItems[f].reserve(256U);
+        if (!m_meshSceneSets[f].IsValid()) {
+            destroyMeshShaders();
+            return false;
+        }
+
+        auto writeBuf = [&](u32 binding, RhiDescriptorType type, RhiBufferHandle buf) noexcept {
+            RhiDescriptorWrite w{};
+            w.set     = m_meshSceneSets[f];
+            w.binding = binding;
+            w.type    = type;
+            w.buffer  = buf;
+            return m_device->UpdateDescriptorSet(w);
+        };
+
+        if (!writeBuf(0U, RhiDescriptorType::UniformBuffer, m_sceneUbo[f]) ||
+            !writeBuf(1U, RhiDescriptorType::UniformBuffer, clusterSystem.GetParamsBuffer(f)) ||
+            !writeBuf(2U, RhiDescriptorType::StorageBuffer, clusterSystem.GetLightsBuffer(f)) ||
+            !writeBuf(3U, RhiDescriptorType::StorageBuffer, clusterSystem.GetLightGridBuffer(f)) ||
+            !writeBuf(4U, RhiDescriptorType::StorageBuffer, clusterSystem.GetLightIndicesBuffer(f))) {
+            destroyMeshShaders();
+            return false;
+        }
+    }
+
+    const RhiPushConstantRange meshPushRange{
+        RhiShaderStageFlags::Task | RhiShaderStageFlags::Mesh,
+        0U,
+        static_cast<u32>(sizeof(MeshShaderPushConstants))
+    };
+    const std::array<RhiDescriptorSetLayoutHandle, 4> meshOpaqueLayouts{
+        m_meshSceneSetLayout, bindlessMaterialLayout, m_iblSetLayout, resolvedShadowLayout
+    };
+
+    // 1. ZPrepass mesh pipelines (depth-only: task + meshlet_depth.mesh)
+    RhiMeshPipelineDesc depthDesc{};
+    depthDesc.taskShader           = m_meshletTaskShader;
+    depthDesc.meshShader           = m_meshletDepthMeshShader;
+    depthDesc.descriptorSetLayouts = std::span<const RhiDescriptorSetLayoutHandle>(&m_meshSceneSetLayout, 1U);
+    depthDesc.pushConstantRanges   = std::span<const RhiPushConstantRange>(&meshPushRange, 1U);
+    depthDesc.cullMode             = RhiCullMode::Back;
+    depthDesc.frontFace            = RhiFrontFace::CounterClockwise;
+    depthDesc.polygonMode          = RhiPolygonMode::Fill;
+    depthDesc.blendMode            = RhiBlendMode::None;
+    depthDesc.colorFormat          = RhiFormat::Unknown;
+    depthDesc.depthFormat          = m_depthFormat;
+    depthDesc.depthTestEnable      = true;
+    depthDesc.depthWriteEnable     = true;
+    depthDesc.depthCompareOp       = RhiCompareOp::Less;
+    depthDesc.debugName            = "MeshZPrepassPipeline";
+    m_meshDepthPrepassPipeline     = m_device->CreateMeshPipeline(depthDesc);
+
+    depthDesc.cullMode                    = RhiCullMode::None;
+    depthDesc.debugName                   = "MeshZPrepassDoubleSidedPipeline";
+    m_meshDepthPrepassDoubleSidedPipeline = m_device->CreateMeshPipeline(depthDesc);
+
+    // 2. Opaque Prepass mesh pipelines (IMR: depthWrite = false, Equal)
+    RhiMeshPipelineDesc opaqueDesc{};
+    opaqueDesc.taskShader           = m_meshletTaskShader;
+    opaqueDesc.meshShader           = m_meshletMeshShader;
+    opaqueDesc.fragmentShader       = m_bindlessFragShader;
+    opaqueDesc.descriptorSetLayouts = meshOpaqueLayouts;
+    opaqueDesc.pushConstantRanges   = std::span<const RhiPushConstantRange>(&meshPushRange, 1U);
+    opaqueDesc.cullMode             = RhiCullMode::Back;
+    opaqueDesc.frontFace            = RhiFrontFace::CounterClockwise;
+    opaqueDesc.polygonMode          = RhiPolygonMode::Fill;
+    opaqueDesc.blendMode            = RhiBlendMode::None;
+    opaqueDesc.colorFormat          = m_colorFormat;
+    opaqueDesc.depthFormat          = m_depthFormat;
+    opaqueDesc.depthTestEnable      = true;
+    opaqueDesc.depthWriteEnable     = false;
+    opaqueDesc.depthCompareOp       = RhiCompareOp::Equal;
+    opaqueDesc.debugName            = "MeshOpaquePrepassPipeline";
+    m_meshOpaquePrepassPipeline     = m_device->CreateMeshPipeline(opaqueDesc);
+
+    opaqueDesc.cullMode                    = RhiCullMode::None;
+    opaqueDesc.debugName                   = "MeshOpaquePrepassDoubleSidedPipeline";
+    m_meshOpaquePrepassDoubleSidedPipeline = m_device->CreateMeshPipeline(opaqueDesc);
+
+    // 3. Opaque Direct mesh pipelines (TBDR: depthWrite = true, Less)
+    opaqueDesc.cullMode         = RhiCullMode::Back;
+    opaqueDesc.depthWriteEnable = true;
+    opaqueDesc.depthCompareOp   = RhiCompareOp::Less;
+    opaqueDesc.debugName        = "MeshOpaqueDirectPipeline";
+    m_meshOpaqueDirectPipeline  = m_device->CreateMeshPipeline(opaqueDesc);
+
+    opaqueDesc.cullMode                   = RhiCullMode::None;
+    opaqueDesc.debugName                  = "MeshOpaqueDirectDoubleSidedPipeline";
+    m_meshOpaqueDirectDoubleSidedPipeline = m_device->CreateMeshPipeline(opaqueDesc);
+
+    if (!m_meshDepthPrepassPipeline.IsValid() || !m_meshDepthPrepassDoubleSidedPipeline.IsValid() ||
+        !m_meshOpaquePrepassPipeline.IsValid() || !m_meshOpaquePrepassDoubleSidedPipeline.IsValid() ||
+        !m_meshOpaqueDirectPipeline.IsValid() || !m_meshOpaqueDirectDoubleSidedPipeline.IsValid()) {
+        IX_LOG_WARN("ForwardPlusPass", "InitializeMeshShaders: failed to create opportunistic mesh pipelines.");
+        destroyMeshShaders();
+        return false;
+    }
+
+    // 4. Optional Wireframe mesh pipeline
+    if (m_device->GetGpuCapabilities().supportsWireframe) {
+        opaqueDesc.cullMode         = RhiCullMode::None;
+        opaqueDesc.polygonMode      = RhiPolygonMode::Line;
+        opaqueDesc.depthTestEnable  = true;
+        opaqueDesc.depthWriteEnable = true;
+        opaqueDesc.depthCompareOp   = RhiCompareOp::Less;
+        opaqueDesc.debugName        = "MeshWireframePipeline";
+        m_meshWireframePipeline     = m_device->CreateMeshPipeline(opaqueDesc);
+        if (!m_meshWireframePipeline.IsValid()) {
+            IX_LOG_WARN("ForwardPlusPass", "InitializeMeshShaders: failed to create MeshWireframePipeline.");
+            destroyMeshShaders();
+            return false;
+        }
+    }
+
+    m_meshShadersInitialized = true;
+    return true;
+}
+
+bool ForwardPlusPass::UpdateMeshShaderGeometryBindings(u32 frameIndex,
+                                                       RhiBufferHandle frameObjectsBuffer,
+                                                       RhiBufferHandle globalVertexBuffer,
+                                                       RhiBufferHandle globalMeshletBuffer,
+                                                       RhiBufferHandle globalMeshletVertexBuffer,
+                                                       RhiBufferHandle globalMeshletTriangleBuffer) noexcept {
+    if (!m_meshShadersInitialized || m_device == nullptr ||
+        !frameObjectsBuffer.IsValid() || !globalVertexBuffer.IsValid() ||
+        !globalMeshletBuffer.IsValid() || !globalMeshletVertexBuffer.IsValid() ||
+        !globalMeshletTriangleBuffer.IsValid()) {
+        return false;
+    }
+
+    const u32 slot = frameIndex % kRgMaxFramesInFlight;
+    auto writeStorage = [&](u32 binding, RhiBufferHandle buf) noexcept {
+        RhiDescriptorWrite w{};
+        w.set     = m_meshSceneSets[slot];
+        w.binding = binding;
+        w.type    = RhiDescriptorType::StorageBuffer;
+        w.buffer  = buf;
+        return m_device->UpdateDescriptorSet(w);
+    };
+
+    return writeStorage(5U, frameObjectsBuffer) &&
+           writeStorage(6U, globalVertexBuffer) &&
+           writeStorage(7U, globalMeshletBuffer) &&
+           writeStorage(8U, globalMeshletVertexBuffer) &&
+           writeStorage(9U, globalMeshletTriangleBuffer);
+}
+
 bool ForwardPlusPass::BindIblResources(const IblResources& ibl, f32 intensity, bool enabled) noexcept {
     if (!m_bindlessInitialized || m_device == nullptr || !ibl.IsValid()) {
         return false;
@@ -551,6 +826,10 @@ bool ForwardPlusPass::BindIblResources(const IblResources& ibl, f32 intensity, b
 void ForwardPlusPass::Shutdown() noexcept {
     if (m_device != nullptr) {
         for (u32 f = 0U; f < kRgMaxFramesInFlight; ++f) {
+            if (m_meshSceneSets[f].IsValid()) {
+                m_device->DestroyDescriptorSet(m_meshSceneSets[f]);
+                m_meshSceneSets[f] = {};
+            }
             if (m_sceneSets[f].IsValid()) {
                 m_device->DestroyDescriptorSet(m_sceneSets[f]);
                 m_sceneSets[f] = {};
@@ -561,6 +840,7 @@ void ForwardPlusPass::Shutdown() noexcept {
             }
             m_frameDrawItems[f].clear();
             m_frameBindlessDrawItems[f].clear();
+            m_frameMeshDispatchItems[f].clear();
         }
 
         auto destroyPipe = [&](RhiPipelineHandle& p) noexcept {
@@ -569,6 +849,13 @@ void ForwardPlusPass::Shutdown() noexcept {
                 p = {};
             }
         };
+        destroyPipe(m_meshWireframePipeline);
+        destroyPipe(m_meshOpaqueDirectDoubleSidedPipeline);
+        destroyPipe(m_meshOpaqueDirectPipeline);
+        destroyPipe(m_meshOpaquePrepassDoubleSidedPipeline);
+        destroyPipe(m_meshOpaquePrepassPipeline);
+        destroyPipe(m_meshDepthPrepassDoubleSidedPipeline);
+        destroyPipe(m_meshDepthPrepassPipeline);
         destroyPipe(m_bindlessWireframePipeline);
         destroyPipe(m_bindlessDirectDoubleSidedPipeline);
         destroyPipe(m_bindlessDirectPipeline);
@@ -618,9 +905,25 @@ void ForwardPlusPass::Shutdown() noexcept {
             m_device->DestroyDescriptorSetLayout(m_materialSetLayout);
             m_materialSetLayout = {};
         }
+        if (m_meshSceneSetLayout.IsValid()) {
+            m_device->DestroyDescriptorSetLayout(m_meshSceneSetLayout);
+            m_meshSceneSetLayout = {};
+        }
         if (m_sceneSetLayout.IsValid()) {
             m_device->DestroyDescriptorSetLayout(m_sceneSetLayout);
             m_sceneSetLayout = {};
+        }
+        if (m_meshletDepthMeshShader.IsValid()) {
+            m_device->DestroyShader(m_meshletDepthMeshShader);
+            m_meshletDepthMeshShader = {};
+        }
+        if (m_meshletMeshShader.IsValid()) {
+            m_device->DestroyShader(m_meshletMeshShader);
+            m_meshletMeshShader = {};
+        }
+        if (m_meshletTaskShader.IsValid()) {
+            m_device->DestroyShader(m_meshletTaskShader);
+            m_meshletTaskShader = {};
         }
         if (m_bindlessFragShader.IsValid()) {
             m_device->DestroyShader(m_bindlessFragShader);
@@ -644,10 +947,11 @@ void ForwardPlusPass::Shutdown() noexcept {
         }
     }
 
-    m_device              = nullptr;
-    m_initialized         = false;
-    m_bindlessInitialized = false;
-    m_iblBound            = false;
+    m_device                 = nullptr;
+    m_initialized            = false;
+    m_bindlessInitialized    = false;
+    m_meshShadersInitialized = false;
+    m_iblBound               = false;
 }
 
 bool ForwardPlusPass::AddToRenderGraph(RenderGraph& graph,
@@ -870,7 +1174,7 @@ bool ForwardPlusPass::AddBindlessToRenderGraph(RenderGraph& graph,
                                       &item.pushConstants);
                     cmd.BindVertexBuffer(0U, item.vertexBuffer, 0U);
                     cmd.BindIndexBuffer(item.indexBuffer, 0U, item.useU16Indices);
-                    cmd.DrawIndexed(item.indexCount, 1U, 0U, 0, 0U);
+                    cmd.DrawIndexed(item.indexCount, 1U, item.firstIndex, 0, 0U);
                 }
             });
         if (!addedZPrepass) {
@@ -955,7 +1259,197 @@ bool ForwardPlusPass::AddBindlessToRenderGraph(RenderGraph& graph,
                                   &pc);
                 cmd.BindVertexBuffer(0U, item.vertexBuffer, 0U);
                 cmd.BindIndexBuffer(item.indexBuffer, 0U, item.useU16Indices);
-                cmd.DrawIndexed(item.indexCount, 1U, 0U, 0, 0U);
+                cmd.DrawIndexed(item.indexCount, 1U, item.firstIndex, 0, 0U);
+            }
+        });
+
+    return addedOpaque;
+}
+
+bool ForwardPlusPass::AddMeshShaderToRenderGraph(RenderGraph& graph,
+                                                 u32 frameIndex,
+                                                 const SceneUniformData& sceneUbo,
+                                                 const ClusteredPassHandles& clusterHandles,
+                                                 const BindlessMaterialRegistry& materials,
+                                                 const ForwardPlusMeshShaderGeometryHandles& geometryHandles,
+                                                 RgTextureHandle hdrColorTarget,
+                                                 RgTextureHandle depthTarget,
+                                                 std::span<const ForwardPlusMeshShaderDispatchItem> dispatchItems,
+                                                 bool enableDepthPrepass,
+                                                 RhiClearColor clearColor,
+                                                 const ShadowMapPass* shadowPass,
+                                                 RgTextureHandle shadowMapHandle,
+                                                 bool wireframe) noexcept {
+    if (!m_initialized || !m_bindlessInitialized || !m_meshShadersInitialized || !m_iblBound ||
+        m_device == nullptr || !materials.IsInitialized() ||
+        !hdrColorTarget.IsValid() || !depthTarget.IsValid() ||
+        !clusterHandles.lights.IsValid() || !clusterHandles.lightGrid.IsValid() ||
+        !clusterHandles.lightIndices.IsValid()) {
+        return false;
+    }
+
+    const u32 slot = frameIndex % kRgMaxFramesInFlight;
+    if (!m_device->UploadBufferData(m_sceneUbo[slot], &sceneUbo, sizeof(SceneUniformData), 0U)) {
+        IX_LOG_ERROR("ForwardPlusPass", "Failed to upload SceneUniformData (mesh shader path).");
+        return false;
+    }
+
+    std::vector<ForwardPlusMeshShaderDispatchItem>& cachedItems = m_frameMeshDispatchItems[slot];
+    cachedItems.assign(dispatchItems.begin(), dispatchItems.end());
+
+    const ForwardPlusMeshShaderDispatchItem* itemsPtr   = cachedItems.empty() ? nullptr : cachedItems.data();
+    const usize                              itemsCount = cachedItems.size();
+    const RhiDescriptorSetHandle             sceneSet   = m_meshSceneSets[slot];
+    const RhiDescriptorSetHandle             matSet     = materials.GetDescriptorSet();
+    const RhiDescriptorSetHandle             iblSet     = m_iblDescriptorSet;
+    const bool                               useExternalShadow = (shadowPass != nullptr) &&
+                                                                 shadowPass->IsInitialized() &&
+                                                                 shadowMapHandle.IsValid();
+    const RhiDescriptorSetHandle             shadowSet  = useExternalShadow
+                                                              ? shadowPass->GetDescriptorSet(slot)
+                                                              : m_fallbackShadowSet;
+    const bool                               useWireframe = wireframe && SupportsMeshWireframe();
+    const bool                               usePrepass   = enableDepthPrepass && !useWireframe;
+
+    auto declareGeometryReads = [&](RgPassBuilder& b) {
+        if (geometryHandles.IsValid()) {
+            b.ReadBuffer(geometryHandles.frameObjects, RgBufferUsage::StorageReadMeshPipeline);
+            b.ReadBuffer(geometryHandles.globalVertices, RgBufferUsage::StorageReadMeshPipeline);
+            b.ReadBuffer(geometryHandles.globalMeshlets, RgBufferUsage::StorageReadMeshPipeline);
+            b.ReadBuffer(geometryHandles.globalMeshletVertices, RgBufferUsage::StorageReadMeshPipeline);
+            b.ReadBuffer(geometryHandles.globalMeshletTriangles, RgBufferUsage::StorageReadMeshPipeline);
+        }
+    };
+
+    if (usePrepass) {
+        struct MeshZPrepassData {
+            RhiPipelineHandle                        pipeBack;
+            RhiPipelineHandle                        pipeDoubleSided;
+            RhiDescriptorSetHandle                   sceneSet;
+            const ForwardPlusMeshShaderDispatchItem* items;
+            usize                                    itemCount;
+        };
+
+        const bool addedZPrepass = graph.AddPass<MeshZPrepassData>(
+            "ZPrepass",
+            RgPassType::Graphics,
+            [&](RgPassBuilder& b, MeshZPrepassData& d) {
+                d.pipeBack        = m_meshDepthPrepassPipeline;
+                d.pipeDoubleSided = m_meshDepthPrepassDoubleSidedPipeline;
+                d.sceneSet        = sceneSet;
+                d.items           = itemsPtr;
+                d.itemCount       = itemsCount;
+                declareGeometryReads(b);
+                b.WriteTexture(depthTarget, RgTextureUsage::DepthAttachment, {}, RhiLoadOp::Clear, {}, 1.0f);
+            },
+            [](const MeshZPrepassData& d, const RgPassContext& ctx) {
+                IRhiCommandList& cmd = ctx.GetCommandList();
+                RhiPipelineHandle boundPipe{};
+                bool setBound = false;
+                for (usize i = 0U; i < d.itemCount; ++i) {
+                    const ForwardPlusMeshShaderDispatchItem& item = d.items[i];
+                    if (item.meshletCount == 0U) {
+                        continue;
+                    }
+                    const RhiPipelineHandle targetPipe = item.doubleSided ? d.pipeDoubleSided : d.pipeBack;
+                    if (!(boundPipe == targetPipe)) {
+                        cmd.BindPipeline(targetPipe);
+                        boundPipe = targetPipe;
+                        if (!setBound) {
+                            cmd.BindDescriptorSet(0U, targetPipe, d.sceneSet);
+                            setBound = true;
+                        }
+                    }
+                    const MeshShaderPushConstants push{item.drawObjectIndex, 0U, 0U, 0U};
+                    cmd.PushConstants(targetPipe,
+                                      RhiShaderStageFlags::Task | RhiShaderStageFlags::Mesh,
+                                      0U,
+                                      static_cast<u32>(sizeof(MeshShaderPushConstants)),
+                                      &push);
+                    const u32 taskGroups = (item.meshletCount + 31U) / 32U;
+                    cmd.DrawMeshTasks(taskGroups, 1U, 1U);
+                }
+            });
+        if (!addedZPrepass) {
+            return false;
+        }
+    }
+
+    struct MeshOpaqueData {
+        RhiPipelineHandle                        pipeBack;
+        RhiPipelineHandle                        pipeDoubleSided;
+        RhiDescriptorSetHandle                   sceneSet;
+        RhiDescriptorSetHandle                   materialSet;
+        RhiDescriptorSetHandle                   iblSet;
+        RhiDescriptorSetHandle                   shadowSet;
+        const ForwardPlusMeshShaderDispatchItem* items;
+        usize                                    itemCount;
+    };
+
+    const bool addedOpaque = graph.AddPass<MeshOpaqueData>(
+        "ForwardPlusOpaque",
+        RgPassType::Graphics,
+        [&](RgPassBuilder& b, MeshOpaqueData& d) {
+            if (useWireframe) {
+                d.pipeBack        = m_meshWireframePipeline;
+                d.pipeDoubleSided = m_meshWireframePipeline;
+            } else {
+                d.pipeBack        = usePrepass ? m_meshOpaquePrepassPipeline : m_meshOpaqueDirectPipeline;
+                d.pipeDoubleSided = usePrepass ? m_meshOpaquePrepassDoubleSidedPipeline : m_meshOpaqueDirectDoubleSidedPipeline;
+            }
+            d.sceneSet    = sceneSet;
+            d.materialSet = matSet;
+            d.iblSet      = iblSet;
+            d.shadowSet   = shadowSet;
+            d.items       = itemsPtr;
+            d.itemCount   = itemsCount;
+
+            if (usePrepass) {
+                b.ReadTexture(depthTarget, RgTextureUsage::DepthReadOnly);
+            } else {
+                b.WriteTexture(depthTarget, RgTextureUsage::DepthAttachment, {}, RhiLoadOp::Clear, {}, 1.0f);
+            }
+            if (useExternalShadow) {
+                b.ReadTexture(shadowMapHandle,
+                              RgTextureUsage::SampledFragment,
+                              RhiTextureSubresourceRange{0U, 1U, 0U, kAllSubresources});
+            }
+            b.ReadBuffer(clusterHandles.lights, RgBufferUsage::StorageReadFragment);
+            b.ReadBuffer(clusterHandles.lightGrid, RgBufferUsage::StorageReadFragment);
+            b.ReadBuffer(clusterHandles.lightIndices, RgBufferUsage::StorageReadFragment);
+            declareGeometryReads(b);
+            b.WriteTexture(hdrColorTarget, RgTextureUsage::ColorAttachment, {}, RhiLoadOp::Clear, clearColor);
+        },
+        [](const MeshOpaqueData& d, const RgPassContext& ctx) {
+            IRhiCommandList& cmd = ctx.GetCommandList();
+            RhiPipelineHandle boundPipe{};
+            bool setsBound = false;
+
+            for (usize i = 0U; i < d.itemCount; ++i) {
+                const ForwardPlusMeshShaderDispatchItem& item = d.items[i];
+                if (item.meshletCount == 0U) {
+                    continue;
+                }
+                const RhiPipelineHandle targetPipe = item.doubleSided ? d.pipeDoubleSided : d.pipeBack;
+                if (!(boundPipe == targetPipe)) {
+                    cmd.BindPipeline(targetPipe);
+                    boundPipe = targetPipe;
+                    if (!setsBound) {
+                        cmd.BindDescriptorSet(0U, targetPipe, d.sceneSet);
+                        cmd.BindDescriptorSet(1U, targetPipe, d.materialSet);
+                        cmd.BindDescriptorSet(2U, targetPipe, d.iblSet);
+                        cmd.BindDescriptorSet(3U, targetPipe, d.shadowSet);
+                        setsBound = true;
+                    }
+                }
+                const MeshShaderPushConstants push{item.drawObjectIndex, 0U, 0U, 0U};
+                cmd.PushConstants(targetPipe,
+                                  RhiShaderStageFlags::Task | RhiShaderStageFlags::Mesh,
+                                  0U,
+                                  static_cast<u32>(sizeof(MeshShaderPushConstants)),
+                                  &push);
+                const u32 taskGroups = (item.meshletCount + 31U) / 32U;
+                cmd.DrawMeshTasks(taskGroups, 1U, 1U);
             }
         });
 

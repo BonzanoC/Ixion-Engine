@@ -24,11 +24,19 @@ target_link_libraries(IxionRender
         IxionBuildOptions
 )
 
-if (IXION_ENABLE_VULKAN AND NOT IXION_HEADLESS_ONLY)
+if (IXION_USE_VULKAN)
     find_program(IXION_RENDER_GLSLC_EXECUTABLE glslc HINTS "$ENV{VULKAN_SDK}/Bin")
     if (NOT IXION_RENDER_GLSLC_EXECUTABLE)
-        message(FATAL_ERROR "glslc not found for IxionRenderShaders. Ensure LunarG Vulkan SDK is installed and VULKAN_SDK is set.")
+        if (NOT IXION_HEADLESS_ONLY)
+            message(FATAL_ERROR "glslc not found for IxionRenderShaders. Ensure LunarG Vulkan SDK is installed and VULKAN_SDK is set.")
+        else()
+            message(STATUS "glslc not found in headless Vulkan build; skipping IxionRenderShaders (.spv provided at runtime via --shaders=).")
+            set(IXION_RENDER_SHADER_OUT_DIR "" CACHE INTERNAL "Compiled Ixion::Render SPIR-V shader output directory")
+        endif()
     endif()
+endif()
+
+if (IXION_USE_VULKAN AND IXION_RENDER_GLSLC_EXECUTABLE)
 
     set(IXION_RENDER_SHADER_OUT_DIR "${CMAKE_CURRENT_BINARY_DIR}/Shaders"
         CACHE INTERNAL "Compiled Ixion::Render SPIR-V shader output directory")
@@ -50,6 +58,9 @@ if (IXION_ENABLE_VULKAN AND NOT IXION_HEADLESS_ONLY)
     set(IXION_BLOOM_UP_SPV        "${IXION_RENDER_SHADER_OUT_DIR}/bloom_upsample.comp.spv")
     set(IXION_TONEMAP_VERT_SPV    "${IXION_RENDER_SHADER_OUT_DIR}/tonemap_composite.vert.spv")
     set(IXION_TONEMAP_FRAG_SPV    "${IXION_RENDER_SHADER_OUT_DIR}/tonemap_composite.frag.spv")
+    set(IXION_MESHLET_TASK_SPV    "${IXION_RENDER_SHADER_OUT_DIR}/meshlet_opportunistic.task.spv")
+    set(IXION_MESHLET_MESH_SPV    "${IXION_RENDER_SHADER_OUT_DIR}/meshlet_opportunistic.mesh.spv")
+    set(IXION_MESHLET_DEPTH_SPV   "${IXION_RENDER_SHADER_OUT_DIR}/meshlet_depth.mesh.spv")
 
     add_custom_command(
         OUTPUT "${IXION_CLUSTER_BUILD_SPV}"
@@ -163,6 +174,27 @@ if (IXION_ENABLE_VULKAN AND NOT IXION_HEADLESS_ONLY)
         COMMENT "Compiling tonemap_composite.frag to SPIR-V 1.6 (vulkan1.3)"
     )
 
+    add_custom_command(
+        OUTPUT "${IXION_MESHLET_TASK_SPV}"
+        COMMAND "${IXION_RENDER_GLSLC_EXECUTABLE}" --target-env=vulkan1.3 -fshader-stage=task "${CMAKE_CURRENT_SOURCE_DIR}/Shaders/meshlet_opportunistic.task" -o "${IXION_MESHLET_TASK_SPV}"
+        DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/Shaders/meshlet_opportunistic.task"
+        COMMENT "Compiling meshlet_opportunistic.task to SPIR-V 1.6 (vulkan1.3)"
+    )
+
+    add_custom_command(
+        OUTPUT "${IXION_MESHLET_MESH_SPV}"
+        COMMAND "${IXION_RENDER_GLSLC_EXECUTABLE}" --target-env=vulkan1.3 -fshader-stage=mesh "${CMAKE_CURRENT_SOURCE_DIR}/Shaders/meshlet_opportunistic.mesh" -o "${IXION_MESHLET_MESH_SPV}"
+        DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/Shaders/meshlet_opportunistic.mesh"
+        COMMENT "Compiling meshlet_opportunistic.mesh to SPIR-V 1.6 (vulkan1.3)"
+    )
+
+    add_custom_command(
+        OUTPUT "${IXION_MESHLET_DEPTH_SPV}"
+        COMMAND "${IXION_RENDER_GLSLC_EXECUTABLE}" --target-env=vulkan1.3 -fshader-stage=mesh "${CMAKE_CURRENT_SOURCE_DIR}/Shaders/meshlet_depth.mesh" -o "${IXION_MESHLET_DEPTH_SPV}"
+        DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/Shaders/meshlet_depth.mesh"
+        COMMENT "Compiling meshlet_depth.mesh to SPIR-V 1.6 (vulkan1.3)"
+    )
+
     add_custom_target(IxionRenderShaders
         DEPENDS
             "${IXION_CLUSTER_BUILD_SPV}"
@@ -181,6 +213,9 @@ if (IXION_ENABLE_VULKAN AND NOT IXION_HEADLESS_ONLY)
             "${IXION_BLOOM_UP_SPV}"
             "${IXION_TONEMAP_VERT_SPV}"
             "${IXION_TONEMAP_FRAG_SPV}"
+            "${IXION_MESHLET_TASK_SPV}"
+            "${IXION_MESHLET_MESH_SPV}"
+            "${IXION_MESHLET_DEPTH_SPV}"
     )
 
     add_dependencies(IxionRender IxionRenderShaders)

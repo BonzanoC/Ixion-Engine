@@ -33,9 +33,10 @@ struct EditorLaunchOptions {
     std::string        projectPath{};
     std::string        scenePath{};
     std::string        hdrPath{};
-    TierConfigOverride tierOverride{};
-    bool               startWireframe = false;
-    u64                maxFrames      = 0ULL; // 0 == interactive until closed
+    TierConfigOverride   tierOverride{};
+    bool                 startWireframe      = false;
+    GeometryPipelinePath initialGeometryPath = GeometryPipelinePath::Auto;
+    u64                  maxFrames           = 0ULL; // 0 == interactive until closed
 };
 
 class EditorApp {
@@ -69,7 +70,9 @@ private:
         PbrIbl = 0U,
         DebugLambert,
         ClusterHeatmap,
-        CsmCascades
+        CsmCascades,
+        MeshletId,
+        LodLevel
     };
 
     enum class ViewportMode : u8 {

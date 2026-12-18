@@ -35,6 +35,7 @@ public:
                              u32 firstIndex = 0,
                              i32 vertexOffset = 0,
                              u32 firstInstance = 0) noexcept = 0;
+    virtual void DrawMeshTasks(u32 groupCountX, u32 groupCountY = 1, u32 groupCountZ = 1) noexcept = 0;
 
     virtual void SetDepthBias(f32 constantFactor, f32 clamp, f32 slopeFactor) noexcept = 0;
 

@@ -70,6 +70,7 @@ constexpr bool IsBufferReadUsage(RgBufferUsage usage) noexcept {
     case RgBufferUsage::StorageReadVertex:
     case RgBufferUsage::StorageReadFragment:
     case RgBufferUsage::StorageReadGraphics:
+    case RgBufferUsage::StorageReadMeshPipeline:
     case RgBufferUsage::StorageReadCompute:
     case RgBufferUsage::Vertex:
     case RgBufferUsage::Index:
@@ -121,6 +122,7 @@ constexpr bool IsBufferUsageValidForPass(RgBufferUsage usage, RgPassType passTyp
     case RgBufferUsage::StorageReadVertex:
     case RgBufferUsage::StorageReadFragment:
     case RgBufferUsage::StorageReadGraphics:
+    case RgBufferUsage::StorageReadMeshPipeline:
     case RgBufferUsage::Vertex:
     case RgBufferUsage::Index:
     case RgBufferUsage::Indirect:
@@ -171,6 +173,7 @@ constexpr RhiBufferUsage RequiredRhiBufferUsage(RgBufferUsage usage) noexcept {
     case RgBufferUsage::StorageReadVertex:
     case RgBufferUsage::StorageReadFragment:
     case RgBufferUsage::StorageReadGraphics:
+    case RgBufferUsage::StorageReadMeshPipeline:
     case RgBufferUsage::StorageReadCompute:
     case RgBufferUsage::StorageWriteCompute:
     case RgBufferUsage::StorageReadWriteCompute:
@@ -250,7 +253,7 @@ constexpr TextureStateSpec MapTextureUsage(RgTextureUsage usage, RhiFormat forma
     return {};
 }
 
-constexpr BufferStateSpec MapBufferUsage(RgBufferUsage usage) noexcept {
+constexpr BufferStateSpec MapBufferUsage(RgBufferUsage usage, bool supportsMeshShaders) noexcept {
     switch (usage) {
     case RgBufferUsage::UniformVertex:
         return {RhiPipelineStageFlags::VertexShader, RhiAccessFlags::UniformRead, false};
@@ -266,6 +269,14 @@ constexpr BufferStateSpec MapBufferUsage(RgBufferUsage usage) noexcept {
         return {RhiPipelineStageFlags::FragmentShader, RhiAccessFlags::ShaderRead, false};
     case RgBufferUsage::StorageReadGraphics:
         return {RhiPipelineStageFlags::VertexShader | RhiPipelineStageFlags::FragmentShader, RhiAccessFlags::ShaderRead, false};
+    case RgBufferUsage::StorageReadMeshPipeline:
+        return {
+            supportsMeshShaders
+                ? (RhiPipelineStageFlags::TaskShader | RhiPipelineStageFlags::MeshShader)
+                : RhiPipelineStageFlags::VertexShader,
+            RhiAccessFlags::ShaderRead,
+            false
+        };
     case RgBufferUsage::StorageReadCompute:
         return {RhiPipelineStageFlags::ComputeShader, RhiAccessFlags::ShaderRead, false};
     case RgBufferUsage::StorageWriteCompute:
@@ -1459,7 +1470,7 @@ bool RenderGraph::Compile() noexcept {
             }
 
             PhysicalBufferState& st = getOrInitPhysBuffer(res);
-            const BufferStateSpec target = MapBufferUsage(acc.usage);
+            const BufferStateSpec target = MapBufferUsage(acc.usage, m_device.GetGpuCapabilities().supportsMeshShaders);
 
             const bool needsRawOrWaw = st.hasPendingWrite;
             const bool needsWar      = target.writes && st.hasReads;

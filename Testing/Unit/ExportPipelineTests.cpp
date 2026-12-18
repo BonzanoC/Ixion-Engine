@@ -17,6 +17,8 @@
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
+#include <iomanip>
+#include <locale>
 #include <sstream>
 #include <string>
 #include <vector>
@@ -128,67 +130,90 @@ bool CreateTempGltfFixture(const std::filesystem::path& dir, std::filesystem::pa
         return false;
     }
 
-    const f32 positions[9] = {-0.5f, -0.5f, 0.0f, 0.5f, -0.5f, 0.0f, 0.0f, 0.5f, 0.0f};
-    const f32 normals[9]   = {0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 1.0f};
-    const f32 uvs[6]       = {0.0f, 0.0f, 1.0f, 0.0f, 0.5f, 1.0f};
-    const u32 indices[3]   = {0U, 1U, 2U};
+    const MeshData sphere = CreateUvSphereMesh(24U, 48U, 0.5f);
+    std::vector<f32> positions{};
+    std::vector<f32> normals{};
+    std::vector<f32> uvs{};
+    positions.reserve(sphere.vertices.size() * 3U);
+    normals.reserve(sphere.vertices.size() * 3U);
+    uvs.reserve(sphere.vertices.size() * 2U);
+    for (const Vertex3D& v : sphere.vertices) {
+        positions.push_back(v.position.x);
+        positions.push_back(v.position.y);
+        positions.push_back(v.position.z);
+        normals.push_back(v.normal.x);
+        normals.push_back(v.normal.y);
+        normals.push_back(v.normal.z);
+        uvs.push_back(v.uv.x);
+        uvs.push_back(v.uv.y);
+    }
+
+    const usize posBytes = positions.size() * sizeof(f32);
+    const usize nrmBytes = normals.size() * sizeof(f32);
+    const usize uvBytes  = uvs.size() * sizeof(f32);
+    const usize idxBytes = sphere.indices.size() * sizeof(u32);
+    const usize totBytes = posBytes + nrmBytes + uvBytes + idxBytes;
 
     {
         std::ofstream bin(dir / "mesh.bin", std::ios::binary | std::ios::trunc);
         if (!bin.is_open()) return false;
-        bin.write(reinterpret_cast<const char*>(positions), sizeof(positions));
-        bin.write(reinterpret_cast<const char*>(normals), sizeof(normals));
-        bin.write(reinterpret_cast<const char*>(uvs), sizeof(uvs));
-        bin.write(reinterpret_cast<const char*>(indices), sizeof(indices));
+        bin.write(reinterpret_cast<const char*>(positions.data()), static_cast<std::streamsize>(posBytes));
+        bin.write(reinterpret_cast<const char*>(normals.data()), static_cast<std::streamsize>(nrmBytes));
+        bin.write(reinterpret_cast<const char*>(uvs.data()), static_cast<std::streamsize>(uvBytes));
+        bin.write(reinterpret_cast<const char*>(sphere.indices.data()), static_cast<std::streamsize>(idxBytes));
         if (!bin.good()) return false;
     }
 
     outGltfPath = dir / "export_fixture.gltf";
     std::ofstream gltf(outGltfPath, std::ios::binary | std::ios::trunc);
     if (!gltf.is_open()) return false;
-    gltf << R"({
-  "asset": { "version": "2.0" },
-  "scene": 0,
-  "scenes": [ { "nodes": [0] } ],
-  "nodes": [ { "name": "ExportTri", "mesh": 0 } ],
-  "buffers": [ { "uri": "mesh.bin", "byteLength": 108 } ],
-  "bufferViews": [
-    { "buffer": 0, "byteOffset": 0,  "byteLength": 36 },
-    { "buffer": 0, "byteOffset": 36, "byteLength": 36 },
-    { "buffer": 0, "byteOffset": 72, "byteLength": 24 },
-    { "buffer": 0, "byteOffset": 96, "byteLength": 12 }
-  ],
-  "accessors": [
-    { "bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3", "min": [-0.5,-0.5,0.0], "max": [0.5,0.5,0.0] },
-    { "bufferView": 1, "componentType": 5126, "count": 3, "type": "VEC3" },
-    { "bufferView": 2, "componentType": 5126, "count": 3, "type": "VEC2" },
-    { "bufferView": 3, "componentType": 5125, "count": 3, "type": "SCALAR" }
-  ],
-  "images": [ { "uri": "albedo.png" } ],
-  "textures": [ { "source": 0 } ],
-  "materials": [
-    {
-      "name": "ExportFixtureMat",
-      "pbrMetallicRoughness": {
-        "baseColorTexture": { "index": 0 },
-        "metallicFactor": 0.2,
-        "roughnessFactor": 0.5
-      }
-    }
-  ],
-  "meshes": [
-    {
-      "name": "TriMesh",
-      "primitives": [
-        {
-          "attributes": { "POSITION": 0, "NORMAL": 1, "TEXCOORD_0": 2 },
-          "indices": 3,
-          "material": 0
-        }
-      ]
-    }
-  ]
-})";
+    gltf.imbue(std::locale::classic());
+    gltf << std::setprecision(7);
+    gltf << "{\n"
+         << "  \"asset\": { \"version\": \"2.0\" },\n"
+         << "  \"scene\": 0,\n"
+         << "  \"scenes\": [ { \"nodes\": [0] } ],\n"
+         << "  \"nodes\": [ { \"name\": \"ExportSphere\", \"mesh\": 0 } ],\n"
+         << "  \"buffers\": [ { \"uri\": \"mesh.bin\", \"byteLength\": " << totBytes << " } ],\n"
+         << "  \"bufferViews\": [\n"
+         << "    { \"buffer\": 0, \"byteOffset\": 0, \"byteLength\": " << posBytes << " },\n"
+         << "    { \"buffer\": 0, \"byteOffset\": " << posBytes << ", \"byteLength\": " << nrmBytes << " },\n"
+         << "    { \"buffer\": 0, \"byteOffset\": " << (posBytes + nrmBytes) << ", \"byteLength\": " << uvBytes << " },\n"
+         << "    { \"buffer\": 0, \"byteOffset\": " << (posBytes + nrmBytes + uvBytes) << ", \"byteLength\": " << idxBytes << " }\n"
+         << "  ],\n"
+         << "  \"accessors\": [\n"
+         << "    { \"bufferView\": 0, \"componentType\": 5126, \"count\": " << sphere.vertices.size()
+         << ", \"type\": \"VEC3\", \"min\": [" << sphere.localBounds.min.x << "," << sphere.localBounds.min.y << "," << sphere.localBounds.min.z
+         << "], \"max\": [" << sphere.localBounds.max.x << "," << sphere.localBounds.max.y << "," << sphere.localBounds.max.z << "] },\n"
+         << "    { \"bufferView\": 1, \"componentType\": 5126, \"count\": " << sphere.vertices.size() << ", \"type\": \"VEC3\" },\n"
+         << "    { \"bufferView\": 2, \"componentType\": 5126, \"count\": " << sphere.vertices.size() << ", \"type\": \"VEC2\" },\n"
+         << "    { \"bufferView\": 3, \"componentType\": 5125, \"count\": " << sphere.indices.size() << ", \"type\": \"SCALAR\" }\n"
+         << "  ],\n"
+         << "  \"images\": [ { \"uri\": \"albedo.png\" } ],\n"
+         << "  \"textures\": [ { \"source\": 0 } ],\n"
+         << "  \"materials\": [\n"
+         << "    {\n"
+         << "      \"name\": \"ExportFixtureMat\",\n"
+         << "      \"pbrMetallicRoughness\": {\n"
+         << "        \"baseColorTexture\": { \"index\": 0 },\n"
+         << "        \"metallicFactor\": 0.2,\n"
+         << "        \"roughnessFactor\": 0.5\n"
+         << "      }\n"
+         << "    }\n"
+         << "  ],\n"
+         << "  \"meshes\": [\n"
+         << "    {\n"
+         << "      \"name\": \"SphereMesh\",\n"
+         << "      \"primitives\": [\n"
+         << "        {\n"
+         << "          \"attributes\": { \"POSITION\": 0, \"NORMAL\": 1, \"TEXCOORD_0\": 2 },\n"
+         << "          \"indices\": 3,\n"
+         << "          \"material\": 0\n"
+         << "        }\n"
+         << "      ]\n"
+         << "    }\n"
+         << "  ]\n"
+         << "}\n";
     return gltf.good();
 }
 
@@ -204,8 +229,8 @@ Scene BuildExportTestScene() {
     Scene scene{};
     auto& reg = scene.GetRegistry();
 
-    const Entity tri = scene.CreateEntity("ExportTri");
-    reg.emplace<MeshComponent>(tri, MeshComponent{1U, 1U, AABB{Vec3{-0.5f, -0.5f, -0.05f}, Vec3{0.5f, 0.5f, 0.05f}}, true});
+    const Entity sphereEnt = scene.CreateEntity("ExportSphere");
+    reg.emplace<MeshComponent>(sphereEnt, MeshComponent{1U, 1U, AABB{Vec3{-0.5f, -0.5f, -0.5f}, Vec3{0.5f, 0.5f, 0.5f}}, true});
 
     const Entity sun = scene.CreateEntity("SunLight");
     LightComponent lc{};
@@ -287,7 +312,7 @@ void TestWinToWinExportAndAutoDiscoveryLaunch() {
     const ExportResult winRes = ExportProject(winProj, scene, meta, winCfg);
     IX_TEST_CHECK(winRes.success);
     IX_TEST_CHECK(winRes.status == ExportRequirementStatus::Ready);
-    IX_TEST_CHECK(winRes.copiedShaderCount >= 16U);
+    IX_TEST_CHECK(winRes.copiedShaderCount >= 19U);
     IX_TEST_CHECK(std::filesystem::is_regular_file(winOut / "IxionRuntime.exe", ec));
     IX_TEST_CHECK(std::filesystem::is_regular_file(winOut / "ixion.cfg", ec));
     IX_TEST_CHECK(std::filesystem::is_regular_file(winOut / "assets.pak", ec));
@@ -308,6 +333,10 @@ void TestWinToWinExportAndAutoDiscoveryLaunch() {
         IX_TEST_CHECK(pak.FindEntry("manifest.ixbake", manifestEntry));
         IX_TEST_CHECK(pak.FindEntry("scene/main.ixscene", sceneEntry));
         IX_TEST_CHECK(pak.ReadMeshView("meshes/prim_0.ixmesh", meshView));
+        IX_TEST_CHECK(meshView.HasMeshletsAndLods());
+        IX_TEST_CHECK(meshView.formatVersion == kIxMeshFormatVersionV2);
+        IX_TEST_CHECK(meshView.lods.size() >= 3U);
+        IX_TEST_CHECK(meshView.meshlets.size() > 10U);
         IX_TEST_CHECK(pak.ReadTextureView("textures/tex_0.ixtex", texView));
         IX_TEST_CHECK(texView.pixelFormat == IxTexPixelFormat::BC7_SRGB);
         pak.Close();
@@ -317,6 +346,14 @@ void TestWinToWinExportAndAutoDiscoveryLaunch() {
     {
         i32 exitCode = -1;
         const std::array<std::string, 1> runArgs{"--max-frames=10"};
+        IX_TEST_CHECK(RunProcessAndWait(winOut / "IxionRuntime.exe", runArgs, exitCode, winOut, 30000U));
+        IX_TEST_CHECK(exitCode == 0);
+    }
+
+    // Second launch verifying CLI flags (--primary-vertex --lod-debug --force-lod=2 --max-frames=5)
+    {
+        i32 exitCode = -1;
+        const std::array<std::string, 4> runArgs{"--primary-vertex", "--lod-debug", "--force-lod=2", "--max-frames=5"};
         IX_TEST_CHECK(RunProcessAndWait(winOut / "IxionRuntime.exe", runArgs, exitCode, winOut, 30000U));
         IX_TEST_CHECK(exitCode == 0);
     }
@@ -362,6 +399,12 @@ void TestWinToWinExportAndAutoDiscoveryLaunch() {
         PakArchive armPak{};
         std::string pakErr{};
         IX_TEST_CHECK(armPak.Open(armOut / "assets.pak", &pakErr));
+        BakedMeshView armMeshView{};
+        IX_TEST_CHECK(armPak.ReadMeshView("meshes/prim_0.ixmesh", armMeshView));
+        IX_TEST_CHECK(armMeshView.HasMeshletsAndLods());
+        IX_TEST_CHECK(armMeshView.formatVersion == kIxMeshFormatVersionV2);
+        IX_TEST_CHECK(armMeshView.lods.size() >= 3U);
+        IX_TEST_CHECK(armMeshView.meshlets.size() > 10U);
         BakedTextureView astcTex{};
         IX_TEST_CHECK(armPak.ReadTextureView("textures/tex_0.ixtex", astcTex));
         IX_TEST_CHECK(astcTex.pixelFormat == IxTexPixelFormat::ASTC_6x6_SRGB);

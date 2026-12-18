@@ -56,6 +56,7 @@ enum class RgBufferUsage : u8 {
     StorageReadVertex,
     StorageReadFragment,
     StorageReadGraphics,
+    StorageReadMeshPipeline,
     StorageReadCompute,
     StorageWriteCompute,
     StorageReadWriteCompute,

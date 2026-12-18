@@ -8,6 +8,7 @@ add_library(IxionEngine STATIC
     src/Camera.cpp
     src/Material.cpp
     src/Light.cpp
+    src/MeshOptimizer.cpp
 )
 
 add_library(Ixion::Engine ALIAS IxionEngine)
@@ -18,5 +19,5 @@ target_include_directories(IxionEngine PUBLIC
 
 target_link_libraries(IxionEngine
     PUBLIC  Ixion::Core Ixion::EnTT
-    PRIVATE Ixion::STB Ixion::CGLTF IxionBuildOptions
+    PRIVATE Ixion::STB Ixion::CGLTF Ixion::MeshOptimizer IxionBuildOptions
 )

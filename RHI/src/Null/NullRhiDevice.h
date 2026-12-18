@@ -39,6 +39,7 @@ public:
                      u32 firstIndex,
                      i32 vertexOffset,
                      u32 firstInstance) noexcept override;
+    void DrawMeshTasks(u32 groupCountX, u32 groupCountY, u32 groupCountZ) noexcept override;
 
     void SetDepthBias(f32 constantFactor, f32 clamp, f32 slopeFactor) noexcept override;
 
@@ -73,6 +74,7 @@ public:
     bool IsRecording() const noexcept { return m_recording; }
     bool IsSubmittedReady() const noexcept { return m_closed && !m_inRenderPass; }
     u32  GetRecordedDrawCount() const noexcept { return m_drawCount; }
+    u32  GetRecordedMeshTaskCount() const noexcept { return m_meshTaskCount; }
     u32  GetDebugLabelDepth() const noexcept { return m_debugLabelDepth; }
     u32  GetRecordedDebugLabelCount() const noexcept { return m_recordedDebugLabelCount; }
     void MarkSubmitted() noexcept { m_closed = false; }
@@ -83,6 +85,7 @@ private:
     bool                 m_closed                  = false;
     bool                 m_inRenderPass            = false;
     u32                  m_drawCount               = 0;
+    u32                  m_meshTaskCount           = 0;
     u32                  m_debugLabelDepth         = 0;
     u32                  m_recordedDebugLabelCount = 0;
     RhiPipelineHandle    m_boundGraphicsPipeline{};
@@ -154,6 +157,10 @@ public:
                                            u32 arrayLayer,
                                            const void* data,
                                            usize sizeBytes) noexcept override;
+    bool              ReadbackTextureData(RhiTextureHandle handle,
+                                          void* outData,
+                                          usize sizeBytes,
+                                          RhiTextureLayout currentLayout) noexcept override;
 
     RhiSamplerHandle             CreateSampler(const RhiSamplerDesc& desc) noexcept override;
     void                         DestroySampler(RhiSamplerHandle handle) noexcept override;
@@ -170,6 +177,7 @@ public:
 
     RhiPipelineHandle CreateGraphicsPipeline(const RhiGraphicsPipelineDesc& desc) noexcept override;
     RhiPipelineHandle CreateComputePipeline(const RhiComputePipelineDesc& desc) noexcept override;
+    RhiPipelineHandle CreateMeshPipeline(const RhiMeshPipelineDesc& desc) noexcept override;
     void              DestroyPipeline(RhiPipelineHandle handle) noexcept override;
 
     RhiQueryPoolHandle CreateTimestampQueryPool(const RhiQueryPoolDesc& desc) noexcept override;
@@ -186,6 +194,7 @@ public:
     void              WaitIdle() noexcept override;
 
     bool IsPipelineBindPoint(RhiPipelineHandle pipeline, RhiPipelineBindPoint expectedBindPoint) const noexcept;
+    bool IsMeshPipeline(RhiPipelineHandle pipeline) const noexcept;
     bool ValidateBindDescriptorSet(u32 setIndex,
                                    RhiPipelineHandle pipeline,
                                    RhiDescriptorSetHandle set,
@@ -252,8 +261,11 @@ private:
     };
 
     struct NullPipelineEntry {
-        RhiPipelineBindPoint bindPoint = RhiPipelineBindPoint::Graphics;
+        RhiPipelineBindPoint bindPoint      = RhiPipelineBindPoint::Graphics;
+        bool                 isMeshPipeline = false;
         RhiShaderHandle      vertexShader{};
+        RhiShaderHandle      taskShader{};
+        RhiShaderHandle      meshShader{};
         RhiShaderHandle      fragmentShader{};
         RhiShaderHandle      computeShader{};
         std::array<RhiDescriptorSetLayoutHandle, kMaxDescriptorSetsPerPipeline> descriptorSetLayouts{};
