@@ -1,0 +1,45 @@
+#version 460
+#extension GL_EXT_mesh_shader : require
+
+layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 8, std430) readonly buffer GpuCullStatsBuffer {
+    uint drawCounts[2];
+    uint visibleInstanceCount;
+    uint frustumCulledInstanceCount;
+    uint totalCandidateMeshlets;
+    uint visibleMeshletCount;
+    uint frustumCulledMeshletCount;
+    uint coneCulledMeshletCount;
+    uint hiZCulledMeshletCount;
+    uint overflowedDrawCount;
+    uint hiZDisoccludedMeshletCount;
+    uint phase2DrawCount;
+    uint lodInstanceCounts[4];
+} uStats;
+
+layout(push_constant) uniform IndirectMeshPush {
+    uint bucketDrawOffset;
+    uint bucketIndex;
+    uint maxDrawsPerBucket;
+    uint pad;
+} uPush;
+
+struct TaskPayload {
+    uint baseDrawIndex;
+};
+
+taskPayloadSharedEXT TaskPayload outPayload;
+
+void main() {
+    uint totalInBucket = min(uStats.drawCounts[uPush.bucketIndex], uPush.maxDrawsPerBucket);
+    uint groupBase     = gl_WorkGroupID.x * 32u;
+    uint validCount    = (groupBase < totalInBucket) ? min(32u, totalInBucket - groupBase) : 0u;
+
+    if (gl_LocalInvocationIndex == 0u) {
+        outPayload.baseDrawIndex = uPush.bucketDrawOffset + groupBase;
+    }
+
+    barrier();
+    EmitMeshTasksEXT(validCount, 1u, 1u);
+}

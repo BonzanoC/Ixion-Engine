@@ -75,7 +75,9 @@ constexpr bool IsBufferReadUsage(RgBufferUsage usage) noexcept {
     case RgBufferUsage::Vertex:
     case RgBufferUsage::Index:
     case RgBufferUsage::Indirect:
+    case RgBufferUsage::IndirectRead:
     case RgBufferUsage::TransferSrc:
+    case RgBufferUsage::TransferRead:
         return true;
     default:
         return false;
@@ -87,6 +89,7 @@ constexpr bool IsBufferWriteUsage(RgBufferUsage usage) noexcept {
     case RgBufferUsage::StorageWriteCompute:
     case RgBufferUsage::StorageReadWriteCompute:
     case RgBufferUsage::TransferDst:
+    case RgBufferUsage::TransferWrite:
         return true;
     default:
         return false;
@@ -126,6 +129,7 @@ constexpr bool IsBufferUsageValidForPass(RgBufferUsage usage, RgPassType passTyp
     case RgBufferUsage::Vertex:
     case RgBufferUsage::Index:
     case RgBufferUsage::Indirect:
+    case RgBufferUsage::IndirectRead:
         return passType == RgPassType::Graphics;
     case RgBufferUsage::UniformCompute:
     case RgBufferUsage::StorageReadCompute:
@@ -135,6 +139,9 @@ constexpr bool IsBufferUsageValidForPass(RgBufferUsage usage, RgPassType passTyp
     case RgBufferUsage::TransferSrc:
     case RgBufferUsage::TransferDst:
         return passType == RgPassType::Transfer;
+    case RgBufferUsage::TransferRead:
+    case RgBufferUsage::TransferWrite:
+        return passType == RgPassType::Transfer || passType == RgPassType::Compute;
     }
     return false;
 }
@@ -183,10 +190,13 @@ constexpr RhiBufferUsage RequiredRhiBufferUsage(RgBufferUsage usage) noexcept {
     case RgBufferUsage::Index:
         return RhiBufferUsage::Index;
     case RgBufferUsage::Indirect:
+    case RgBufferUsage::IndirectRead:
         return RhiBufferUsage::Indirect;
     case RgBufferUsage::TransferSrc:
+    case RgBufferUsage::TransferRead:
         return RhiBufferUsage::TransferSrc;
     case RgBufferUsage::TransferDst:
+    case RgBufferUsage::TransferWrite:
         return RhiBufferUsage::TransferDst;
     }
     return RhiBufferUsage::None;
@@ -268,7 +278,7 @@ constexpr BufferStateSpec MapBufferUsage(RgBufferUsage usage, bool supportsMeshS
     case RgBufferUsage::StorageReadFragment:
         return {RhiPipelineStageFlags::FragmentShader, RhiAccessFlags::ShaderRead, false};
     case RgBufferUsage::StorageReadGraphics:
-        return {RhiPipelineStageFlags::VertexShader | RhiPipelineStageFlags::FragmentShader, RhiAccessFlags::ShaderRead, false};
+        return {RhiPipelineStageFlags::AllGraphics, RhiAccessFlags::ShaderRead, false};
     case RgBufferUsage::StorageReadMeshPipeline:
         return {
             supportsMeshShaders
@@ -288,10 +298,13 @@ constexpr BufferStateSpec MapBufferUsage(RgBufferUsage usage, bool supportsMeshS
     case RgBufferUsage::Index:
         return {RhiPipelineStageFlags::VertexInput, RhiAccessFlags::IndexRead, false};
     case RgBufferUsage::Indirect:
+    case RgBufferUsage::IndirectRead:
         return {RhiPipelineStageFlags::DrawIndirect, RhiAccessFlags::IndirectCommandRead, false};
     case RgBufferUsage::TransferSrc:
+    case RgBufferUsage::TransferRead:
         return {RhiPipelineStageFlags::Transfer, RhiAccessFlags::TransferRead, false};
     case RgBufferUsage::TransferDst:
+    case RgBufferUsage::TransferWrite:
         return {RhiPipelineStageFlags::Transfer, RhiAccessFlags::TransferWrite, true};
     }
     return {};
@@ -307,7 +320,7 @@ constexpr void MapFinalLayoutTarget(RhiTextureLayout finalLayout,
         return;
     case RhiTextureLayout::DepthStencilReadOnly:
         outStage  = RhiPipelineStageFlags::EarlyFragmentTests | RhiPipelineStageFlags::LateFragmentTests |
-                    RhiPipelineStageFlags::FragmentShader;
+                    RhiPipelineStageFlags::FragmentShader | RhiPipelineStageFlags::ComputeShader;
         outAccess = RhiAccessFlags::DepthStencilAttachmentRead | RhiAccessFlags::ShaderRead;
         return;
     case RhiTextureLayout::ColorAttachment:

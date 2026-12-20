@@ -37,6 +37,27 @@ public:
                              u32 firstInstance = 0) noexcept = 0;
     virtual void DrawMeshTasks(u32 groupCountX, u32 groupCountY = 1, u32 groupCountZ = 1) noexcept = 0;
 
+    virtual void DrawIndexedIndirect(RhiBufferHandle indirectBuffer,
+                                     usize offsetBytes,
+                                     u32 drawCount,
+                                     u32 strideBytes = static_cast<u32>(sizeof(RhiDrawIndexedIndirectCommand))) noexcept = 0;
+    virtual void DrawIndexedIndirectCount(RhiBufferHandle indirectBuffer,
+                                          usize offsetBytes,
+                                          RhiBufferHandle countBuffer,
+                                          usize countBufferOffsetBytes,
+                                          u32 maxDrawCount,
+                                          u32 strideBytes = static_cast<u32>(sizeof(RhiDrawIndexedIndirectCommand))) noexcept = 0;
+    virtual void DrawMeshTasksIndirect(RhiBufferHandle indirectBuffer,
+                                       usize offsetBytes,
+                                       u32 drawCount,
+                                       u32 strideBytes = static_cast<u32>(sizeof(RhiDrawMeshTasksIndirectCommand))) noexcept = 0;
+    virtual void DrawMeshTasksIndirectCount(RhiBufferHandle indirectBuffer,
+                                            usize offsetBytes,
+                                            RhiBufferHandle countBuffer,
+                                            usize countBufferOffsetBytes,
+                                            u32 maxDrawCount,
+                                            u32 strideBytes = static_cast<u32>(sizeof(RhiDrawMeshTasksIndirectCommand))) noexcept = 0;
+
     virtual void SetDepthBias(f32 constantFactor, f32 clamp, f32 slopeFactor) noexcept = 0;
 
     virtual bool BindComputePipeline(RhiPipelineHandle pipeline) noexcept = 0;

@@ -1,0 +1,57 @@
+#version 460
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) uniform sampler2D uSrcDepth;
+layout(set = 0, binding = 1, r32f) uniform writeonly image2D uDstMip;
+
+layout(push_constant) uniform HiZDownsamplePush {
+    uvec2 srcSize;
+    uvec2 dstSize;
+    uint  isCopyFromDepth;
+    uint  pad;
+} uPush;
+
+void main() {
+    const uvec2 coord = gl_GlobalInvocationID.xy;
+    if (coord.x >= uPush.dstSize.x || coord.y >= uPush.dstSize.y) {
+        return;
+    }
+
+    if (uPush.isCopyFromDepth != 0u) {
+        const float d = texelFetch(uSrcDepth, ivec2(coord), 0).r;
+        imageStore(uDstMip, ivec2(coord), vec4(d, 0.0, 0.0, 0.0));
+        return;
+    }
+
+    const ivec2 maxSrc = max(ivec2(uPush.srcSize) - ivec2(1), ivec2(0));
+    const ivec2 base   = ivec2(coord) * 2;
+
+    const float d00 = texelFetch(uSrcDepth, min(base + ivec2(0, 0), maxSrc), 0).r;
+    const float d10 = texelFetch(uSrcDepth, min(base + ivec2(1, 0), maxSrc), 0).r;
+    const float d01 = texelFetch(uSrcDepth, min(base + ivec2(0, 1), maxSrc), 0).r;
+    const float d11 = texelFetch(uSrcDepth, min(base + ivec2(1, 1), maxSrc), 0).r;
+    float maxDepth  = max(max(d00, d10), max(d01, d11));
+
+    const bool extraX = ((uPush.srcSize.x & 1u) != 0u) && (coord.x == (uPush.dstSize.x - 1u));
+    const bool extraY = ((uPush.srcSize.y & 1u) != 0u) && (coord.y == (uPush.dstSize.y - 1u));
+
+    if (extraX) {
+        const float d20 = texelFetch(uSrcDepth, min(base + ivec2(2, 0), maxSrc), 0).r;
+        const float d21 = texelFetch(uSrcDepth, min(base + ivec2(2, 1), maxSrc), 0).r;
+        maxDepth        = max(maxDepth, max(d20, d21));
+    }
+
+    if (extraY) {
+        const float d02 = texelFetch(uSrcDepth, min(base + ivec2(0, 2), maxSrc), 0).r;
+        const float d12 = texelFetch(uSrcDepth, min(base + ivec2(1, 2), maxSrc), 0).r;
+        maxDepth        = max(maxDepth, max(d02, d12));
+    }
+
+    if (extraX && extraY) {
+        const float d22 = texelFetch(uSrcDepth, min(base + ivec2(2, 2), maxSrc), 0).r;
+        maxDepth        = max(maxDepth, d22);
+    }
+
+    imageStore(uDstMip, ivec2(coord), vec4(maxDepth, 0.0, 0.0, 0.0));
+}

@@ -1,0 +1,455 @@
+#version 460
+
+layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
+
+const uint kGpuCullFlagFrustum     = 1u << 0;
+const uint kGpuCullFlagLod         = 1u << 1;
+const uint kGpuCullFlagMeshlet     = 1u << 2;
+const uint kGpuCullFlagCone        = 1u << 3;
+const uint kGpuCullFlagHiZ         = 1u << 4;
+const uint kGpuCullFlagHiZPhase2   = 1u << 5;
+const uint kGpuCullFlagHiZHasPrev  = 1u << 6;
+
+const uint kInstanceFlagDoubleSided  = 1u << 0;
+const uint kInstanceFlagUniformScale = 1u << 1;
+
+struct GpuCullInstance {
+    mat4 model;
+    mat4 normalMatrix;
+    vec4 worldBoundsSphere;
+    uint meshIndex;
+    uint materialId;
+    uint flags;
+    uint prevLod;
+};
+
+struct GpuCullMeshInfo {
+    uint  globalVertexOffset;
+    uint  lodCount;
+    uint  globalMeshletVertexOffset;
+    uint  globalMeshletTriangleU32Offset;
+    vec4  localBoundingSphere;
+    uvec4 lodMeshletOffset;
+    uvec4 lodMeshletCount;
+    vec4  lodScreenError;
+};
+
+struct GpuMeshletDescriptor {
+    uint vertexOffset;
+    uint triangleOffset;
+    uint vertexCount;
+    uint triangleCount;
+    vec4 boundingSphere;
+    vec4 coneApexAndCutoff;
+    vec4 coneAxisAndPad;
+};
+
+struct DrawIndexedIndirectCommand {
+    uint indexCount;
+    uint instanceCount;
+    uint firstIndex;
+    int  vertexOffset;
+    uint firstInstance;
+};
+
+struct GpuVisibleDrawData {
+    uint instanceIndex;
+    uint materialId;
+    uint lodLevel;
+    uint meshletId;
+};
+
+layout(set = 0, binding = 0, std140) uniform GpuCullParamsUBO {
+    vec4  frustumPlanes[6];
+    vec4  cameraPosAndNear;
+    vec4  lodParams; // x = viewportHeight, y = 1/(2*tan(fovY*0.5)), z = maxPixelError, w = hysteresis
+    uint  instanceCount;
+    uint  maxDrawsPerBucket;
+    int   forcedLod;
+    uint  flags;
+    mat4  hiZPrevView;
+    mat4  hiZPrevProj;
+    mat4  hiZCurrView;
+    mat4  hiZCurrProj;
+    uint  hiZWidth;
+    uint  hiZHeight;
+    uint  hiZMipCount;
+    float hiZDepthBias;
+} uParams;
+
+layout(set = 0, binding = 1, std430) readonly buffer GpuCullInstanceBuffer {
+    GpuCullInstance instances[];
+} uInstances;
+
+layout(set = 0, binding = 2, std430) readonly buffer GpuCullMeshInfoBuffer {
+    GpuCullMeshInfo meshes[];
+} uMeshInfos;
+
+layout(set = 0, binding = 3, std430) readonly buffer GlobalMeshletBuffer {
+    GpuMeshletDescriptor meshlets[];
+} uMeshlets;
+
+layout(set = 0, binding = 4, std430) readonly buffer GlobalMeshletFirstIndexBuffer {
+    uint firstIndex[];
+} uMeshletFirstIndices;
+
+layout(set = 0, binding = 5, std430) writeonly buffer IndirectCommandBuffer {
+    DrawIndexedIndirectCommand cmds[];
+} uIndirectCmds;
+
+layout(set = 0, binding = 6, std430) writeonly buffer VisibleDrawDataBuffer {
+    GpuVisibleDrawData draws[];
+} uVisibleDraws;
+
+layout(set = 0, binding = 7, std430) buffer GpuCullStatsBuffer {
+    uint drawCounts[2]; // [0] = singleSidedDrawCount (offset 0), [1] = doubleSidedDrawCount (offset 4)
+    uint visibleInstanceCount;
+    uint frustumCulledInstanceCount;
+    uint totalCandidateMeshlets;
+    uint visibleMeshletCount;
+    uint frustumCulledMeshletCount;
+    uint coneCulledMeshletCount;
+    uint hiZCulledMeshletCount;
+    uint overflowedDrawCount;
+    uint hiZDisoccludedMeshletCount;
+    uint phase2DrawCount;
+    uint lodInstanceCounts[4];
+} uStats;
+
+layout(set = 0, binding = 8) uniform sampler2D uPrevHiZPyramid;
+layout(set = 0, binding = 9) uniform sampler2D uCurrHiZPyramid;
+
+// Tightly packed 2 x VkDrawMeshTasksIndirectCommandEXT (12 B stride each, zero std430 16 B padding)
+layout(set = 0, binding = 10, std430) buffer MeshTaskIndirectBuffer {
+    uint words[6]; // [0..2] = singleSided (x, y, z), [3..5] = doubleSided (x, y, z)
+} uMeshTaskIndirect;
+
+bool IsSphereOccludedByHiZ(vec3 worldCenter,
+                           float worldRadius,
+                           mat4 viewMat,
+                           mat4 projMat,
+                           sampler2D hiZTex) {
+    if (worldRadius <= 0.0 || uParams.hiZWidth == 0u || uParams.hiZHeight == 0u || uParams.hiZMipCount == 0u) {
+        return false;
+    }
+
+    vec3  viewCenter = (viewMat * vec4(worldCenter, 1.0)).xyz;
+    float nearDist   = -viewCenter.z - worldRadius;
+    if (nearDist <= uParams.cameraPosAndNear.w * 1.05) {
+        return false;
+    }
+
+    vec4 nearClip = projMat * vec4(0.0, 0.0, viewCenter.z + worldRadius, 1.0);
+    if (nearClip.w <= 1e-6) {
+        return false;
+    }
+    float zMin = clamp(nearClip.z / nearClip.w, 0.0, 1.0);
+
+    vec2 ndcMin = vec2( 1e30);
+    vec2 ndcMax = vec2(-1e30);
+
+    for (uint corner = 0u; corner < 8u; ++corner) {
+        vec3 offset = vec3(
+            ((corner & 1u) != 0u) ? worldRadius : -worldRadius,
+            ((corner & 2u) != 0u) ? worldRadius : -worldRadius,
+            ((corner & 4u) != 0u) ? worldRadius : -worldRadius
+        );
+        vec4 clip = projMat * vec4(viewCenter + offset, 1.0);
+        if (clip.w <= 1e-6) {
+            return false;
+        }
+        vec2 ndc = clip.xy / clip.w;
+        ndcMin   = min(ndcMin, ndc);
+        ndcMax   = max(ndcMax, ndc);
+    }
+
+    vec2 uvMin = clamp(ndcMin * 0.5 + 0.5, vec2(0.0), vec2(1.0));
+    vec2 uvMax = clamp(ndcMax * 0.5 + 0.5, vec2(0.0), vec2(1.0));
+    if (uvMax.x <= uvMin.x || uvMax.y <= uvMin.y) {
+        return false;
+    }
+
+    vec2  pxSize = (uvMax - uvMin) * vec2(float(uParams.hiZWidth), float(uParams.hiZHeight));
+    float maxDim = max(max(pxSize.x, pxSize.y), 1.0);
+    float mip    = clamp(ceil(log2(maxDim)), 0.0, float(uParams.hiZMipCount - 1u));
+
+    float d00         = textureLod(hiZTex, vec2(uvMin.x, uvMin.y), mip).r;
+    float d10         = textureLod(hiZTex, vec2(uvMax.x, uvMin.y), mip).r;
+    float d01         = textureLod(hiZTex, vec2(uvMin.x, uvMax.y), mip).r;
+    float d11         = textureLod(hiZTex, vec2(uvMax.x, uvMax.y), mip).r;
+    float hizMaxDepth = max(max(d00, d10), max(d01, d11));
+
+    return zMin > (hizMaxDepth + uParams.hiZDepthBias);
+}
+
+shared uint  s_instanceVisible;
+shared uint  s_lodIdx;
+shared uint  s_lodMeshletOffset;
+shared uint  s_lodMeshletCount;
+shared float s_worldScale;
+shared uint  s_bucket;
+shared uint  s_uniformScale;
+shared uint  s_batchCount;
+shared uint  s_batchGlobalBase;
+
+void main() {
+    const uint instIdx = gl_WorkGroupID.x;
+    const uint lane    = gl_LocalInvocationIndex;
+
+    if (lane == 0u) {
+        s_instanceVisible  = 0u;
+        s_lodIdx           = 0u;
+        s_lodMeshletOffset = 0u;
+        s_lodMeshletCount  = 0u;
+        s_worldScale       = 1.0;
+        s_bucket           = 0u;
+        s_uniformScale     = 0u;
+        s_batchCount       = 0u;
+        s_batchGlobalBase  = 0u;
+
+        if (instIdx < uParams.instanceCount) {
+            GpuCullInstance inst = uInstances.instances[instIdx];
+            GpuCullMeshInfo mesh = uMeshInfos.meshes[inst.meshIndex];
+
+            bool visible = (mesh.lodCount > 0u);
+            if (visible && (uParams.flags & kGpuCullFlagFrustum) != 0u && inst.worldBoundsSphere.w > 0.0) {
+                vec3  center = inst.worldBoundsSphere.xyz;
+                float radius = inst.worldBoundsSphere.w;
+                for (uint p = 0u; p < 6u; ++p) {
+                    vec4 plane = uParams.frustumPlanes[p];
+                    if (dot(plane.xyz, center) + plane.w < -radius) {
+                        visible = false;
+                        break;
+                    }
+                }
+                if (!visible) {
+                    atomicAdd(uStats.frustumCulledInstanceCount, 1u);
+                }
+            }
+
+            if (visible) {
+                atomicAdd(uStats.visibleInstanceCount, 1u);
+
+                float sx         = length(inst.model[0].xyz);
+                float sy         = length(inst.model[1].xyz);
+                float sz         = length(inst.model[2].xyz);
+                float worldScale = max(sx, max(sy, sz));
+
+                uint maxLodIdx   = min(mesh.lodCount, 4u) - 1u;
+                uint selectedLod = 0u;
+
+                if (uParams.forcedLod >= 0) {
+                    selectedLod = min(uint(uParams.forcedLod), maxLodIdx);
+                } else if ((uParams.flags & kGpuCullFlagLod) != 0u && maxLodIdx > 0u) {
+                    float dist       = max(length(inst.worldBoundsSphere.xyz - uParams.cameraPosAndNear.xyz) -
+                                               inst.worldBoundsSphere.w,
+                                           0.05);
+                    float projFactor = max(uParams.lodParams.x, 1.0) * uParams.lodParams.y;
+                    float allowedErr = max(uParams.lodParams.z, 0.0);
+                    float hyst       = clamp(uParams.lodParams.w, 0.0, 0.95);
+                    uint  prevLod    = (inst.prevLod == 0xFFFFFFFFu) ? 0u : min(inst.prevLod, maxLodIdx);
+
+                    float coarsenThreshold = allowedErr * (1.0 - hyst);
+                    float keepThreshold    = allowedErr * (1.0 + hyst);
+
+                    for (uint lod = 1u; lod <= maxLodIdx; ++lod) {
+                        float screenErr = mesh.lodScreenError[lod];
+                        if (screenErr < 0.0) {
+                            break;
+                        }
+                        float lodErrorPixels = (screenErr * worldScale / dist) * projFactor;
+                        float threshold      = (lod > prevLod) ? coarsenThreshold : keepThreshold;
+                        if (lodErrorPixels <= threshold) {
+                            selectedLod = lod;
+                        } else {
+                            break;
+                        }
+                    }
+                }
+
+                uint meshletOffset = mesh.lodMeshletOffset[selectedLod];
+                uint meshletCount  = mesh.lodMeshletCount[selectedLod];
+
+                atomicAdd(uStats.lodInstanceCounts[selectedLod], 1u);
+                atomicAdd(uStats.totalCandidateMeshlets, meshletCount);
+
+                s_lodIdx           = selectedLod;
+                s_lodMeshletOffset = meshletOffset;
+                s_lodMeshletCount  = meshletCount;
+                s_worldScale       = worldScale;
+                s_bucket           = ((inst.flags & kInstanceFlagDoubleSided) != 0u) ? 1u : 0u;
+                s_uniformScale     = ((inst.flags & kInstanceFlagUniformScale) != 0u) ? 1u : 0u;
+                s_instanceVisible  = (meshletCount > 0u) ? 1u : 0u;
+            }
+        }
+    }
+
+    barrier();
+    if (s_instanceVisible == 0u) {
+        return; // 100% uniform control flow across all 32 threads
+    }
+
+    GpuCullInstance inst = uInstances.instances[instIdx];
+    GpuCullMeshInfo mesh = uMeshInfos.meshes[inst.meshIndex];
+
+    const bool doMeshletCull = (uParams.flags & kGpuCullFlagMeshlet) != 0u;
+    const bool doFrustumCull = (uParams.flags & kGpuCullFlagFrustum) != 0u;
+    const bool doConeCull    = doMeshletCull &&
+                               ((uParams.flags & kGpuCullFlagCone) != 0u) &&
+                               (s_bucket == 0u) &&
+                               (s_uniformScale != 0u);
+    const bool isPhase2      = (uParams.flags & kGpuCullFlagHiZPhase2) != 0u;
+    const bool doHiZ         = ((uParams.flags & kGpuCullFlagHiZ) != 0u) &&
+                               ((uParams.flags & kGpuCullFlagHiZHasPrev) != 0u);
+
+    for (uint base = 0u; base < s_lodMeshletCount; base += 32u) {
+        if (lane == 0u) {
+            s_batchCount      = 0u;
+            s_batchGlobalBase = 0u;
+        }
+        barrier();
+
+        const uint localIdx = base + lane;
+        bool       visible  = false;
+        uint       localSlot = 0u;
+        uint       globalMeshletIdx = 0u;
+        uint       triCount = 0u;
+
+        if (localIdx < s_lodMeshletCount) {
+            globalMeshletIdx       = s_lodMeshletOffset + localIdx;
+            GpuMeshletDescriptor m = uMeshlets.meshlets[globalMeshletIdx];
+            triCount               = m.triangleCount;
+            visible                = (m.vertexCount > 0u && triCount > 0u);
+
+            vec3  worldCenter = vec3(0.0);
+            float worldRadius = 0.0;
+            if (visible && m.boundingSphere.w > 0.0 && ((doMeshletCull && doFrustumCull) || doHiZ)) {
+                worldCenter = (inst.model * vec4(m.boundingSphere.xyz, 1.0)).xyz;
+                worldRadius = m.boundingSphere.w * s_worldScale;
+            }
+
+            if (visible && doMeshletCull && doFrustumCull && worldRadius > 0.0) {
+                for (uint p = 0u; p < 6u; ++p) {
+                    vec4 plane = uParams.frustumPlanes[p];
+                    if (dot(plane.xyz, worldCenter) + plane.w < -worldRadius) {
+                        visible = false;
+                        atomicAdd(uStats.frustumCulledMeshletCount, 1u);
+                        break;
+                    }
+                }
+            }
+
+            if (visible && doConeCull && m.coneApexAndCutoff.w < 1.0) {
+                vec3  rawAxis = mat3(inst.model) * m.coneAxisAndPad.xyz;
+                float axisLen = length(rawAxis);
+                if (axisLen > 1e-5) {
+                    vec3  worldAxis = rawAxis / axisLen;
+                    vec3  worldApex = (inst.model * vec4(m.coneApexAndCutoff.xyz, 1.0)).xyz;
+                    vec3  toApex    = worldApex - uParams.cameraPosAndNear.xyz;
+                    float dist      = length(toApex);
+                    if (dist > 1e-5 && dot(toApex, worldAxis) >= m.coneApexAndCutoff.w * dist) {
+                        visible = false;
+                        atomicAdd(uStats.coneCulledMeshletCount, 1u);
+                    }
+                }
+            }
+
+            if (visible) {
+                if (!isPhase2) {
+                    if (doHiZ && worldRadius > 0.0) {
+                        if (IsSphereOccludedByHiZ(worldCenter,
+                                                  worldRadius,
+                                                  uParams.hiZPrevView,
+                                                  uParams.hiZPrevProj,
+                                                  uPrevHiZPyramid)) {
+                            visible = false;
+                            atomicAdd(uStats.hiZCulledMeshletCount, 1u);
+                        }
+                    }
+                } else {
+                    if (!doHiZ || worldRadius <= 0.0) {
+                        visible = false;
+                    } else {
+                        bool wasOccludedPhase1 = IsSphereOccludedByHiZ(worldCenter,
+                                                                       worldRadius,
+                                                                       uParams.hiZPrevView,
+                                                                       uParams.hiZPrevProj,
+                                                                       uPrevHiZPyramid);
+                        if (!wasOccludedPhase1) {
+                            visible = false;
+                        } else {
+                            bool stillOccluded = IsSphereOccludedByHiZ(worldCenter,
+                                                                       worldRadius,
+                                                                       uParams.hiZCurrView,
+                                                                       uParams.hiZCurrProj,
+                                                                       uCurrHiZPyramid);
+                            if (stillOccluded) {
+                                visible = false;
+                                atomicAdd(uStats.hiZCulledMeshletCount, 1u);
+                            } else {
+                                atomicAdd(uStats.hiZDisoccludedMeshletCount, 1u);
+                            }
+                        }
+                    }
+                }
+            }
+
+            if (visible) {
+                localSlot = atomicAdd(s_batchCount, 1u);
+            }
+        }
+
+        barrier();
+
+        if (lane == 0u && s_batchCount > 0u) {
+            uint prevCount    = atomicAdd(uStats.drawCounts[s_bucket], s_batchCount);
+            s_batchGlobalBase = prevCount;
+            uint clampedEnd   = min(s_batchGlobalBase + s_batchCount, uParams.maxDrawsPerBucket);
+            uint taskGroupsX  = (clampedEnd + 31u) / 32u;
+            if (taskGroupsX > 0u) {
+                uint wordBase = s_bucket * 3u;
+                atomicMax(uMeshTaskIndirect.words[wordBase + 0u], taskGroupsX);
+                atomicMax(uMeshTaskIndirect.words[wordBase + 1u], 1u);
+                atomicMax(uMeshTaskIndirect.words[wordBase + 2u], 1u);
+            }
+            if (prevCount < uParams.maxDrawsPerBucket) {
+                uint accepted = min(s_batchCount, uParams.maxDrawsPerBucket - prevCount);
+                atomicAdd(uStats.visibleMeshletCount, accepted);
+                if (isPhase2) {
+                    atomicAdd(uStats.phase2DrawCount, accepted);
+                }
+            }
+            if (prevCount + s_batchCount > uParams.maxDrawsPerBucket) {
+                atomicMin(uStats.drawCounts[s_bucket], uParams.maxDrawsPerBucket);
+            }
+        }
+
+        barrier();
+
+        if (visible) {
+            uint slot = s_batchGlobalBase + localSlot;
+            if (slot < uParams.maxDrawsPerBucket) {
+                uint cmdIdx = s_bucket * uParams.maxDrawsPerBucket + slot;
+
+                DrawIndexedIndirectCommand cmd;
+                cmd.indexCount    = triCount * 3u;
+                cmd.instanceCount = 1u;
+                cmd.firstIndex    = uMeshletFirstIndices.firstIndex[globalMeshletIdx];
+                cmd.vertexOffset  = int(mesh.globalVertexOffset);
+                cmd.firstInstance = cmdIdx;
+                uIndirectCmds.cmds[cmdIdx] = cmd;
+
+                GpuVisibleDrawData drawData;
+                drawData.instanceIndex = instIdx;
+                drawData.materialId    = inst.materialId;
+                drawData.lodLevel      = s_lodIdx;
+                drawData.meshletId     = localIdx;
+                uVisibleDraws.draws[cmdIdx] = drawData;
+            } else {
+                atomicAdd(uStats.overflowedDrawCount, 1u);
+            }
+        }
+
+        barrier();
+    }
+}

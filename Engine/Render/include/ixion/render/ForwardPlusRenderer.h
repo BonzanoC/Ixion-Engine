@@ -14,6 +14,8 @@
 #include <ixion/render/BindlessMaterialRegistry.h>
 #include <ixion/render/ClusteredLightSystem.h>
 #include <ixion/render/ForwardPlusPass.h>
+#include <ixion/render/GpuCullingSystem.h>
+#include <ixion/render/HiZPyramidPass.h>
 #include <ixion/render/IblBuilder.h>
 #include <ixion/render/PostProcessPass.h>
 #include <ixion/render/RenderGraph.h>
@@ -52,9 +54,32 @@ struct ForwardPlusShaderBytecode {
     std::span<const u32> meshletTask{};
     std::span<const u32> meshletMesh{};
     std::span<const u32> meshletDepthMesh{};
+    std::span<const u32> gpuCullMeshletsComp{};
+    std::span<const u32> forwardPlusGpuDrivenVert{};
+    std::span<const u32> depthPrepassGpuDrivenVert{};
+    std::span<const u32> hiZDownsampleComp{};
+    std::span<const u32> meshletIndirectTask{};
+    std::span<const u32> meshletIndirectMesh{};
+    std::span<const u32> meshletIndirectDepthMesh{};
 
     bool HasMeshShaders() const noexcept {
         return !meshletTask.empty() && !meshletMesh.empty() && !meshletDepthMesh.empty();
+    }
+
+    bool HasIndirectMeshShaders() const noexcept {
+        return !meshletIndirectTask.empty() &&
+               !meshletIndirectMesh.empty() &&
+               !meshletIndirectDepthMesh.empty();
+    }
+
+    bool HasGpuDrivenShaders() const noexcept {
+        return !gpuCullMeshletsComp.empty() &&
+               !forwardPlusGpuDrivenVert.empty() &&
+               !depthPrepassGpuDrivenVert.empty();
+    }
+
+    bool HasHiZShader() const noexcept {
+        return !hiZDownsampleComp.empty();
     }
 
     bool IsValid() const noexcept {
@@ -97,6 +122,13 @@ struct ForwardPlusShaderStorage {
     std::vector<u32> meshletTask{};
     std::vector<u32> meshletMesh{};
     std::vector<u32> meshletDepthMesh{};
+    std::vector<u32> gpuCullMeshletsComp{};
+    std::vector<u32> forwardPlusGpuDrivenVert{};
+    std::vector<u32> depthPrepassGpuDrivenVert{};
+    std::vector<u32> hiZDownsampleComp{};
+    std::vector<u32> meshletIndirectTask{};
+    std::vector<u32> meshletIndirectMesh{};
+    std::vector<u32> meshletIndirectDepthMesh{};
 
     ForwardPlusShaderBytecode View() const noexcept {
         return ForwardPlusShaderBytecode{
@@ -118,11 +150,21 @@ struct ForwardPlusShaderStorage {
             tonemapFrag,
             meshletTask,
             meshletMesh,
-            meshletDepthMesh
+            meshletDepthMesh,
+            gpuCullMeshletsComp,
+            forwardPlusGpuDrivenVert,
+            depthPrepassGpuDrivenVert,
+            hiZDownsampleComp,
+            meshletIndirectTask,
+            meshletIndirectMesh,
+            meshletIndirectDepthMesh
         };
     }
 
     bool HasMeshShaders() const noexcept { return View().HasMeshShaders(); }
+    bool HasIndirectMeshShaders() const noexcept { return View().HasIndirectMeshShaders(); }
+    bool HasGpuDrivenShaders() const noexcept { return View().HasGpuDrivenShaders(); }
+    bool HasHiZShader() const noexcept { return View().HasHiZShader(); }
     bool IsValid() const noexcept { return View().IsValid(); }
 };
 
@@ -140,7 +182,9 @@ enum class ProceduralTextureKind : u8 {
 enum class GeometryPipelinePath : u8 {
     Auto = 0,
     PrimaryVertex,
-    OpportunisticMeshShader
+    OpportunisticMeshShader,
+    PrimaryVertexGpuDriven,
+    OpportunisticMeshShaderIndirect
 };
 
 const char* ToString(GeometryPipelinePath path) noexcept;
@@ -156,6 +200,8 @@ struct ForwardPlusRendererConfig {
     bool                enableGpuTimestamps       = true;
     bool                enableMeshletOptimization = true;
     MeshOptimizeOptions meshOptimizeOptions{};
+    u32                 maxGpuCullInstances       = 0U; // 0 = automatic by TierPolicy (Tier2: 8192, Tier1/0: 4096)
+    u32                 maxGpuCullDrawsPerBucket  = 0U; // 0 = automatic by TierPolicy (Tier2: 131072, Tier1/0: 32768)
 };
 
 struct ForwardPlusFrameConfig {
@@ -177,8 +223,12 @@ struct ForwardPlusFrameConfig {
     i32                  forcedLod            = -1;   // -1 = automatic; 0..3 = force clamped to mesh max LOD
     f32                  lodMaxPixelError     = 1.5f;
     f32                  lodHysteresis        = 0.15f;
-    bool                 enableMeshletCulling = true; // CPU (Primary) or GPU Task Shader (Mesh Shader) meshlet culling
-    GeometryPipelinePath geometryPath         = GeometryPipelinePath::Auto;
+    bool                 enableMeshletCulling  = true; // CPU (Primary), GPU Compute (GpuDriven) or Task Shader (Mesh Shader)
+    GeometryPipelinePath geometryPath          = GeometryPipelinePath::Auto;
+    bool                 forceIndirectFallback = false; // Force DrawIndexedIndirect instead of DrawIndexedIndirectCount
+    bool                 enableHiZCulling      = false;
+    bool                 enableTwoPhaseHiZ     = true;
+    bool                 freezeCullingCamera   = false;
 };
 
 struct ForwardPlusFrameMetrics {
@@ -194,6 +244,16 @@ struct ForwardPlusFrameMetrics {
     u32                                submittedMeshletDraws       = 0U;
     bool                               meshShaderPathActive        = false;
     u32                                submittedMeshTaskDispatches = 0U;
+    bool                               gpuDrivenPathActive                 = false;
+    u32                                submittedIndirectDraws              = 0U;
+    bool                               indirectMeshShaderPathActive        = false;
+    u32                                submittedIndirectMeshTaskDispatches = 0U;
+    bool                               hiZCullingActive                    = false;
+    bool                               hiZTwoPhaseActive           = false;
+    bool                               cullingCameraFrozen         = false;
+    u32                                hiZCulledMeshlets           = 0U;
+    u32                                hiZDisoccludedMeshlets      = 0U;
+    GpuCullStats                       gpuCullStats{};
     std::array<u32, kMaxMeshLodLevels> lodEntityCounts{};
     f64                                totalGpuTimeMs              = 0.0;
     std::vector<RgPassTiming>          passTimings{};
@@ -282,6 +342,11 @@ public:
     bool              IsInitialized() const noexcept { return m_initialized; }
     bool              SupportsWireframe() const noexcept { return m_forwardPlusPass.SupportsWireframe(); }
     bool              SupportsMeshShaderPath() const noexcept;
+    bool              SupportsIndirectMeshShaderPath() const noexcept;
+    bool              SupportsGpuDrivenPath() const noexcept;
+    bool              SupportsHiZCulling() const noexcept;
+    void              InvalidateHiZHistory() noexcept;
+    bool              ReadbackLatestGpuCullStats(GpuCullStats& outStats) const noexcept;
     u32               GetWidth() const noexcept { return m_width; }
     u32               GetHeight() const noexcept { return m_height; }
     u32               GetMeshCount() const noexcept { return static_cast<u32>(m_meshes.size()); }
@@ -342,6 +407,16 @@ private:
         u32                                submittedMeshletDraws       = 0U;
         bool                               meshShaderPathActive        = false;
         u32                                submittedMeshTaskDispatches = 0U;
+        bool                               gpuDrivenPathActive                 = false;
+        u32                                submittedIndirectDraws              = 0U;
+        bool                               indirectMeshShaderPathActive        = false;
+        u32                                submittedIndirectMeshTaskDispatches = 0U;
+        bool                               hiZCullingActive                    = false;
+        bool                               hiZTwoPhaseActive           = false;
+        bool                               cullingCameraFrozen         = false;
+        u32                                hiZCulledMeshlets           = 0U;
+        u32                                hiZDisoccludedMeshlets      = 0U;
+        GpuCullStats                       gpuCullStats{};
         std::array<u32, kMaxMeshLodLevels> lodEntityCounts{};
     };
 
@@ -363,6 +438,7 @@ private:
     bool CreateHdrTargets() noexcept;
     void DestroyHdrTargets() noexcept;
     void DestroyMeshShaderBuffers() noexcept;
+    bool FlushGlobalGeometryPool() noexcept;
     bool EnsureMeshShaderBuffersReady(u32 slot, u32 requiredObjectCount) noexcept;
     void AppendMeshletsToGlobalPool(std::span<const Vertex3D> vertices,
                                     std::span<const MeshletDescriptor> meshlets,
@@ -407,6 +483,8 @@ private:
     BindlessMaterialRegistry     m_materials{};
     ShadowMapPass                m_shadowPass{};
     ForwardPlusPass              m_forwardPlusPass{};
+    GpuCullingSystem             m_gpuCulling{};
+    HiZPyramidPass               m_hiZPass{};
     PostProcessPass              m_postProcess{};
     IblResources                 m_iblResources{};
 
@@ -434,24 +512,51 @@ private:
     std::vector<RegisteredMaterialRecord>          m_materialRecords{};
     std::unordered_map<u32, EntityLodCacheEntry>   m_entityLodCache{};
 
-    // Unified global geometry pool for opportunistic VK_EXT_mesh_shader path (4 GpuOnly SSBOs + per-frame objects SSBO)
+    // Unified global geometry pool shared by PrimaryVertexGpuDriven and OpportunisticMeshShader
     std::vector<Vertex3D>          m_globalVertices{};
+    std::vector<u32>               m_globalIndices{};
     std::vector<MeshletDescriptor> m_globalMeshlets{};
+    std::vector<u32>               m_globalMeshletFirstIndices{};
+    std::vector<GpuCullMeshInfo>   m_globalMeshInfos{};
     std::vector<u32>               m_globalMeshletVertices{};
     std::vector<u32>               m_globalMeshletTrianglesU32{};
     RhiBufferHandle                m_globalVertexBuffer{};
+    RhiBufferHandle                m_globalIndexBuffer{};
     RhiBufferHandle                m_globalMeshletBuffer{};
+    RhiBufferHandle                m_globalMeshletFirstIndexBuffer{};
+    RhiBufferHandle                m_globalMeshInfoBuffer{};
     RhiBufferHandle                m_globalMeshletVertexBuffer{};
     RhiBufferHandle                m_globalMeshletTriangleBuffer{};
     usize                          m_globalVertexBufferBytes          = 0U;
+    usize                          m_globalIndexBufferBytes           = 0U;
     usize                          m_globalMeshletBufferBytes         = 0U;
+    usize                          m_globalMeshletFirstIndexBytes     = 0U;
+    usize                          m_globalMeshInfoBufferBytes        = 0U;
     usize                          m_globalMeshletVertexBufferBytes   = 0U;
     usize                          m_globalMeshletTriangleBufferBytes = 0U;
     bool                           m_globalGeometryDirty              = false;
+    bool                           m_indirectMeshGeometryBound        = false;
 
     std::array<RhiBufferHandle, kRgMaxFramesInFlight> m_meshFrameObjectBuffers{};
     std::array<u32, kRgMaxFramesInFlight>             m_meshFrameObjectCapacities{};
     std::array<bool, kRgMaxFramesInFlight>            m_meshGeometryBindingNeedsUpdate{};
+    std::array<bool, kRgMaxFramesInFlight>            m_gpuDrivenSlotSubmitted{};
+    std::array<bool, kRgMaxFramesInFlight>            m_gpuDrivenPhase2Submitted{};
+    GpuCullStats                                      m_latestGpuCullStats{};
+    u32                                               m_lastGpuDrivenSlot          = 0U;
+    bool                                              m_hasGpuDrivenFrameSubmitted = false;
+
+    // Hi-Z temporal matrix history & Freeze Culling Camera snapshot
+    std::array<Mat4, kRgMaxFramesInFlight>            m_hiZSlotView{Mat4{1.0f}, Mat4{1.0f}};
+    std::array<Mat4, kRgMaxFramesInFlight>            m_hiZSlotProj{Mat4{1.0f}, Mat4{1.0f}};
+    Mat4                                              m_prevCullView{1.0f};
+    Mat4                                              m_prevCullProj{1.0f};
+    bool                                              m_hasPrevCullMatrix          = false;
+    u32                                               m_lastBuiltHiZSlot           = 0U;
+    bool                                              m_hasBuiltHiZSlot            = false;
+    bool                                              m_cullCameraFrozen           = false;
+    Camera                                            m_frozenCullCamera{};
+    Frustum                                           m_frozenCullFrustum{};
 
     // Reusable per-frame scratch vectors (zero heap allocations in steady state)
     std::vector<GpuLightData>                      m_localLightsScratch{};
@@ -459,6 +564,7 @@ private:
     std::vector<ShadowDrawItem>                    m_shadowItemsScratch{};
     std::vector<GpuMeshShaderDrawObject>           m_meshObjectsScratch{};
     std::vector<ForwardPlusMeshShaderDispatchItem> m_meshDispatchScratch{};
+    std::vector<GpuCullInstance>                   m_gpuCullInstancesScratch{};
     std::vector<u8>                                m_meshFrameUploadStaging{};
 };
 

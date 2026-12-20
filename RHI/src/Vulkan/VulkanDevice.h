@@ -236,8 +236,11 @@ public:
 
     PFN_vkCmdBeginDebugUtilsLabelEXT GetCmdBeginDebugUtilsLabelFn() const noexcept { return m_vkCmdBeginDebugUtilsLabelEXT; }
     PFN_vkCmdEndDebugUtilsLabelEXT   GetCmdEndDebugUtilsLabelFn() const noexcept { return m_vkCmdEndDebugUtilsLabelEXT; }
+    bool                             SupportsMultiDrawIndirect() const noexcept { return m_supportsMultiDrawIndirect; }
 #if defined(VK_EXT_MESH_SHADER_EXTENSION_NAME)
-    PFN_vkCmdDrawMeshTasksEXT        GetCmdDrawMeshTasksFn() const noexcept { return m_vkCmdDrawMeshTasksEXT; }
+    PFN_vkCmdDrawMeshTasksEXT              GetCmdDrawMeshTasksFn() const noexcept { return m_vkCmdDrawMeshTasksEXT; }
+    PFN_vkCmdDrawMeshTasksIndirectEXT      GetVkCmdDrawMeshTasksIndirectEXT() const noexcept { return m_vkCmdDrawMeshTasksIndirectEXT; }
+    PFN_vkCmdDrawMeshTasksIndirectCountEXT GetVkCmdDrawMeshTasksIndirectCountEXT() const noexcept { return m_vkCmdDrawMeshTasksIndirectCountEXT; }
 #endif
 
     const VulkanBufferEntry*              GetBufferEntry(RhiBufferHandle handle) const noexcept { return m_buffers.Get(handle); }
@@ -303,11 +306,14 @@ private:
     bool                     m_debugUtilsEnabled         = false;
     bool                     m_supportsSamplerAnisotropy = false;
     bool                     m_supportsImageCubeArray    = false;
+    bool                     m_supportsMultiDrawIndirect = false;
     f32                      m_maxSamplerAnisotropy      = 0.0f;
     PFN_vkCmdBeginDebugUtilsLabelEXT m_vkCmdBeginDebugUtilsLabelEXT = nullptr;
     PFN_vkCmdEndDebugUtilsLabelEXT   m_vkCmdEndDebugUtilsLabelEXT   = nullptr;
 #if defined(VK_EXT_MESH_SHADER_EXTENSION_NAME)
-    PFN_vkCmdDrawMeshTasksEXT        m_vkCmdDrawMeshTasksEXT        = nullptr;
+    PFN_vkCmdDrawMeshTasksEXT              m_vkCmdDrawMeshTasksEXT              = nullptr;
+    PFN_vkCmdDrawMeshTasksIndirectEXT      m_vkCmdDrawMeshTasksIndirectEXT      = nullptr;
+    PFN_vkCmdDrawMeshTasksIndirectCountEXT m_vkCmdDrawMeshTasksIndirectCountEXT = nullptr;
 #endif
     GpuCapabilities          m_gpuCaps{};
     usize                    m_allocatedGpuBytes         = 0;

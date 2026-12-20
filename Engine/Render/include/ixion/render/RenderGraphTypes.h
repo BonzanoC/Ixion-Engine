@@ -55,7 +55,7 @@ enum class RgBufferUsage : u8 {
     UniformCompute,
     StorageReadVertex,
     StorageReadFragment,
-    StorageReadGraphics,
+    StorageReadGraphics,     // AllGraphics / ShaderRead (Task, Mesh, Vertex, Fragment)
     StorageReadMeshPipeline,
     StorageReadCompute,
     StorageWriteCompute,
@@ -63,8 +63,11 @@ enum class RgBufferUsage : u8 {
     Vertex,
     Index,
     Indirect,
+    IndirectRead,
     TransferSrc,
-    TransferDst
+    TransferDst,
+    TransferRead,
+    TransferWrite
 };
 
 constexpr u32 kRgMaxPasses         = 64U;

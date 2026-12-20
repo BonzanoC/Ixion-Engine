@@ -56,6 +56,7 @@ bool NullRhiCommandList::Begin() noexcept {
     m_inRenderPass            = false;
     m_drawCount               = 0;
     m_meshTaskCount           = 0;
+    m_indirectDrawCount       = 0;
     m_debugLabelDepth         = 0;
     m_recordedDebugLabelCount = 0;
     m_boundGraphicsPipeline   = {};
@@ -194,6 +195,100 @@ void NullRhiCommandList::DrawMeshTasks(u32 groupCountX, u32 groupCountY, u32 gro
     }
     ++m_drawCount;
     ++m_meshTaskCount;
+}
+
+void NullRhiCommandList::DrawIndexedIndirect(RhiBufferHandle indirectBuffer,
+                                             usize offsetBytes,
+                                             u32 drawCount,
+                                             u32 strideBytes) noexcept {
+    if (!m_recording || !m_inRenderPass || m_device == nullptr) {
+        return;
+    }
+    if (!m_boundGraphicsPipeline.IsValid() ||
+        !m_device->IsPipelineBindPoint(m_boundGraphicsPipeline, RhiPipelineBindPoint::Graphics) ||
+        m_device->IsMeshPipeline(m_boundGraphicsPipeline)) {
+        return;
+    }
+    if (!m_device->ValidateIndirectBufferRange(
+            indirectBuffer, offsetBytes, drawCount, strideBytes, sizeof(RhiDrawIndexedIndirectCommand))) {
+        return;
+    }
+    ++m_drawCount;
+    ++m_indirectDrawCount;
+}
+
+void NullRhiCommandList::DrawIndexedIndirectCount(RhiBufferHandle indirectBuffer,
+                                                  usize offsetBytes,
+                                                  RhiBufferHandle countBuffer,
+                                                  usize countBufferOffsetBytes,
+                                                  u32 maxDrawCount,
+                                                  u32 strideBytes) noexcept {
+    if (!m_recording || !m_inRenderPass || m_device == nullptr) {
+        return;
+    }
+    if (!m_device->GetGpuCapabilities().supportsDrawIndirectCount) {
+        return;
+    }
+    if (!m_boundGraphicsPipeline.IsValid() ||
+        !m_device->IsPipelineBindPoint(m_boundGraphicsPipeline, RhiPipelineBindPoint::Graphics) ||
+        m_device->IsMeshPipeline(m_boundGraphicsPipeline)) {
+        return;
+    }
+    if (!m_device->ValidateIndirectBufferRange(
+            indirectBuffer, offsetBytes, maxDrawCount, strideBytes, sizeof(RhiDrawIndexedIndirectCommand))) {
+        return;
+    }
+    if (!m_device->ValidateIndirectCountBuffer(countBuffer, countBufferOffsetBytes)) {
+        return;
+    }
+    ++m_drawCount;
+    ++m_indirectDrawCount;
+}
+
+void NullRhiCommandList::DrawMeshTasksIndirect(RhiBufferHandle indirectBuffer,
+                                               usize offsetBytes,
+                                               u32 drawCount,
+                                               u32 strideBytes) noexcept {
+    if (!m_recording || !m_inRenderPass || m_device == nullptr) {
+        return;
+    }
+    if (!m_boundGraphicsPipeline.IsValid() || !m_device->IsMeshPipeline(m_boundGraphicsPipeline)) {
+        return;
+    }
+    if (!m_device->ValidateIndirectBufferRange(
+            indirectBuffer, offsetBytes, drawCount, strideBytes, sizeof(RhiDrawMeshTasksIndirectCommand))) {
+        return;
+    }
+    ++m_drawCount;
+    ++m_meshTaskCount;
+    ++m_indirectDrawCount;
+}
+
+void NullRhiCommandList::DrawMeshTasksIndirectCount(RhiBufferHandle indirectBuffer,
+                                                    usize offsetBytes,
+                                                    RhiBufferHandle countBuffer,
+                                                    usize countBufferOffsetBytes,
+                                                    u32 maxDrawCount,
+                                                    u32 strideBytes) noexcept {
+    if (!m_recording || !m_inRenderPass || m_device == nullptr) {
+        return;
+    }
+    if (!m_device->GetGpuCapabilities().supportsDrawIndirectCount) {
+        return;
+    }
+    if (!m_boundGraphicsPipeline.IsValid() || !m_device->IsMeshPipeline(m_boundGraphicsPipeline)) {
+        return;
+    }
+    if (!m_device->ValidateIndirectBufferRange(
+            indirectBuffer, offsetBytes, maxDrawCount, strideBytes, sizeof(RhiDrawMeshTasksIndirectCommand))) {
+        return;
+    }
+    if (!m_device->ValidateIndirectCountBuffer(countBuffer, countBufferOffsetBytes)) {
+        return;
+    }
+    ++m_drawCount;
+    ++m_meshTaskCount;
+    ++m_indirectDrawCount;
 }
 
 void NullRhiCommandList::SetDepthBias(f32 constantFactor, f32 clamp, f32 slopeFactor) noexcept {
@@ -368,11 +463,12 @@ NullRhiDevice::NullRhiDevice(const RhiDeviceDesc& desc) noexcept
     : m_commandList(this)
 {
     (void)desc;
-    m_gpuCaps.probed                = false;
-    m_gpuCaps.supportsMeshShaders   = true;
-    m_gpuCaps.supportsWireframe     = true;
-    m_gpuCaps.supportsBcCompression = true;
-    m_gpuCaps.supportsAstcLdr       = true;
+    m_gpuCaps.probed                    = false;
+    m_gpuCaps.supportsDrawIndirectCount = true;
+    m_gpuCaps.supportsMeshShaders       = true;
+    m_gpuCaps.supportsWireframe         = true;
+    m_gpuCaps.supportsBcCompression     = true;
+    m_gpuCaps.supportsAstcLdr           = true;
     IX_LOG_INFO("RHI", "NullRhiDevice initialized (headless / validation backend).");
 }
 
@@ -715,6 +811,10 @@ bool NullRhiDevice::UpdateDescriptorSet(const RhiDescriptorWrite& write) noexcep
             if (write.mipLevel >= texEntry->mipLevels || write.baseArrayLayer >= texEntry->arrayLayers) {
                 return false;
             }
+            if (write.mipLevelCount != kAllSubresources &&
+                write.mipLevelCount > (texEntry->mipLevels - write.mipLevel)) {
+                return false;
+            }
             if (write.arrayLayerCount != kAllSubresources &&
                 write.arrayLayerCount > (texEntry->arrayLayers - write.baseArrayLayer)) {
                 return false;
@@ -729,6 +829,9 @@ bool NullRhiDevice::UpdateDescriptorSet(const RhiDescriptorWrite& write) noexcep
                 return false;
             }
             if (write.mipLevel >= texEntry->mipLevels || write.baseArrayLayer >= texEntry->arrayLayers) {
+                return false;
+            }
+            if (write.mipLevelCount != kAllSubresources && write.mipLevelCount != 1U) {
                 return false;
             }
             if (write.arrayLayerCount != kAllSubresources &&
@@ -1167,6 +1270,49 @@ bool NullRhiDevice::ValidateQueryPoolRange(RhiQueryPoolHandle pool, u32 firstQue
 bool NullRhiDevice::ValidateWriteTimestamp(RhiQueryPoolHandle pool, u32 queryIndex) const noexcept {
     const NullQueryPoolEntry* entry = m_queryPools.Get(pool);
     return entry != nullptr && queryIndex < entry->queryCount;
+}
+
+bool NullRhiDevice::ValidateIndirectBufferRange(RhiBufferHandle buffer,
+                                                usize offsetBytes,
+                                                u32 drawCount,
+                                                u32 strideBytes,
+                                                usize commandSizeBytes) const noexcept {
+    const NullBufferEntry* entry = m_buffers.Get(buffer);
+    if (entry == nullptr || !HasFlag(entry->usage, RhiBufferUsage::Indirect)) {
+        return false;
+    }
+    if (drawCount == 0U || strideBytes < commandSizeBytes ||
+        (strideBytes % 4U) != 0U || (offsetBytes % 4U) != 0U) {
+        return false;
+    }
+    if (offsetBytes > entry->sizeBytes) {
+        return false;
+    }
+    const usize remaining = entry->sizeBytes - offsetBytes;
+    if (remaining < commandSizeBytes) {
+        return false;
+    }
+    const u64 spanAfterFirst = static_cast<u64>(drawCount - 1U) * static_cast<u64>(strideBytes);
+    if (spanAfterFirst > static_cast<u64>(remaining - commandSizeBytes)) {
+        return false;
+    }
+    return true;
+}
+
+bool NullRhiDevice::ValidateIndirectCountBuffer(RhiBufferHandle countBuffer,
+                                                usize countBufferOffsetBytes) const noexcept {
+    const NullBufferEntry* entry = m_buffers.Get(countBuffer);
+    if (entry == nullptr || !HasFlag(entry->usage, RhiBufferUsage::Indirect)) {
+        return false;
+    }
+    if ((countBufferOffsetBytes % 4U) != 0U) {
+        return false;
+    }
+    if (countBufferOffsetBytes > entry->sizeBytes ||
+        (entry->sizeBytes - countBufferOffsetBytes) < sizeof(u32)) {
+        return false;
+    }
+    return true;
 }
 
 } // namespace ixion

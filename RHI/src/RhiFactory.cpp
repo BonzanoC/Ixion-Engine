@@ -43,6 +43,7 @@ const char* ToString(RhiFormat format) noexcept {
         case RhiFormat::RGBA16_FLOAT:       return "RGBA16_FLOAT";
         case RhiFormat::R16G16_FLOAT:       return "R16G16_FLOAT";
         case RhiFormat::RGBA32_FLOAT:       return "RGBA32_FLOAT";
+        case RhiFormat::R32_FLOAT:          return "R32_FLOAT";
         case RhiFormat::BC7_SRGB:           return "BC7_SRGB";
         case RhiFormat::BC7_UNORM:          return "BC7_UNORM";
         case RhiFormat::ASTC_4x4_SRGB:      return "ASTC_4x4_SRGB";
@@ -105,6 +106,7 @@ usize ComputeTextureMipSizeBytes(RhiFormat format, u32 width, u32 height) noexce
         case RhiFormat::D32_FLOAT:
         case RhiFormat::D24_UNORM_S8_UINT:
         case RhiFormat::R16G16_FLOAT:
+        case RhiFormat::R32_FLOAT:
             bytesPerUnit = 4U;
             break;
         case RhiFormat::R32G32_FLOAT:

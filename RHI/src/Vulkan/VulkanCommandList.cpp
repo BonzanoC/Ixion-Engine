@@ -4,9 +4,74 @@
 #include "ixion/core/Log.h"
 
 #include <array>
+#include <cstddef>
 #include <vector>
 
 namespace ixion {
+namespace {
+
+static_assert(sizeof(RhiDrawIndexedIndirectCommand) == sizeof(VkDrawIndexedIndirectCommand),
+              "RhiDrawIndexedIndirectCommand size must match VkDrawIndexedIndirectCommand");
+static_assert(offsetof(RhiDrawIndexedIndirectCommand, indexCount) == offsetof(VkDrawIndexedIndirectCommand, indexCount) &&
+                  offsetof(RhiDrawIndexedIndirectCommand, instanceCount) == offsetof(VkDrawIndexedIndirectCommand, instanceCount) &&
+                  offsetof(RhiDrawIndexedIndirectCommand, firstIndex) == offsetof(VkDrawIndexedIndirectCommand, firstIndex) &&
+                  offsetof(RhiDrawIndexedIndirectCommand, vertexOffset) == offsetof(VkDrawIndexedIndirectCommand, vertexOffset) &&
+                  offsetof(RhiDrawIndexedIndirectCommand, firstInstance) == offsetof(VkDrawIndexedIndirectCommand, firstInstance),
+              "RhiDrawIndexedIndirectCommand layout must match VkDrawIndexedIndirectCommand");
+
+#if defined(VK_EXT_MESH_SHADER_EXTENSION_NAME)
+static_assert(sizeof(RhiDrawMeshTasksIndirectCommand) == sizeof(VkDrawMeshTasksIndirectCommandEXT),
+              "RhiDrawMeshTasksIndirectCommand size must match VkDrawMeshTasksIndirectCommandEXT");
+static_assert(offsetof(RhiDrawMeshTasksIndirectCommand, groupCountX) == offsetof(VkDrawMeshTasksIndirectCommandEXT, groupCountX) &&
+                  offsetof(RhiDrawMeshTasksIndirectCommand, groupCountY) == offsetof(VkDrawMeshTasksIndirectCommandEXT, groupCountY) &&
+                  offsetof(RhiDrawMeshTasksIndirectCommand, groupCountZ) == offsetof(VkDrawMeshTasksIndirectCommandEXT, groupCountZ),
+              "RhiDrawMeshTasksIndirectCommand layout must match VkDrawMeshTasksIndirectCommandEXT");
+#endif
+
+bool ValidateIndirectBufferRange(const VulkanBufferEntry* entry,
+                                 usize offsetBytes,
+                                 u32 drawCount,
+                                 u32 strideBytes,
+                                 usize commandSizeBytes) noexcept {
+    if (entry == nullptr || entry->buffer == VK_NULL_HANDLE ||
+        !HasFlag(entry->usage, RhiBufferUsage::Indirect)) {
+        return false;
+    }
+    if (drawCount == 0U || strideBytes < commandSizeBytes ||
+        (strideBytes % 4U) != 0U || (offsetBytes % 4U) != 0U) {
+        return false;
+    }
+    if (offsetBytes > entry->sizeBytes) {
+        return false;
+    }
+    const usize remaining = entry->sizeBytes - offsetBytes;
+    if (remaining < commandSizeBytes) {
+        return false;
+    }
+    const u64 spanAfterFirst = static_cast<u64>(drawCount - 1U) * static_cast<u64>(strideBytes);
+    if (spanAfterFirst > static_cast<u64>(remaining - commandSizeBytes)) {
+        return false;
+    }
+    return true;
+}
+
+bool ValidateIndirectCountBuffer(const VulkanBufferEntry* entry,
+                                 usize countBufferOffsetBytes) noexcept {
+    if (entry == nullptr || entry->buffer == VK_NULL_HANDLE ||
+        !HasFlag(entry->usage, RhiBufferUsage::Indirect)) {
+        return false;
+    }
+    if ((countBufferOffsetBytes % 4U) != 0U) {
+        return false;
+    }
+    if (countBufferOffsetBytes > entry->sizeBytes ||
+        (entry->sizeBytes - countBufferOffsetBytes) < sizeof(u32)) {
+        return false;
+    }
+    return true;
+}
+
+} // namespace
 
 VulkanCommandList::VulkanCommandList(VulkanDevice& device) noexcept
     : m_device(device)
@@ -513,6 +578,211 @@ void VulkanCommandList::DrawMeshTasks(u32 groupCountX, u32 groupCountY, u32 grou
     }
 
     drawMeshFn(m_commandBuffers[m_currentSlot], groupCountX, groupCountY, groupCountZ);
+#endif
+}
+
+void VulkanCommandList::DrawIndexedIndirect(RhiBufferHandle indirectBuffer,
+                                            usize offsetBytes,
+                                            u32 drawCount,
+                                            u32 strideBytes) noexcept {
+    if (!m_recording || !m_inRenderPass) {
+        return;
+    }
+
+    const VulkanPipelineEntry* pipeEntry = m_device.GetPipelineEntry(m_boundGraphicsPipeline);
+    if (pipeEntry == nullptr || pipeEntry->pipeline == VK_NULL_HANDLE ||
+        pipeEntry->bindPoint != RhiPipelineBindPoint::Graphics || pipeEntry->isMeshPipeline) {
+        IX_LOG_WARN("Vulkan", "DrawIndexedIndirect rejected: valid non-mesh graphics pipeline must be bound.");
+        return;
+    }
+
+    const VulkanBufferEntry* indirectEntry = m_device.GetBufferEntry(indirectBuffer);
+    if (!ValidateIndirectBufferRange(indirectEntry, offsetBytes, drawCount, strideBytes,
+                                     sizeof(RhiDrawIndexedIndirectCommand))) {
+        IX_LOG_WARN("Vulkan", "DrawIndexedIndirect rejected: invalid indirect buffer, alignment, stride, or range.");
+        return;
+    }
+
+    VkCommandBuffer cmd = m_commandBuffers[m_currentSlot];
+    if (drawCount > 1U && !m_device.SupportsMultiDrawIndirect()) {
+        IX_LOG_WARN("Vulkan", "DrawIndexedIndirect: multiDrawIndirect unsupported; falling back to %u single-draw calls.",
+                    drawCount);
+        for (u32 i = 0U; i < drawCount; ++i) {
+            const VkDeviceSize drawOffset =
+                static_cast<VkDeviceSize>(offsetBytes) +
+                static_cast<VkDeviceSize>(i) * static_cast<VkDeviceSize>(strideBytes);
+            vkCmdDrawIndexedIndirect(cmd, indirectEntry->buffer, drawOffset, 1U, strideBytes);
+        }
+        return;
+    }
+
+    vkCmdDrawIndexedIndirect(cmd,
+                             indirectEntry->buffer,
+                             static_cast<VkDeviceSize>(offsetBytes),
+                             drawCount,
+                             strideBytes);
+}
+
+void VulkanCommandList::DrawIndexedIndirectCount(RhiBufferHandle indirectBuffer,
+                                                 usize offsetBytes,
+                                                 RhiBufferHandle countBuffer,
+                                                 usize countBufferOffsetBytes,
+                                                 u32 maxDrawCount,
+                                                 u32 strideBytes) noexcept {
+    if (!m_recording || !m_inRenderPass) {
+        return;
+    }
+
+    if (!m_device.GetGpuCapabilities().supportsDrawIndirectCount) {
+        IX_LOG_WARN("Vulkan", "DrawIndexedIndirectCount rejected: GPU does not support drawIndirectCount.");
+        return;
+    }
+
+    const VulkanPipelineEntry* pipeEntry = m_device.GetPipelineEntry(m_boundGraphicsPipeline);
+    if (pipeEntry == nullptr || pipeEntry->pipeline == VK_NULL_HANDLE ||
+        pipeEntry->bindPoint != RhiPipelineBindPoint::Graphics || pipeEntry->isMeshPipeline) {
+        IX_LOG_WARN("Vulkan", "DrawIndexedIndirectCount rejected: valid non-mesh graphics pipeline must be bound.");
+        return;
+    }
+
+    const VulkanBufferEntry* indirectEntry = m_device.GetBufferEntry(indirectBuffer);
+    if (!ValidateIndirectBufferRange(indirectEntry, offsetBytes, maxDrawCount, strideBytes,
+                                     sizeof(RhiDrawIndexedIndirectCommand))) {
+        IX_LOG_WARN("Vulkan", "DrawIndexedIndirectCount rejected: invalid indirect buffer, alignment, stride, or range.");
+        return;
+    }
+
+    const VulkanBufferEntry* countEntry = m_device.GetBufferEntry(countBuffer);
+    if (!ValidateIndirectCountBuffer(countEntry, countBufferOffsetBytes)) {
+        IX_LOG_WARN("Vulkan", "DrawIndexedIndirectCount rejected: invalid count buffer, alignment, or range.");
+        return;
+    }
+
+    vkCmdDrawIndexedIndirectCount(m_commandBuffers[m_currentSlot],
+                                  indirectEntry->buffer,
+                                  static_cast<VkDeviceSize>(offsetBytes),
+                                  countEntry->buffer,
+                                  static_cast<VkDeviceSize>(countBufferOffsetBytes),
+                                  maxDrawCount,
+                                  strideBytes);
+}
+
+void VulkanCommandList::DrawMeshTasksIndirect(RhiBufferHandle indirectBuffer,
+                                              usize offsetBytes,
+                                              u32 drawCount,
+                                              u32 strideBytes) noexcept {
+#if !defined(VK_EXT_MESH_SHADER_EXTENSION_NAME)
+    (void)indirectBuffer;
+    (void)offsetBytes;
+    (void)drawCount;
+    (void)strideBytes;
+    IX_LOG_WARN("Vulkan", "DrawMeshTasksIndirect unavailable: VK_EXT_mesh_shader headers not present.");
+    return;
+#else
+    if (!m_recording || !m_inRenderPass) {
+        return;
+    }
+
+    const VulkanPipelineEntry* pipeEntry = m_device.GetPipelineEntry(m_boundGraphicsPipeline);
+    if (pipeEntry == nullptr || pipeEntry->pipeline == VK_NULL_HANDLE ||
+        pipeEntry->bindPoint != RhiPipelineBindPoint::Graphics || !pipeEntry->isMeshPipeline) {
+        IX_LOG_WARN("Vulkan", "DrawMeshTasksIndirect rejected: valid mesh pipeline must be bound.");
+        return;
+    }
+
+    const PFN_vkCmdDrawMeshTasksIndirectEXT drawMeshIndirectFn = m_device.GetVkCmdDrawMeshTasksIndirectEXT();
+    if (drawMeshIndirectFn == nullptr) {
+        IX_LOG_WARN("Vulkan", "DrawMeshTasksIndirect unavailable: vkCmdDrawMeshTasksIndirectEXT not resolved.");
+        return;
+    }
+
+    const VulkanBufferEntry* indirectEntry = m_device.GetBufferEntry(indirectBuffer);
+    if (!ValidateIndirectBufferRange(indirectEntry, offsetBytes, drawCount, strideBytes,
+                                     sizeof(RhiDrawMeshTasksIndirectCommand))) {
+        IX_LOG_WARN("Vulkan", "DrawMeshTasksIndirect rejected: invalid indirect buffer, alignment, stride, or range.");
+        return;
+    }
+
+    VkCommandBuffer cmd = m_commandBuffers[m_currentSlot];
+    if (drawCount > 1U && !m_device.SupportsMultiDrawIndirect()) {
+        IX_LOG_WARN("Vulkan", "DrawMeshTasksIndirect: multiDrawIndirect unsupported; falling back to %u single-draw calls.",
+                    drawCount);
+        for (u32 i = 0U; i < drawCount; ++i) {
+            const VkDeviceSize drawOffset =
+                static_cast<VkDeviceSize>(offsetBytes) +
+                static_cast<VkDeviceSize>(i) * static_cast<VkDeviceSize>(strideBytes);
+            drawMeshIndirectFn(cmd, indirectEntry->buffer, drawOffset, 1U, strideBytes);
+        }
+        return;
+    }
+
+    drawMeshIndirectFn(cmd,
+                       indirectEntry->buffer,
+                       static_cast<VkDeviceSize>(offsetBytes),
+                       drawCount,
+                       strideBytes);
+#endif
+}
+
+void VulkanCommandList::DrawMeshTasksIndirectCount(RhiBufferHandle indirectBuffer,
+                                                   usize offsetBytes,
+                                                   RhiBufferHandle countBuffer,
+                                                   usize countBufferOffsetBytes,
+                                                   u32 maxDrawCount,
+                                                   u32 strideBytes) noexcept {
+#if !defined(VK_EXT_MESH_SHADER_EXTENSION_NAME)
+    (void)indirectBuffer;
+    (void)offsetBytes;
+    (void)countBuffer;
+    (void)countBufferOffsetBytes;
+    (void)maxDrawCount;
+    (void)strideBytes;
+    IX_LOG_WARN("Vulkan", "DrawMeshTasksIndirectCount unavailable: VK_EXT_mesh_shader headers not present.");
+    return;
+#else
+    if (!m_recording || !m_inRenderPass) {
+        return;
+    }
+
+    if (!m_device.GetGpuCapabilities().supportsDrawIndirectCount) {
+        IX_LOG_WARN("Vulkan", "DrawMeshTasksIndirectCount rejected: GPU does not support drawIndirectCount.");
+        return;
+    }
+
+    const VulkanPipelineEntry* pipeEntry = m_device.GetPipelineEntry(m_boundGraphicsPipeline);
+    if (pipeEntry == nullptr || pipeEntry->pipeline == VK_NULL_HANDLE ||
+        pipeEntry->bindPoint != RhiPipelineBindPoint::Graphics || !pipeEntry->isMeshPipeline) {
+        IX_LOG_WARN("Vulkan", "DrawMeshTasksIndirectCount rejected: valid mesh pipeline must be bound.");
+        return;
+    }
+
+    const PFN_vkCmdDrawMeshTasksIndirectCountEXT drawMeshIndirectCountFn =
+        m_device.GetVkCmdDrawMeshTasksIndirectCountEXT();
+    if (drawMeshIndirectCountFn == nullptr) {
+        IX_LOG_WARN("Vulkan", "DrawMeshTasksIndirectCount unavailable: vkCmdDrawMeshTasksIndirectCountEXT not resolved.");
+        return;
+    }
+
+    const VulkanBufferEntry* indirectEntry = m_device.GetBufferEntry(indirectBuffer);
+    if (!ValidateIndirectBufferRange(indirectEntry, offsetBytes, maxDrawCount, strideBytes,
+                                     sizeof(RhiDrawMeshTasksIndirectCommand))) {
+        IX_LOG_WARN("Vulkan", "DrawMeshTasksIndirectCount rejected: invalid indirect buffer, alignment, stride, or range.");
+        return;
+    }
+
+    const VulkanBufferEntry* countEntry = m_device.GetBufferEntry(countBuffer);
+    if (!ValidateIndirectCountBuffer(countEntry, countBufferOffsetBytes)) {
+        IX_LOG_WARN("Vulkan", "DrawMeshTasksIndirectCount rejected: invalid count buffer, alignment, or range.");
+        return;
+    }
+
+    drawMeshIndirectCountFn(m_commandBuffers[m_currentSlot],
+                            indirectEntry->buffer,
+                            static_cast<VkDeviceSize>(offsetBytes),
+                            countEntry->buffer,
+                            static_cast<VkDeviceSize>(countBufferOffsetBytes),
+                            maxDrawCount,
+                            strideBytes);
 #endif
 }
 

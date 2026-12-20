@@ -30,13 +30,23 @@ struct ImGuiContext;
 namespace ixion {
 
 struct EditorLaunchOptions {
-    std::string        projectPath{};
-    std::string        scenePath{};
-    std::string        hdrPath{};
+    std::string          projectPath{};
+    std::string          scenePath{};
+    std::string          hdrPath{};
     TierConfigOverride   tierOverride{};
-    bool                 startWireframe      = false;
-    GeometryPipelinePath initialGeometryPath = GeometryPipelinePath::Auto;
-    u64                  maxFrames           = 0ULL; // 0 == interactive until closed
+    bool                 startWireframe        = false;
+    bool                 startStressScene      = false;
+    bool                 enableHiZ             = false;
+    bool                 disableTwoPhase       = false;
+    bool                 forceIndirectFallback = false;
+    bool                 freezeCull            = false;
+#if defined(NDEBUG)
+    bool                 enableValidation      = false;
+#else
+    bool                 enableValidation      = true;
+#endif
+    GeometryPipelinePath initialGeometryPath   = GeometryPipelinePath::Auto;
+    u64                  maxFrames             = 0ULL; // 0 == interactive until closed
 };
 
 class EditorApp {
@@ -102,6 +112,7 @@ private:
     void SyncSerializedMaterialsMetadata() noexcept;
 
     void LoadProceduralCalibrationScene() noexcept;
+    void LoadIndustrialStressScene() noexcept;
     bool LoadExternalGltfScene(const std::string& path) noexcept;
     bool LoadEnvironmentHdr(const std::string& path) noexcept;
     bool SaveCurrentSceneToFile(const std::string& path) noexcept;

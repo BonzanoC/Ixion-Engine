@@ -7,7 +7,10 @@ add_library(IxionRender STATIC
     src/IblBuilder.cpp
     src/ShadowMapPass.cpp
     src/PostProcessPass.cpp
+    src/GpuCullingSystem.cpp
+    src/HiZPyramidPass.cpp
     src/ForwardPlusRenderer.cpp
+    src/IndustrialStressScene.cpp
 )
 
 add_library(Ixion::Render ALIAS IxionRender)
@@ -61,6 +64,13 @@ if (IXION_USE_VULKAN AND IXION_RENDER_GLSLC_EXECUTABLE)
     set(IXION_MESHLET_TASK_SPV    "${IXION_RENDER_SHADER_OUT_DIR}/meshlet_opportunistic.task.spv")
     set(IXION_MESHLET_MESH_SPV    "${IXION_RENDER_SHADER_OUT_DIR}/meshlet_opportunistic.mesh.spv")
     set(IXION_MESHLET_DEPTH_SPV   "${IXION_RENDER_SHADER_OUT_DIR}/meshlet_depth.mesh.spv")
+    set(IXION_GPU_CULL_COMP_SPV   "${IXION_RENDER_SHADER_OUT_DIR}/gpu_cull_meshlets.comp.spv")
+    set(IXION_GPU_DRIVEN_VERT_SPV "${IXION_RENDER_SHADER_OUT_DIR}/forward_plus_gpu_driven.vert.spv")
+    set(IXION_GPU_DRIVEN_DEPTH_SPV "${IXION_RENDER_SHADER_OUT_DIR}/depth_prepass_gpu_driven.vert.spv")
+    set(IXION_HIZ_DOWNSAMPLE_SPV   "${IXION_RENDER_SHADER_OUT_DIR}/hiz_downsample.comp.spv")
+    set(IXION_MESHLET_IND_TASK_SPV  "${IXION_RENDER_SHADER_OUT_DIR}/meshlet_indirect.task.spv")
+    set(IXION_MESHLET_IND_MESH_SPV  "${IXION_RENDER_SHADER_OUT_DIR}/meshlet_indirect.mesh.spv")
+    set(IXION_MESHLET_IND_DEPTH_SPV "${IXION_RENDER_SHADER_OUT_DIR}/meshlet_indirect_depth.mesh.spv")
 
     add_custom_command(
         OUTPUT "${IXION_CLUSTER_BUILD_SPV}"
@@ -195,6 +205,55 @@ if (IXION_USE_VULKAN AND IXION_RENDER_GLSLC_EXECUTABLE)
         COMMENT "Compiling meshlet_depth.mesh to SPIR-V 1.6 (vulkan1.3)"
     )
 
+    add_custom_command(
+        OUTPUT "${IXION_GPU_CULL_COMP_SPV}"
+        COMMAND "${IXION_RENDER_GLSLC_EXECUTABLE}" --target-env=vulkan1.3 "${CMAKE_CURRENT_SOURCE_DIR}/Shaders/gpu_cull_meshlets.comp" -o "${IXION_GPU_CULL_COMP_SPV}"
+        DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/Shaders/gpu_cull_meshlets.comp"
+        COMMENT "Compiling gpu_cull_meshlets.comp to SPIR-V 1.6 (vulkan1.3)"
+    )
+
+    add_custom_command(
+        OUTPUT "${IXION_GPU_DRIVEN_VERT_SPV}"
+        COMMAND "${IXION_RENDER_GLSLC_EXECUTABLE}" --target-env=vulkan1.3 "${CMAKE_CURRENT_SOURCE_DIR}/Shaders/forward_plus_gpu_driven.vert" -o "${IXION_GPU_DRIVEN_VERT_SPV}"
+        DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/Shaders/forward_plus_gpu_driven.vert"
+        COMMENT "Compiling forward_plus_gpu_driven.vert to SPIR-V 1.6 (vulkan1.3)"
+    )
+
+    add_custom_command(
+        OUTPUT "${IXION_GPU_DRIVEN_DEPTH_SPV}"
+        COMMAND "${IXION_RENDER_GLSLC_EXECUTABLE}" --target-env=vulkan1.3 "${CMAKE_CURRENT_SOURCE_DIR}/Shaders/depth_prepass_gpu_driven.vert" -o "${IXION_GPU_DRIVEN_DEPTH_SPV}"
+        DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/Shaders/depth_prepass_gpu_driven.vert"
+        COMMENT "Compiling depth_prepass_gpu_driven.vert to SPIR-V 1.6 (vulkan1.3)"
+    )
+
+    add_custom_command(
+        OUTPUT "${IXION_HIZ_DOWNSAMPLE_SPV}"
+        COMMAND "${IXION_RENDER_GLSLC_EXECUTABLE}" --target-env=vulkan1.3 "${CMAKE_CURRENT_SOURCE_DIR}/Shaders/hiz_downsample.comp" -o "${IXION_HIZ_DOWNSAMPLE_SPV}"
+        DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/Shaders/hiz_downsample.comp"
+        COMMENT "Compiling hiz_downsample.comp to SPIR-V 1.6 (vulkan1.3)"
+    )
+
+    add_custom_command(
+        OUTPUT "${IXION_MESHLET_IND_TASK_SPV}"
+        COMMAND "${IXION_RENDER_GLSLC_EXECUTABLE}" --target-env=vulkan1.3 -fshader-stage=task "${CMAKE_CURRENT_SOURCE_DIR}/Shaders/meshlet_indirect.task" -o "${IXION_MESHLET_IND_TASK_SPV}"
+        DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/Shaders/meshlet_indirect.task"
+        COMMENT "Compiling meshlet_indirect.task to SPIR-V 1.6 (vulkan1.3)"
+    )
+
+    add_custom_command(
+        OUTPUT "${IXION_MESHLET_IND_MESH_SPV}"
+        COMMAND "${IXION_RENDER_GLSLC_EXECUTABLE}" --target-env=vulkan1.3 -fshader-stage=mesh "${CMAKE_CURRENT_SOURCE_DIR}/Shaders/meshlet_indirect.mesh" -o "${IXION_MESHLET_IND_MESH_SPV}"
+        DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/Shaders/meshlet_indirect.mesh"
+        COMMENT "Compiling meshlet_indirect.mesh to SPIR-V 1.6 (vulkan1.3)"
+    )
+
+    add_custom_command(
+        OUTPUT "${IXION_MESHLET_IND_DEPTH_SPV}"
+        COMMAND "${IXION_RENDER_GLSLC_EXECUTABLE}" --target-env=vulkan1.3 -fshader-stage=mesh "${CMAKE_CURRENT_SOURCE_DIR}/Shaders/meshlet_indirect_depth.mesh" -o "${IXION_MESHLET_IND_DEPTH_SPV}"
+        DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/Shaders/meshlet_indirect_depth.mesh"
+        COMMENT "Compiling meshlet_indirect_depth.mesh to SPIR-V 1.6 (vulkan1.3)"
+    )
+
     add_custom_target(IxionRenderShaders
         DEPENDS
             "${IXION_CLUSTER_BUILD_SPV}"
@@ -216,6 +275,13 @@ if (IXION_USE_VULKAN AND IXION_RENDER_GLSLC_EXECUTABLE)
             "${IXION_MESHLET_TASK_SPV}"
             "${IXION_MESHLET_MESH_SPV}"
             "${IXION_MESHLET_DEPTH_SPV}"
+            "${IXION_GPU_CULL_COMP_SPV}"
+            "${IXION_GPU_DRIVEN_VERT_SPV}"
+            "${IXION_GPU_DRIVEN_DEPTH_SPV}"
+            "${IXION_HIZ_DOWNSAMPLE_SPV}"
+            "${IXION_MESHLET_IND_TASK_SPV}"
+            "${IXION_MESHLET_IND_MESH_SPV}"
+            "${IXION_MESHLET_IND_DEPTH_SPV}"
     )
 
     add_dependencies(IxionRender IxionRenderShaders)

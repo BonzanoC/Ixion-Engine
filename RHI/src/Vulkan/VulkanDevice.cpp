@@ -435,7 +435,7 @@ VulkanDevice::VulkanDevice(const RhiDeviceDesc& desc) noexcept {
         return;
     }
 
-    IX_LOG_INFO("RHI", "VulkanDevice initialized (queueFamily=%u, deviceType=%s, validation=%s, debugUtils=%s, VMA=ON, mem=%s, bindless=%s(max=%u), timestamps=%s(period=%.2fns), wireframe=%s, BC=%s, ASTC=%s, meshShader=%s).",
+    IX_LOG_INFO("RHI", "VulkanDevice initialized (queueFamily=%u, deviceType=%s, validation=%s, debugUtils=%s, VMA=ON, mem=%s, bindless=%s(max=%u), timestamps=%s(period=%.2fns), wireframe=%s, BC=%s, ASTC=%s, meshShader=%s, indirectCount=%s, multiDraw=%s).",
                 m_graphicsQueueFamily,
                 PhysicalDeviceTypeToString(m_physicalDeviceType),
                 m_validationEnabled ? "ON" : "OFF",
@@ -448,7 +448,9 @@ VulkanDevice::VulkanDevice(const RhiDeviceDesc& desc) noexcept {
                 m_gpuCaps.supportsWireframe ? "ON" : "OFF",
                 m_gpuCaps.supportsBcCompression ? "yes" : "no",
                 m_gpuCaps.supportsAstcLdr ? "yes" : "no",
-                m_gpuCaps.supportsMeshShaders ? "ON" : "OFF");
+                m_gpuCaps.supportsMeshShaders ? "ON" : "OFF",
+                m_gpuCaps.supportsDrawIndirectCount ? "ON" : "OFF",
+                m_supportsMultiDrawIndirect ? "ON" : "OFF");
 }
 
 VulkanDevice::~VulkanDevice() {
@@ -600,10 +602,13 @@ void VulkanDevice::Cleanup() noexcept {
     m_vkCmdBeginDebugUtilsLabelEXT = nullptr;
     m_vkCmdEndDebugUtilsLabelEXT   = nullptr;
 #if defined(VK_EXT_MESH_SHADER_EXTENSION_NAME)
-    m_vkCmdDrawMeshTasksEXT        = nullptr;
+    m_vkCmdDrawMeshTasksEXT              = nullptr;
+    m_vkCmdDrawMeshTasksIndirectEXT      = nullptr;
+    m_vkCmdDrawMeshTasksIndirectCountEXT = nullptr;
 #endif
     m_debugUtilsEnabled            = false;
     m_supportsSwapchain            = false;
+    m_supportsMultiDrawIndirect    = false;
     m_physicalDeviceType           = VK_PHYSICAL_DEVICE_TYPE_OTHER;
     m_physicalDevice               = VK_NULL_HANDLE;
     m_graphicsQueueFamily          = UINT32_MAX;
@@ -900,13 +905,27 @@ void VulkanDevice::ProbePhysicalDeviceCapabilities(VkPhysicalDevice device) noex
     const bool supportsMeshShaders = false;
 #endif
 
+    m_supportsMultiDrawIndirect = (features2.features.multiDrawIndirect == VK_TRUE);
+    const bool supportsDrawIndirectCountCore =
+        (baseProps.apiVersion >= VK_API_VERSION_1_2) &&
+        (vk12Features.drawIndirectCount == VK_TRUE);
+
+    VkFormatProperties r32FloatProps{};
+    vkGetPhysicalDeviceFormatProperties(device, VK_FORMAT_R32_SFLOAT, &r32FloatProps);
+    constexpr VkFormatFeatureFlags kRequiredHiZFeatures =
+        VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT | VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT;
+    if ((r32FloatProps.optimalTilingFeatures & kRequiredHiZFeatures) != kRequiredHiZFeatures) {
+        IX_LOG_WARN("Vulkan",
+                    "Physical device lacks SAMPLED|STORAGE optimal tiling features for VK_FORMAT_R32_SFLOAT (flags=0x%X).",
+                    static_cast<u32>(r32FloatProps.optimalTilingFeatures));
+    }
+
     m_gpuCaps                           = {};
     m_gpuCaps.probed                    = true;
     m_gpuCaps.supportsVulkan            = true;
     m_gpuCaps.supportsBufferDeviceAddr  = (vk12Features.bufferDeviceAddress == VK_TRUE) ||
                                           HasDeviceExtension(exts, VK_KHR_BUFFER_DEVICE_ADDRESS_EXTENSION_NAME);
-    m_gpuCaps.supportsDrawIndirectCount = (vk12Features.drawIndirectCount == VK_TRUE) ||
-                                          HasDeviceExtension(exts, VK_KHR_DRAW_INDIRECT_COUNT_EXTENSION_NAME);
+    m_gpuCaps.supportsDrawIndirectCount = m_supportsMultiDrawIndirect && supportsDrawIndirectCountCore;
     m_gpuCaps.supportsMeshShaders       = supportsMeshShaders;
     m_gpuCaps.isTbdr                    = DetectTbdrArchitecture(baseProps);
     m_gpuCaps.isUma                     = (baseProps.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU) ||
@@ -924,7 +943,7 @@ void VulkanDevice::ProbePhysicalDeviceCapabilities(VkPhysicalDevice device) noex
     m_supportsImageCubeArray            = (features2.features.imageCubeArray == VK_TRUE);
     m_maxSamplerAnisotropy              = m_supportsSamplerAnisotropy ? baseProps.limits.maxSamplerAnisotropy : 0.0f;
 
-    IX_LOG_INFO("Vulkan", "Selected GPU: %s (type=%s, API %u.%u.%u, vendor=0x%04X, maxAniso=%.1f, BC=%s, ASTC=%s, meshShader=%s)",
+    IX_LOG_INFO("Vulkan", "Selected GPU: %s (type=%s, API %u.%u.%u, vendor=0x%04X, maxAniso=%.1f, BC=%s, ASTC=%s, meshShader=%s, indirectCount=%s, multiDraw=%s)",
                 baseProps.deviceName,
                 PhysicalDeviceTypeToString(baseProps.deviceType),
                 VK_API_VERSION_MAJOR(baseProps.apiVersion),
@@ -934,7 +953,9 @@ void VulkanDevice::ProbePhysicalDeviceCapabilities(VkPhysicalDevice device) noex
                 m_maxSamplerAnisotropy,
                 m_gpuCaps.supportsBcCompression ? "yes" : "no",
                 m_gpuCaps.supportsAstcLdr ? "yes" : "no",
-                m_gpuCaps.supportsMeshShaders ? "ON" : "OFF");
+                m_gpuCaps.supportsMeshShaders ? "ON" : "OFF",
+                m_gpuCaps.supportsDrawIndirectCount ? "ON" : "OFF",
+                m_supportsMultiDrawIndirect ? "ON" : "OFF");
 }
 
 bool VulkanDevice::CreateLogicalDevice() noexcept {
@@ -963,6 +984,7 @@ bool VulkanDevice::CreateLogicalDevice() noexcept {
     enabledFeatures.fillModeNonSolid           = m_gpuCaps.supportsWireframe ? VK_TRUE : VK_FALSE;
     enabledFeatures.textureCompressionBC       = m_gpuCaps.supportsBcCompression ? VK_TRUE : VK_FALSE;
     enabledFeatures.textureCompressionASTC_LDR = m_gpuCaps.supportsAstcLdr ? VK_TRUE : VK_FALSE;
+    enabledFeatures.multiDrawIndirect          = m_supportsMultiDrawIndirect ? VK_TRUE : VK_FALSE;
 
     VkDeviceCreateInfo createInfo{};
     createInfo.sType                   = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
@@ -978,11 +1000,18 @@ bool VulkanDevice::CreateLogicalDevice() noexcept {
     void** pNextTail = const_cast<void**>(&createInfo.pNext);
 
     VkPhysicalDeviceVulkan12Features enabledVulkan12{};
-    if (m_physicalApiVersion >= VK_API_VERSION_1_2 && m_gpuCaps.supportsBindless) {
-        enabledVulkan12.sType                                     = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES;
-        enabledVulkan12.descriptorBindingPartiallyBound           = VK_TRUE;
-        enabledVulkan12.descriptorBindingSampledImageUpdateAfterBind = VK_TRUE;
-        enabledVulkan12.shaderSampledImageArrayNonUniformIndexing = VK_TRUE;
+    const bool enableVk12Bindless      = (m_physicalApiVersion >= VK_API_VERSION_1_2) && m_gpuCaps.supportsBindless;
+    const bool enableVk12IndirectCount = (m_physicalApiVersion >= VK_API_VERSION_1_2) && m_gpuCaps.supportsDrawIndirectCount;
+    if (enableVk12Bindless || enableVk12IndirectCount) {
+        enabledVulkan12.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES;
+        if (enableVk12Bindless) {
+            enabledVulkan12.descriptorBindingPartiallyBound              = VK_TRUE;
+            enabledVulkan12.descriptorBindingSampledImageUpdateAfterBind = VK_TRUE;
+            enabledVulkan12.shaderSampledImageArrayNonUniformIndexing    = VK_TRUE;
+        }
+        if (enableVk12IndirectCount) {
+            enabledVulkan12.drawIndirectCount = VK_TRUE;
+        }
         *pNextTail = &enabledVulkan12;
         pNextTail  = &enabledVulkan12.pNext;
     }
@@ -1033,6 +1062,11 @@ bool VulkanDevice::CreateLogicalDevice() noexcept {
         if (m_vkCmdDrawMeshTasksEXT == nullptr) {
             IX_LOG_WARN("Vulkan", "vkCmdDrawMeshTasksEXT could not be resolved; disabling mesh shader support.");
             m_gpuCaps.supportsMeshShaders = false;
+        } else {
+            m_vkCmdDrawMeshTasksIndirectEXT = reinterpret_cast<PFN_vkCmdDrawMeshTasksIndirectEXT>(
+                vkGetDeviceProcAddr(m_device, "vkCmdDrawMeshTasksIndirectEXT"));
+            m_vkCmdDrawMeshTasksIndirectCountEXT = reinterpret_cast<PFN_vkCmdDrawMeshTasksIndirectCountEXT>(
+                vkGetDeviceProcAddr(m_device, "vkCmdDrawMeshTasksIndirectCountEXT"));
         }
     }
 #endif
@@ -1994,16 +2028,26 @@ bool VulkanDevice::UpdateDescriptorSet(const RhiDescriptorWrite& write) noexcept
             if (write.mipLevel >= texEntry->mipLevels || write.baseArrayLayer >= texEntry->arrayLayers) {
                 return false;
             }
+            if (write.mipLevelCount != kAllSubresources &&
+                write.mipLevelCount > (texEntry->mipLevels - write.mipLevel)) {
+                return false;
+            }
             if (write.arrayLayerCount != kAllSubresources &&
                 write.arrayLayerCount > (texEntry->arrayLayers - write.baseArrayLayer)) {
                 return false;
             }
 
+            const u32 resolvedMipCount = (write.mipLevelCount == kAllSubresources)
+                                             ? (texEntry->mipLevels - write.mipLevel)
+                                             : write.mipLevelCount;
             const u32 resolvedLayerCount = (write.arrayLayerCount == kAllSubresources)
                                                ? (texEntry->arrayLayers - write.baseArrayLayer)
                                                : write.arrayLayerCount;
             VkImageView view = VK_NULL_HANDLE;
-            if (write.mipLevel == 0U && write.baseArrayLayer == 0U && resolvedLayerCount == texEntry->arrayLayers) {
+            if (write.mipLevel == 0U &&
+                resolvedMipCount == texEntry->mipLevels &&
+                write.baseArrayLayer == 0U &&
+                resolvedLayerCount == texEntry->arrayLayers) {
                 view = texEntry->view;
             } else {
                 VkImageViewType viewType = VK_IMAGE_VIEW_TYPE_2D;
@@ -2017,7 +2061,7 @@ bool VulkanDevice::UpdateDescriptorSet(const RhiDescriptorWrite& write) noexcept
                     *texEntry,
                     viewType,
                     write.mipLevel,
-                    texEntry->mipLevels - write.mipLevel,
+                    resolvedMipCount,
                     write.baseArrayLayer,
                     resolvedLayerCount);
             }
@@ -2041,6 +2085,9 @@ bool VulkanDevice::UpdateDescriptorSet(const RhiDescriptorWrite& write) noexcept
                 return false;
             }
             if (write.mipLevel >= texEntry->mipLevels || write.baseArrayLayer >= texEntry->arrayLayers) {
+                return false;
+            }
+            if (write.mipLevelCount != kAllSubresources && write.mipLevelCount != 1U) {
                 return false;
             }
             if (write.arrayLayerCount != kAllSubresources &&

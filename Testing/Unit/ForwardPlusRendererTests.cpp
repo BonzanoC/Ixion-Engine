@@ -11,6 +11,7 @@
 #include <ixion/engine/MeshletData.h>
 #include <ixion/engine/Scene.h>
 #include <ixion/render/ForwardPlusRenderer.h>
+#include <ixion/render/IndustrialStressScene.h>
 #include <ixion/rhi/IRhiDevice.h>
 
 #include <array>
@@ -530,11 +531,22 @@ void TestMeshShaderOpportunisticAndTierFallbackNullRhi() {
     shaders.bloomUpsample           = dummySpirv;
     shaders.tonemapVert             = dummySpirv;
     shaders.tonemapFrag             = dummySpirv;
-    shaders.meshletTask             = dummySpirv;
-    shaders.meshletMesh             = dummySpirv;
-    shaders.meshletDepthMesh        = dummySpirv;
+    shaders.meshletTask               = dummySpirv;
+    shaders.meshletMesh               = dummySpirv;
+    shaders.meshletDepthMesh          = dummySpirv;
+    shaders.gpuCullMeshletsComp       = dummySpirv;
+    shaders.forwardPlusGpuDrivenVert  = dummySpirv;
+    shaders.depthPrepassGpuDrivenVert = dummySpirv;
+    shaders.hiZDownsampleComp         = dummySpirv;
+    shaders.meshletIndirectTask       = dummySpirv;
+    shaders.meshletIndirectMesh       = dummySpirv;
+    shaders.meshletIndirectDepthMesh  = dummySpirv;
     IX_TEST_CHECK(shaders.IsValid());
     IX_TEST_CHECK(shaders.HasMeshShaders());
+    IX_TEST_CHECK(shaders.HasGpuDrivenShaders());
+    IX_TEST_CHECK(shaders.HasIndirectMeshShaders());
+    IX_TEST_CHECK(std::strcmp(ToString(GeometryPipelinePath::OpportunisticMeshShaderIndirect),
+                              "MeshShaderIndirect") == 0);
 
     const MeshData denseSphere = CreateUvSphereMesh(32U, 64U, 0.5f);
     Camera cam{};
@@ -572,6 +584,8 @@ void TestMeshShaderOpportunisticAndTierFallbackNullRhi() {
         ForwardPlusRenderer renderer{};
         IX_TEST_CHECK(renderer.Initialize(*device, cfg, shaders));
         IX_TEST_CHECK(renderer.SupportsMeshShaderPath());
+        IX_TEST_CHECK(renderer.SupportsIndirectMeshShaderPath());
+        IX_TEST_CHECK(renderer.SupportsGpuDrivenPath());
 
         const u32 sphereId = renderer.RegisterMesh(denseSphere);
         IX_TEST_CHECK(sphereId > 0U);
@@ -610,8 +624,17 @@ void TestMeshShaderOpportunisticAndTierFallbackNullRhi() {
         ForwardPlusFrameMetrics mPrimary{};
         runPath(1U, GeometryPipelinePath::PrimaryVertex, mPrimary);
         IX_TEST_CHECK(!mPrimary.meshShaderPathActive);
+        IX_TEST_CHECK(!mPrimary.indirectMeshShaderPathActive);
         IX_TEST_CHECK(mPrimary.submittedMeshTaskDispatches == 0U);
         IX_TEST_CHECK(mPrimary.submittedMeshletDraws > 0U);
+
+        ForwardPlusFrameMetrics mIndirectMesh{};
+        runPath(0U, GeometryPipelinePath::OpportunisticMeshShaderIndirect, mIndirectMesh);
+        IX_TEST_CHECK(mIndirectMesh.indirectMeshShaderPathActive);
+        IX_TEST_CHECK(mIndirectMesh.gpuDrivenPathActive);
+        IX_TEST_CHECK(!mIndirectMesh.meshShaderPathActive);
+        IX_TEST_CHECK(mIndirectMesh.submittedIndirectMeshTaskDispatches == 2U);
+        IX_TEST_CHECK(mIndirectMesh.submittedIndirectDraws == 0U);
 
         device->DestroyTexture(targetTex);
         renderer.Shutdown();
@@ -646,6 +669,7 @@ void TestMeshShaderOpportunisticAndTierFallbackNullRhi() {
         ForwardPlusRenderer renderer{};
         IX_TEST_CHECK(renderer.Initialize(*device, cfg, shaders));
         IX_TEST_CHECK(!renderer.SupportsMeshShaderPath());
+        IX_TEST_CHECK(!renderer.SupportsIndirectMeshShaderPath());
 
         const u32 sphereId = renderer.RegisterMesh(denseSphere);
         IX_TEST_CHECK(sphereId > 0U);
@@ -685,6 +709,24 @@ void TestMeshShaderOpportunisticAndTierFallbackNullRhi() {
         IX_TEST_CHECK(mForcedMeshFallback.submittedMeshTaskDispatches == 0U);
         IX_TEST_CHECK(mForcedMeshFallback.submittedMeshletDraws > 0U);
 
+        // Tier 1 also supports the universal PrimaryVertexGpuDriven compute path
+        IX_TEST_CHECK(renderer.SupportsGpuDrivenPath());
+        ForwardPlusFrameMetrics mGpuDriven{};
+        runPath(0U, GeometryPipelinePath::PrimaryVertexGpuDriven, mGpuDriven);
+        IX_TEST_CHECK(mGpuDriven.gpuDrivenPathActive);
+        IX_TEST_CHECK(!mGpuDriven.meshShaderPathActive);
+        IX_TEST_CHECK(!mGpuDriven.indirectMeshShaderPathActive);
+        IX_TEST_CHECK(mGpuDriven.submittedIndirectDraws == 2U);
+
+        // Requesting OpportunisticMeshShaderIndirect on Tier 1 falls back cleanly to PrimaryVertexGpuDriven
+        ForwardPlusFrameMetrics mIndFallback{};
+        runPath(1U, GeometryPipelinePath::OpportunisticMeshShaderIndirect, mIndFallback);
+        IX_TEST_CHECK(!mIndFallback.indirectMeshShaderPathActive);
+        IX_TEST_CHECK(!mIndFallback.meshShaderPathActive);
+        IX_TEST_CHECK(mIndFallback.gpuDrivenPathActive);
+        IX_TEST_CHECK(mIndFallback.submittedIndirectDraws == 2U);
+        IX_TEST_CHECK(mIndFallback.submittedIndirectMeshTaskDispatches == 0U);
+
         device->DestroyTexture(targetTex);
         renderer.Shutdown();
 
@@ -692,6 +734,120 @@ void TestMeshShaderOpportunisticAndTierFallbackNullRhi() {
         IX_TEST_CHECK(!stats.HasLeaks());
         IX_TEST_CHECK(stats.allocatedGpuBytes == 0U);
     }
+}
+
+void TestIndustrialStressSceneCompactNullRhi() {
+    RhiDeviceDesc devDesc{};
+    devDesc.preferredBackend = RhiBackend::Null;
+    devDesc.appName          = "IxionIndustrialStressNullTests";
+    auto device = CreateRhiDevice(devDesc);
+    IX_TEST_CHECK(device != nullptr);
+    if (!device) {
+        return;
+    }
+
+    const std::array<u32, 4> dummySpirv{0x07230203U, 0x00010600U, 0U, 0U};
+    ForwardPlusShaderBytecode shaders{};
+    shaders.clusterBuild              = dummySpirv;
+    shaders.clusterCull               = dummySpirv;
+    shaders.depthPrepassVert          = dummySpirv;
+    shaders.forwardPlusVert           = dummySpirv;
+    shaders.forwardPlusFrag           = dummySpirv;
+    shaders.forwardPlusBindlessVert   = dummySpirv;
+    shaders.forwardPlusBindlessFrag   = dummySpirv;
+    shaders.iblBrdfLut                = dummySpirv;
+    shaders.iblEquirectToCube         = dummySpirv;
+    shaders.iblIrradiance             = dummySpirv;
+    shaders.iblPrefilter              = dummySpirv;
+    shaders.shadowDepthVert           = dummySpirv;
+    shaders.bloomDownsample           = dummySpirv;
+    shaders.bloomUpsample             = dummySpirv;
+    shaders.tonemapVert               = dummySpirv;
+    shaders.tonemapFrag               = dummySpirv;
+    shaders.gpuCullMeshletsComp       = dummySpirv;
+    shaders.forwardPlusGpuDrivenVert  = dummySpirv;
+    shaders.depthPrepassGpuDrivenVert = dummySpirv;
+    shaders.hiZDownsampleComp         = dummySpirv;
+
+    HardwareCapabilities hw{};
+    hw.gpu.probed         = true;
+    hw.gpu.supportsVulkan = true;
+
+    ForwardPlusRendererConfig cfg{};
+    cfg.width                      = 320U;
+    cfg.height                     = 180U;
+    cfg.outputFormat               = RhiFormat::RGBA8_SRGB;
+    cfg.tierPolicy                 = BuildTierPolicy(TierLevel::Tier1, hw);
+    cfg.bloomMipCount              = 0U;
+    cfg.iblDesc.envCubemapSize     = 32U;
+    cfg.iblDesc.irradianceSize     = 16U;
+    cfg.iblDesc.prefilterSize      = 32U;
+    cfg.iblDesc.prefilterMipLevels = 4U;
+    cfg.iblDesc.brdfLutSize        = 32U;
+    cfg.enableGpuTimestamps        = false;
+
+    ForwardPlusRenderer renderer{};
+    IX_TEST_CHECK(renderer.Initialize(*device, cfg, shaders));
+
+    Scene                        scene{};
+    IndustrialStressSceneDesc    desc{};
+    desc.gridX                   = 4U;
+    desc.gridZ                   = 4U;
+    desc.levelsY                 = 1U;
+    desc.occluderWallCount       = 4U;
+    desc.dynamicPointLights      = 4U;
+    desc.includeFloorAndBeacons  = true;
+
+    IndustrialStressSceneSummary summary{};
+    IX_TEST_CHECK(BuildIndustrialStressScene(scene, renderer, desc, &summary));
+    IX_TEST_CHECK(summary.denseSphereEntities == 16U);
+    IX_TEST_CHECK(summary.occluderWallEntities == 4U);
+    IX_TEST_CHECK(summary.totalMeshEntities == 25U); // 16 spheres + 4 walls + 1 floor + 4 beacons
+    IX_TEST_CHECK(summary.pointLightEntities == 4U);
+    IX_TEST_CHECK(summary.sphereMeshAssetId > 0U && summary.cubeMeshAssetId > 0U);
+    IX_TEST_CHECK(summary.sceneBounds.IsValid());
+
+    Camera cam{};
+    cam.SetPosition(summary.recommendedCameraPos);
+    cam.LookAt(summary.recommendedCameraTarget);
+    cam.SetPerspective(math::ToRadians(55.0f), 320.0f / 180.0f, 0.1f, 200.0f);
+
+    const RhiTextureDesc targetDesc{
+        320U, 180U, 1U, RhiFormat::RGBA8_SRGB,
+        RhiTextureUsage::ColorAttachment | RhiTextureUsage::Sampled, "CompactStressNullTarget"
+    };
+    const RhiTextureHandle targetTex = device->CreateTexture(targetDesc);
+    IX_TEST_CHECK(targetTex.IsValid());
+
+    for (u32 f = 0U; f < 2U; ++f) {
+        ForwardPlusFrameConfig fc{};
+        fc.geometryPath           = GeometryPipelinePath::PrimaryVertexGpuDriven;
+        fc.enableDepthPrepass     = true;
+        fc.enableHiZCulling       = true;
+        fc.enableTwoPhaseHiZ      = true;
+        fc.postProcess.bloomEnabled = false;
+
+        IRhiCommandList* cmd = device->BeginCommandList();
+        IX_TEST_CHECK(cmd != nullptr);
+        IX_TEST_CHECK(renderer.RenderToTexture(
+            *cmd, f, targetTex, targetDesc,
+            RhiTextureLayout::Undefined, RhiTextureLayout::ShaderReadOnly,
+            scene, cam, fc));
+        IX_TEST_CHECK(cmd->End());
+        IX_TEST_CHECK(device->SubmitCommandList(cmd, nullptr, 0U));
+
+        ForwardPlusFrameMetrics metrics{};
+        IX_TEST_CHECK(renderer.CollectFrameMetrics(f, metrics));
+        IX_TEST_CHECK(metrics.gpuDrivenPathActive);
+        IX_TEST_CHECK(metrics.submittedMeshes == 25U);
+    }
+
+    device->DestroyTexture(targetTex);
+    renderer.Shutdown();
+
+    const RhiResourceStats stats = device->GetResourceStats();
+    IX_TEST_CHECK(!stats.HasLeaks());
+    IX_TEST_CHECK(stats.allocatedGpuBytes == 0U);
 }
 
 } // namespace
@@ -702,6 +858,7 @@ int main() {
     TestForwardPlusRendererNullRhi();
     TestMeshletLodAndCullingNullRhi();
     TestMeshShaderOpportunisticAndTierFallbackNullRhi();
+    TestIndustrialStressSceneCompactNullRhi();
 
     if (g_failedChecks == 0) {
         IX_LOG_INFO("Tests", "ALL FORWARD+ RENDERER NULLRHI TESTS PASSED.");

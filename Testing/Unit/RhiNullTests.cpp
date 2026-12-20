@@ -1597,6 +1597,195 @@ void TestTextureReadbackContractNullRhi(IRhiDevice& device) {
     IX_TEST_CHECK(stats.allocatedGpuBytes == 0U);
 }
 
+void TestIndirectDrawAndR32FloatNullRhi(IRhiDevice& device) {
+    // 1. ABI layout contracts for indirect draw command structs
+    static_assert(sizeof(RhiDrawIndexedIndirectCommand) == 20 &&
+                  alignof(RhiDrawIndexedIndirectCommand) == 4 &&
+                  std::is_trivially_copyable_v<RhiDrawIndexedIndirectCommand>);
+    static_assert(sizeof(RhiDrawMeshTasksIndirectCommand) == 12 &&
+                  alignof(RhiDrawMeshTasksIndirectCommand) == 4 &&
+                  std::is_trivially_copyable_v<RhiDrawMeshTasksIndirectCommand>);
+
+    IX_TEST_CHECK(device.GetGpuCapabilities().supportsDrawIndirectCount);
+    IX_TEST_CHECK(std::strcmp(ToString(RhiFormat::R32_FLOAT), "R32_FLOAT") == 0);
+    IX_TEST_CHECK(!IsCompressedFormat(RhiFormat::R32_FLOAT));
+    IX_TEST_CHECK(ComputeTextureMipSizeBytes(RhiFormat::R32_FLOAT, 16U, 16U) == 1024U);
+    IX_TEST_CHECK(ComputeTextureMipSizeBytes(RhiFormat::R32_FLOAT, 8U, 8U) == 256U);
+
+    // 2. R32_FLOAT multi-mip texture creation, upload, readback, and per-mip descriptors
+    RhiTextureDesc hizDesc{};
+    hizDesc.width     = 16U;
+    hizDesc.height    = 16U;
+    hizDesc.mipLevels = 4U; // 16x16 + 8x8 + 4x4 + 2x2 = 340 px * 4 B = 1360 B
+    hizDesc.format    = RhiFormat::R32_FLOAT;
+    hizDesc.usage     = RhiTextureUsage::Sampled | RhiTextureUsage::Storage |
+                        RhiTextureUsage::TransferSrc | RhiTextureUsage::TransferDst;
+    hizDesc.debugName = "NullHiZR32";
+    const RhiTextureHandle hizTex = device.CreateTexture(hizDesc);
+    IX_TEST_CHECK(hizTex.IsValid());
+    const usize expectedHizBytes = (16U * 16U + 8U * 8U + 4U * 4U + 2U * 2U) * 4U;
+    IX_TEST_CHECK(device.GetResourceStats().allocatedGpuBytes == expectedHizBytes);
+
+    std::vector<f32> mip0Data(16U * 16U, 0.5f);
+    std::vector<f32> mip1Data(8U * 8U, 0.25f);
+    IX_TEST_CHECK(device.UploadTextureData(hizTex, mip0Data.data(), mip0Data.size() * sizeof(f32), 16U, 16U, RhiFormat::R32_FLOAT));
+    IX_TEST_CHECK(device.UploadTextureMipData(hizTex, 1U, 0U, mip1Data.data(), mip1Data.size() * sizeof(f32)));
+
+    std::vector<u8> readbackBuf(16U * 16U * sizeof(f32), 0U);
+    IX_TEST_CHECK(device.ReadbackTextureData(hizTex, readbackBuf.data(), readbackBuf.size(), RhiTextureLayout::ShaderReadOnly));
+    IX_TEST_CHECK(readbackBuf[0] == 0x40U && readbackBuf.back() == 0x40U);
+
+    const RhiTextureHandle depthTex = device.CreateTexture(RhiTextureDesc{
+        16U, 16U, 1U, RhiFormat::D32_FLOAT, RhiTextureUsage::DepthStencil | RhiTextureUsage::Sampled, "NullHiZDepth"
+    });
+    const RhiSamplerHandle sampler = device.CreateSampler(RhiSamplerDesc{});
+    IX_TEST_CHECK(depthTex.IsValid() && sampler.IsValid());
+
+    RhiDescriptorSetLayoutDesc hizLayoutDesc{};
+    hizLayoutDesc.bindingCount = 2U;
+    hizLayoutDesc.bindings[0]  = RhiDescriptorBinding{0U, RhiDescriptorType::CombinedImageSampler, 1U, RhiShaderStageFlags::Compute};
+    hizLayoutDesc.bindings[1]  = RhiDescriptorBinding{1U, RhiDescriptorType::StorageImage, 1U, RhiShaderStageFlags::Compute};
+    const RhiDescriptorSetLayoutHandle hizLayout = device.CreateDescriptorSetLayout(hizLayoutDesc);
+    const RhiDescriptorSetHandle       hizSet    = device.CreateDescriptorSet(hizLayout);
+    IX_TEST_CHECK(hizLayout.IsValid() && hizSet.IsValid());
+
+    RhiDescriptorWrite wSampled{};
+    wSampled.set           = hizSet;
+    wSampled.binding       = 0U;
+    wSampled.type          = RhiDescriptorType::CombinedImageSampler;
+    wSampled.texture       = depthTex;
+    wSampled.sampler       = sampler;
+    wSampled.mipLevel      = 0U;
+    wSampled.mipLevelCount = 1U;
+    IX_TEST_CHECK(device.UpdateDescriptorSet(wSampled));
+
+    wSampled.texture       = hizTex;
+    wSampled.mipLevel      = 1U;
+    wSampled.mipLevelCount = 1U;
+    IX_TEST_CHECK(device.UpdateDescriptorSet(wSampled));
+
+    wSampled.mipLevel      = 2U;
+    wSampled.mipLevelCount = 3U; // 2 + 3 > 4 mips -> rejected
+    IX_TEST_CHECK(!device.UpdateDescriptorSet(wSampled));
+
+    RhiDescriptorWrite wStorage{};
+    wStorage.set           = hizSet;
+    wStorage.binding       = 1U;
+    wStorage.type          = RhiDescriptorType::StorageImage;
+    wStorage.texture       = hizTex;
+    wStorage.mipLevel      = 2U;
+    wStorage.mipLevelCount = 1U;
+    IX_TEST_CHECK(device.UpdateDescriptorSet(wStorage));
+
+    wStorage.mipLevelCount = 2U; // StorageImage only allows 1 mip
+    IX_TEST_CHECK(!device.UpdateDescriptorSet(wStorage));
+
+    // 3. Indirect draw validation (Graphics + Mesh pipelines)
+    const std::array<u32, 4> fakeValidSpirv{kSpirvMagicNumber, 0x00010600U, 0U, 0U};
+    const RhiShaderHandle vs = device.CreateShader(RhiShaderDesc{RhiShaderStage::Vertex, fakeValidSpirv, "main", "IndVS"});
+    const RhiShaderHandle fs = device.CreateShader(RhiShaderDesc{RhiShaderStage::Fragment, fakeValidSpirv, "main", "IndFS"});
+    const RhiShaderHandle ts = device.CreateShader(RhiShaderDesc{RhiShaderStage::Task, fakeValidSpirv, "main", "IndTS"});
+    const RhiShaderHandle ms = device.CreateShader(RhiShaderDesc{RhiShaderStage::Mesh, fakeValidSpirv, "main", "IndMS"});
+    IX_TEST_CHECK(vs.IsValid() && fs.IsValid() && ts.IsValid() && ms.IsValid());
+
+    RhiGraphicsPipelineDesc gfxDesc{};
+    gfxDesc.vertexShader   = vs;
+    gfxDesc.fragmentShader = fs;
+    gfxDesc.colorFormat    = RhiFormat::RGBA8_UNORM;
+    const RhiPipelineHandle gfxPipe = device.CreateGraphicsPipeline(gfxDesc);
+
+    RhiMeshPipelineDesc meshDesc{};
+    meshDesc.taskShader     = ts;
+    meshDesc.meshShader     = ms;
+    meshDesc.fragmentShader = fs;
+    meshDesc.colorFormat    = RhiFormat::RGBA8_UNORM;
+    const RhiPipelineHandle meshPipe = device.CreateMeshPipeline(meshDesc);
+    IX_TEST_CHECK(gfxPipe.IsValid() && meshPipe.IsValid());
+
+    const RhiTextureHandle colorTarget = device.CreateTexture(RhiTextureDesc{
+        32U, 32U, 1U, RhiFormat::RGBA8_UNORM, RhiTextureUsage::ColorAttachment, "NullIndTarget"
+    });
+    const RhiBufferHandle indirectBuf = device.CreateBuffer(RhiBufferDesc{
+        64U, RhiBufferUsage::Indirect | RhiBufferUsage::Storage | RhiBufferUsage::TransferDst,
+        RhiMemoryUsage::GpuOnly, "NullIndirectBuf"
+    });
+    const RhiBufferHandle countBuf = device.CreateBuffer(RhiBufferDesc{
+        16U, RhiBufferUsage::Indirect | RhiBufferUsage::TransferDst,
+        RhiMemoryUsage::GpuOnly, "NullCountBuf"
+    });
+    const RhiBufferHandle nonIndirectBuf = device.CreateBuffer(RhiBufferDesc{
+        64U, RhiBufferUsage::Storage, RhiMemoryUsage::GpuOnly, "NullNonIndirectBuf"
+    });
+    IX_TEST_CHECK(colorTarget.IsValid() && indirectBuf.IsValid() && countBuf.IsValid() && nonIndirectBuf.IsValid());
+
+    IRhiCommandList* cmd = device.BeginCommandList();
+    IX_TEST_CHECK(cmd != nullptr);
+
+    // Outside render pass -> cleanly ignored (must not crash or corrupt command list state)
+    cmd->DrawIndexedIndirect(indirectBuf, 0U, 1U);
+    cmd->DrawIndexedIndirectCount(indirectBuf, 0U, countBuf, 0U, 1U);
+    cmd->DrawMeshTasksIndirect(indirectBuf, 0U, 1U);
+    cmd->DrawMeshTasksIndirectCount(indirectBuf, 0U, countBuf, 0U, 1U);
+
+    RhiRenderPassBeginDesc rp{};
+    rp.colorAttachmentCount        = 1U;
+    rp.colorAttachments[0].texture = colorTarget;
+    rp.renderWidth                 = 32U;
+    rp.renderHeight                = 32U;
+    cmd->BeginRenderPass(rp);
+
+    // Graphics pipeline bound: valid DrawIndexedIndirect / DrawIndexedIndirectCount + invalid rejections
+    cmd->BindPipeline(gfxPipe);
+    cmd->DrawIndexedIndirect(indirectBuf, 0U, 2U);
+    cmd->DrawIndexedIndirectCount(indirectBuf, 0U, countBuf, 0U, 2U);
+    // Rejections (missing Indirect flag, misaligned offset/stride, too-small stride, OOB, wrong pipeline type)
+    cmd->DrawIndexedIndirect(nonIndirectBuf, 0U, 1U);
+    cmd->DrawIndexedIndirect(indirectBuf, 2U, 1U);
+    cmd->DrawIndexedIndirect(indirectBuf, 0U, 1U, 22U);
+    cmd->DrawIndexedIndirect(indirectBuf, 0U, 1U, 16U);
+    cmd->DrawIndexedIndirect(indirectBuf, 0U, 0U);
+    cmd->DrawIndexedIndirect(indirectBuf, 0U, 4U); // 4 * 20 > 64
+    cmd->DrawIndexedIndirectCount(indirectBuf, 0U, nonIndirectBuf, 0U, 2U);
+    cmd->DrawIndexedIndirectCount(indirectBuf, 0U, countBuf, 2U, 2U);
+    cmd->DrawIndexedIndirectCount(indirectBuf, 0U, countBuf, 16U, 2U);
+    cmd->DrawMeshTasksIndirect(indirectBuf, 0U, 1U);              // Incompatible pipeline (non-mesh)
+    cmd->DrawMeshTasksIndirectCount(indirectBuf, 0U, countBuf, 0U, 1U);
+
+    // Mesh pipeline bound: valid DrawMeshTasksIndirect / DrawMeshTasksIndirectCount + invalid rejections
+    cmd->BindPipeline(meshPipe);
+    cmd->DrawMeshTasksIndirect(indirectBuf, 0U, 3U);
+    cmd->DrawMeshTasksIndirectCount(indirectBuf, 0U, countBuf, 0U, 3U);
+    cmd->DrawIndexedIndirect(indirectBuf, 0U, 1U); // Incompatible pipeline (mesh)
+    cmd->DrawMeshTasksIndirect(indirectBuf, 0U, 1U, 8U);  // Stride < 12
+    cmd->DrawMeshTasksIndirect(indirectBuf, 0U, 6U);      // 6 * 12 > 64
+    cmd->DrawMeshTasksIndirectCount(indirectBuf, 0U, nonIndirectBuf, 0U, 2U);
+
+    cmd->EndRenderPass();
+    IX_TEST_CHECK(cmd->End());
+    IX_TEST_CHECK(device.SubmitCommandList(cmd, nullptr, 0U));
+
+    device.WaitIdle();
+    device.DestroyBuffer(nonIndirectBuf);
+    device.DestroyBuffer(countBuf);
+    device.DestroyBuffer(indirectBuf);
+    device.DestroyTexture(colorTarget);
+    device.DestroyPipeline(meshPipe);
+    device.DestroyPipeline(gfxPipe);
+    device.DestroyShader(ms);
+    device.DestroyShader(ts);
+    device.DestroyShader(fs);
+    device.DestroyShader(vs);
+    device.DestroyDescriptorSet(hizSet);
+    device.DestroyDescriptorSetLayout(hizLayout);
+    device.DestroySampler(sampler);
+    device.DestroyTexture(depthTex);
+    device.DestroyTexture(hizTex);
+
+    const RhiResourceStats stats = device.GetResourceStats();
+    IX_TEST_CHECK(!stats.HasLeaks());
+    IX_TEST_CHECK(stats.allocatedGpuBytes == 0U);
+}
+
 } // namespace
 
 int main() {
@@ -1624,6 +1813,7 @@ int main() {
         TestCompressedFormatsAndMipUploads(*device);
         TestMeshShaderPipelineNullRhi(*device);
         TestTextureReadbackContractNullRhi(*device);
+        TestIndirectDrawAndR32FloatNullRhi(*device);
     }
 
     if (g_failedChecks == 0) {

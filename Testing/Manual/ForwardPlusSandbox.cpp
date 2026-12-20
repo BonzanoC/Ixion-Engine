@@ -11,6 +11,7 @@
 #include <ixion/platform/Input.h>
 #include <ixion/platform/Window.h>
 #include <ixion/render/ForwardPlusRenderer.h>
+#include <ixion/render/IndustrialStressScene.h>
 #include <ixion/rhi/IRhiDevice.h>
 
 #include <glm/gtc/quaternion.hpp>
@@ -53,21 +54,32 @@ const char* ViewPresetName(ViewPreset preset) noexcept {
 }
 
 struct SandboxOptions {
-    std::string scenePath{};
-    std::string hdrPath{};
-    u32         demoLights       = 24U;
-    ViewPreset  initialView      = ViewPreset::PbrIbl;
-    bool        noShadows        = false;
-    bool        noBloom          = false;
-    bool        noIbl            = false;
-    bool        forceTbdr        = false;
-    bool        startFreeFly     = false;
+    std::string          scenePath{};
+    std::string          hdrPath{};
+    u32                  demoLights       = 24U;
+    ViewPreset           initialView      = ViewPreset::PbrIbl;
+    bool                 stressScene      = false;
+    u32                  stressGrid       = 32U;
+    bool                 noShadows        = false;
+    bool                 noBloom          = false;
+    bool                 noIbl            = false;
+    bool                 forceTbdr        = false;
+    bool                 startFreeFly     = false;
     i32                  forcedLod        = -1;
     bool                 noMeshletCull    = false;
     f32                  lodMaxPixelError = 1.5f;
     GeometryPipelinePath geometryPath     = GeometryPipelinePath::Auto;
+    bool                 enableHiZ        = false;
+    bool                 noTwoPhase       = false;
+    bool                 indirectFallback = false;
+    bool                 freezeCull       = false;
+#if defined(NDEBUG)
+    bool                 enableValidation = false;
+#else
+    bool                 enableValidation = true;
+#endif
     u64                  maxFrames        = 0ULL; // 0 == unlimited
-    u64         metricsInterval  = 120ULL;
+    u64                  metricsInterval  = 120ULL;
 };
 
 struct AnimatedLightRecord {
@@ -105,10 +117,32 @@ SandboxOptions ParseSandboxArgs(int argc, char** argv) noexcept {
             opts.forcedLod      = static_cast<i32>(std::clamp(val, 0LL, 3LL));
         } else if (std::strcmp(arg, "--no-meshlet-cull") == 0) {
             opts.noMeshletCull = true;
+        } else if (std::strcmp(arg, "--stress-scene") == 0) {
+            opts.stressScene = true;
+        } else if (std::strncmp(arg, "--stress-grid=", 14) == 0) {
+            const long long val = std::strtoll(arg + 14, nullptr, 10);
+            opts.stressGrid  = static_cast<u32>(std::clamp(val, 2LL, 64LL));
+            opts.stressScene = true;
+        } else if (std::strcmp(arg, "--gpu-driven") == 0) {
+            opts.geometryPath = GeometryPipelinePath::PrimaryVertexGpuDriven;
+        } else if (std::strcmp(arg, "--mesh-shader-indirect") == 0) {
+            opts.geometryPath = GeometryPipelinePath::OpportunisticMeshShaderIndirect;
         } else if (std::strcmp(arg, "--mesh-shader") == 0) {
             opts.geometryPath = GeometryPipelinePath::OpportunisticMeshShader;
         } else if (std::strcmp(arg, "--primary-vertex") == 0) {
             opts.geometryPath = GeometryPipelinePath::PrimaryVertex;
+        } else if (std::strcmp(arg, "--hiz") == 0) {
+            opts.enableHiZ = true;
+        } else if (std::strcmp(arg, "--no-two-phase") == 0) {
+            opts.noTwoPhase = true;
+        } else if (std::strcmp(arg, "--indirect-fallback") == 0) {
+            opts.indirectFallback = true;
+        } else if (std::strcmp(arg, "--freeze-cull") == 0) {
+            opts.freezeCull = true;
+        } else if (std::strcmp(arg, "--validation") == 0) {
+            opts.enableValidation = true;
+        } else if (std::strcmp(arg, "--no-validation") == 0) {
+            opts.enableValidation = false;
         } else if (std::strncmp(arg, "--lod-error=", 12) == 0) {
             const f32 val = std::strtof(arg + 12, nullptr);
             if (std::isfinite(val) && val > 0.0f) {
@@ -187,26 +221,33 @@ void LogTelemetry(u64 frameCount,
                   const ForwardPlusFrameMetrics& m,
                   const ForwardPlusFrameConfig& cfg,
                   ViewPreset preset) {
+    const char* activeGeoPath = "PrimaryVertex";
+    if (m.indirectMeshShaderPathActive) {
+        activeGeoPath = "MeshShaderIndirect";
+    } else if (m.gpuDrivenPathActive) {
+        activeGeoPath = "PrimaryVertexGpuDriven";
+    } else if (m.meshShaderPathActive) {
+        activeGeoPath = "MeshShader";
+    }
+    const char* hiZLabel = m.hiZCullingActive
+                               ? (m.hiZTwoPhaseActive ? "ON(2P)" : "ON(1P)")
+                               : "OFF";
+
     IX_LOG_INFO("ForwardPlusSandbox",
-                "Frame %llu | %.1f FPS | CPU %.2f ms | GPU %.3f ms | geoPath=%s | meshes=%u culled=%u shadows=%u lights=%u | meshlets=%u/%u (culled=%u draws=%u taskDispatches=%u) | lods=[%u/%u/%u/%u] | passes=%u/%u | view=%s zpre=%s csm=%s bloom=%s ibl=%s",
+                "Frame %llu | %.1f FPS | CPU %.2f ms | GPU %.3f ms | geoPath=%s | meshes=%u culled=%u shadows=%u lights=%u | indirectDraws=%u indirectMeshDispatches=%u | hiZ=%s frozen=%s | passes=%u/%u | view=%s zpre=%s csm=%s bloom=%s ibl=%s",
                 static_cast<unsigned long long>(frameCount),
                 fps,
                 avgCpuMs,
                 m.totalGpuTimeMs,
-                m.meshShaderPathActive ? "MeshShader" : "PrimaryVertex",
+                activeGeoPath,
                 m.submittedMeshes,
                 m.culledMeshes,
                 m.shadowCasters,
                 m.activeLocalLights,
-                m.visibleMeshlets,
-                m.totalMeshlets,
-                m.culledMeshlets,
-                m.submittedMeshletDraws,
-                m.submittedMeshTaskDispatches,
-                m.lodEntityCounts[0],
-                m.lodEntityCounts[1],
-                m.lodEntityCounts[2],
-                m.lodEntityCounts[3],
+                m.submittedIndirectDraws,
+                m.submittedIndirectMeshTaskDispatches,
+                hiZLabel,
+                m.cullingCameraFrozen ? "YES" : "NO",
                 m.executedGraphPasses,
                 m.culledGraphPasses,
                 ViewPresetName(preset),
@@ -214,6 +255,39 @@ void LogTelemetry(u64 frameCount,
                 cfg.shadows.enabled ? "ON" : "OFF",
                 cfg.postProcess.bloomEnabled ? "ON" : "OFF",
                 cfg.enableIbl ? "ON" : "OFF");
+
+    if (m.gpuDrivenPathActive) {
+        const GpuCullStats& gs = m.gpuCullStats;
+        IX_LOG_INFO("ForwardPlusSandbox",
+                    "GPU-Driven Stats: instVis=%u instCulled=%u | meshlets=%u/%u (frustum=%u cone=%u hiZ=%u disocc=%u ovf=%u) | buckets=[single=%u double=%u] | gpuLods=[%u/%u/%u/%u]",
+                    gs.visibleInstanceCount,
+                    gs.frustumCulledInstanceCount,
+                    gs.visibleMeshletCount,
+                    gs.totalCandidateMeshlets,
+                    gs.frustumCulledMeshletCount,
+                    gs.coneCulledMeshletCount,
+                    gs.hiZCulledMeshletCount,
+                    gs.hiZDisoccludedMeshletCount,
+                    gs.overflowedDrawCount,
+                    gs.singleSidedDrawCount,
+                    gs.doubleSidedDrawCount,
+                    gs.lodInstanceCounts[0],
+                    gs.lodInstanceCounts[1],
+                    gs.lodInstanceCounts[2],
+                    gs.lodInstanceCounts[3]);
+    } else {
+        IX_LOG_INFO("ForwardPlusSandbox",
+                    "CPU/Mesh Stats: meshlets=%u/%u (culled=%u draws=%u taskDispatches=%u) | lods=[%u/%u/%u/%u]",
+                    m.visibleMeshlets,
+                    m.totalMeshlets,
+                    m.culledMeshlets,
+                    m.submittedMeshletDraws,
+                    m.submittedMeshTaskDispatches,
+                    m.lodEntityCounts[0],
+                    m.lodEntityCounts[1],
+                    m.lodEntityCounts[2],
+                    m.lodEntityCounts[3]);
+    }
 
     if (!m.passTimings.empty()) {
         std::string breakdown;
@@ -379,7 +453,7 @@ int main(int argc, char** argv) {
     IX_LOG_INFO("ForwardPlusSandbox",
                 "Starting Ixion Forward+ Interactive Sandbox (100%% Ixion::Render + Ixion::RHI, zero raw graphics API calls)...");
     IX_LOG_INFO("ForwardPlusSandbox",
-                "Controls: RMB+Drag=Look | WASD/Space/Ctrl=Move | Up/Down=Zoom | Left/Right=Orbit/FreeFly | Enter=CycleView | M=GeoPath | Shift+Enter=Bloom | Ctrl+Enter=CSM | Shift+Left=ZPrepass | Shift+Right=IBL | ESC=Exit");
+                "Controls: RMB+Drag=Look | WASD/Space/Ctrl=Move | Up/Down=Zoom | Left/Right=Orbit/FreeFly | Enter=CycleView | M=CycleGeoPath | H=ToggleHiZ | F=FreezeCullCam | Shift+Enter=Bloom | Ctrl+Enter=CSM | Shift+Left=ZPrepass | Shift+Right=IBL | ESC=Exit");
 
     WindowDesc winDesc{};
     winDesc.title     = "Ixion Engine - Forward+ PBR/IBL/CSM/Bloom Sandbox (Enter: View, Shift+Enter: Bloom, Ctrl+Enter: CSM, ESC: Exit)";
@@ -397,7 +471,7 @@ int main(int argc, char** argv) {
     RhiDeviceDesc devDesc{};
     devDesc.preferredBackend  = RhiBackend::Vulkan;
     devDesc.appName           = "IxionForwardPlusSandbox";
-    devDesc.enableValidation  = true;
+    devDesc.enableValidation  = opts.enableValidation;
     devDesc.preferDiscreteGpu = true;
 
     auto device = CreateRhiDevice(devDesc);
@@ -506,19 +580,38 @@ int main(int argc, char** argv) {
         }
     }
 
+    bool                         builtStressScene = false;
+    IndustrialStressSceneSummary stressSummary{};
+
     if (!loadedGltf) {
-        BuildProceduralCalibrationScene(renderer, scene, sceneBounds);
+        if (opts.stressScene) {
+            IndustrialStressSceneDesc stressDesc{};
+            stressDesc.gridX              = opts.stressGrid;
+            stressDesc.gridZ              = opts.stressGrid;
+            stressDesc.levelsY            = 2U;
+            stressDesc.occluderWallCount  = 16U;
+            stressDesc.dynamicPointLights = 32U;
+            if (BuildIndustrialStressScene(scene, renderer, stressDesc, &stressSummary)) {
+                builtStressScene = true;
+                sceneBounds      = stressSummary.sceneBounds;
+            } else {
+                IX_LOG_WARN("ForwardPlusSandbox", "BuildIndustrialStressScene failed; falling back to 5x5 PBR scene.");
+                BuildProceduralCalibrationScene(renderer, scene, sceneBounds);
+            }
+        } else {
+            BuildProceduralCalibrationScene(renderer, scene, sceneBounds);
+        }
     }
 
     const Vec3 sceneCenter = sceneBounds.IsValid() ? sceneBounds.Center() : Vec3{0.0f, 0.5f, 0.0f};
     const Vec3 sceneSize   = sceneBounds.IsValid() ? sceneBounds.Size() : Vec3{10.0f, 4.0f, 10.0f};
     const f32  sceneRadius = std::max(glm::length(sceneSize) * 0.5f, 1.0f);
 
-    // Primary directional sun light with shadows
-    {
+    std::vector<AnimatedLightRecord> animatedLights;
+    if (!builtStressScene) {
+        // Primary directional sun light with shadows
         const Entity sunEnt = scene.CreateEntity("SunDirectionalLight");
         auto&        sunTf  = scene.GetRegistry().get<TransformComponent>(sunEnt);
-        // Emission direction (from sun toward scene) = -sunToLight
         sunTf.local.rotation = MakeRotationFromForward(glm::normalize(Vec3{-0.45f, -0.80f, -0.35f}));
         scene.MarkTransformDirty(sunEnt);
 
@@ -529,40 +622,67 @@ int main(int argc, char** argv) {
         sunLight.castShadows = true;
         sunLight.enabled     = true;
         scene.GetRegistry().emplace<LightComponent>(sunEnt, sunLight);
-    }
 
-    // Animated local point lights for Clustered Forward+
-    std::vector<AnimatedLightRecord> animatedLights;
-    AddAnimatedPointLights(scene, sceneCenter, sceneRadius, opts.demoLights, animatedLights);
+        // Animated local point lights for Clustered Forward+
+        AddAnimatedPointLights(scene, sceneCenter, sceneRadius, opts.demoLights, animatedLights);
+    } else {
+        const auto& reg  = scene.GetRegistry();
+        const auto  view = reg.view<const TransformComponent, const LightComponent>();
+        u32         idx  = 0U;
+        for (const Entity ent : view) {
+            if (view.get<const LightComponent>(ent).type != LightType::Point) {
+                continue;
+            }
+            const Vec3 p     = view.get<const TransformComponent>(ent).local.position;
+            const Vec3 delta = p - sceneCenter;
+            const f32  r     = std::max(std::sqrt(delta.x * delta.x + delta.z * delta.z), 2.0f);
+            const f32  ang   = std::atan2(delta.z, delta.x);
+            const f32  speed = ((idx % 2U) == 0U ? 1.0f : -1.0f) * (0.20f + 0.06f * static_cast<f32>(idx % 4U));
+            animatedLights.push_back(AnimatedLightRecord{ent, ang, r, p.y, speed, 0.45f});
+            ++idx;
+        }
+    }
     scene.UpdateWorldTransforms();
 
     // Auto-framed Camera + Controller
     Camera           camera{};
     CameraController controller{};
     const f32        initAspect = static_cast<f32>(swapchain->GetWidth()) / static_cast<f32>(swapchain->GetHeight());
-    const f32        nearPlane  = std::clamp(sceneRadius * 0.005f, 0.02f, 0.5f);
-    const f32        farPlane   = std::max(sceneRadius * 25.0f, 150.0f);
+    const f32        nearPlane  = builtStressScene ? 0.1f : std::clamp(sceneRadius * 0.005f, 0.02f, 0.5f);
+    const f32        farPlane   = std::max(sceneRadius * 25.0f, 250.0f);
     (void)camera.SetPerspective(math::ToRadians(55.0f), initAspect, nearPlane, farPlane);
 
-    controller.mode             = opts.startFreeFly ? CameraControlMode::FreeFly : CameraControlMode::Orbit;
-    controller.orbitTarget      = sceneCenter;
-    controller.orbitDistance    = std::max(sceneRadius * 1.85f, 2.5f);
-    controller.minOrbitDistance = std::max(sceneRadius * 0.15f, 0.35f);
-    controller.maxOrbitDistance = std::max(sceneRadius * 10.0f, 50.0f);
-    controller.moveSpeed        = std::clamp(sceneRadius * 0.85f, 2.5f, 30.0f);
-    controller.zoomSpeed        = std::clamp(sceneRadius * 0.9f, 1.5f, 25.0f);
+    if (builtStressScene) {
+        controller.mode             = opts.startFreeFly ? CameraControlMode::FreeFly : CameraControlMode::FreeFly;
+        controller.orbitTarget      = stressSummary.recommendedCameraTarget;
+        controller.orbitDistance    = std::max(glm::length(stressSummary.recommendedCameraPos - stressSummary.recommendedCameraTarget), 4.0f);
+        controller.minOrbitDistance = 0.5f;
+        controller.maxOrbitDistance = std::max(sceneRadius * 10.0f, 150.0f);
+        controller.moveSpeed        = 16.0f;
+        controller.zoomSpeed        = 12.0f;
+        camera.SetPosition(stressSummary.recommendedCameraPos);
+        camera.LookAt(stressSummary.recommendedCameraTarget);
+    } else {
+        controller.mode             = opts.startFreeFly ? CameraControlMode::FreeFly : CameraControlMode::Orbit;
+        controller.orbitTarget      = sceneCenter;
+        controller.orbitDistance    = std::max(sceneRadius * 1.85f, 2.5f);
+        controller.minOrbitDistance = std::max(sceneRadius * 0.15f, 0.35f);
+        controller.maxOrbitDistance = std::max(sceneRadius * 10.0f, 50.0f);
+        controller.moveSpeed        = std::clamp(sceneRadius * 0.85f, 2.5f, 30.0f);
+        controller.zoomSpeed        = std::clamp(sceneRadius * 0.9f, 1.5f, 25.0f);
 
-    camera.SetPosition(sceneCenter + Vec3{0.0f, sceneRadius * 0.55f, controller.orbitDistance});
-    camera.LookAt(sceneCenter);
+        camera.SetPosition(sceneCenter + Vec3{0.0f, sceneRadius * 0.55f, controller.orbitDistance});
+        camera.LookAt(sceneCenter);
+    }
 
     // Frame config initialized from TierPolicy + CLI overrides
     ViewPreset             activeView = opts.initialView;
     ForwardPlusFrameConfig frameCfg{};
     ApplyViewPreset(activeView, frameCfg);
-    frameCfg.shadows.enabled           = policy.enableShadows && !opts.noShadows;
-    frameCfg.shadows.maxShadowDistance = std::clamp(sceneRadius * 4.5f, 18.0f, 250.0f);
-    frameCfg.shadows.zPadding          = std::clamp(sceneRadius * 1.5f, 12.0f, 100.0f);
-    frameCfg.postProcess.bloomEnabled  = policy.enableBloom && !opts.noBloom;
+    frameCfg.shadows.enabled            = policy.enableShadows && !opts.noShadows;
+    frameCfg.shadows.maxShadowDistance  = std::clamp(sceneRadius * 4.5f, 18.0f, 250.0f);
+    frameCfg.shadows.zPadding           = std::clamp(sceneRadius * 1.5f, 12.0f, 100.0f);
+    frameCfg.postProcess.bloomEnabled   = policy.enableBloom && !opts.noBloom;
     frameCfg.postProcess.bloomIntensity = 0.12f;
     frameCfg.postProcess.bloomThreshold = 1.0f;
     frameCfg.postProcess.exposure       = 1.0f;
@@ -573,6 +693,10 @@ int main(int argc, char** argv) {
     frameCfg.enableMeshletCulling       = !opts.noMeshletCull;
     frameCfg.lodMaxPixelError           = opts.lodMaxPixelError;
     frameCfg.geometryPath               = opts.geometryPath;
+    frameCfg.enableHiZCulling           = opts.enableHiZ && renderer.SupportsHiZCulling();
+    frameCfg.enableTwoPhaseHiZ          = !opts.noTwoPhase;
+    frameCfg.forceIndirectFallback      = opts.indirectFallback;
+    frameCfg.freezeCullingCamera        = opts.freezeCull;
 
     InputState              input{};
     bool                    needsResize      = false;
@@ -622,21 +746,44 @@ int main(int argc, char** argv) {
         }
 
         if (input.IsKeyPressed(KeyCode::M)) {
-            const bool currentlyMesh =
-                (frameCfg.geometryPath == GeometryPipelinePath::OpportunisticMeshShader) ||
-                (frameCfg.geometryPath == GeometryPipelinePath::Auto && renderer.SupportsMeshShaderPath());
-            if (currentlyMesh) {
-                frameCfg.geometryPath = GeometryPipelinePath::PrimaryVertex;
-                IX_LOG_INFO("ForwardPlusSandbox", "Geometry path switched to: PrimaryVertex");
-            } else {
-                frameCfg.geometryPath = GeometryPipelinePath::OpportunisticMeshShader;
-                if (renderer.SupportsMeshShaderPath()) {
-                    IX_LOG_INFO("ForwardPlusSandbox", "Geometry path switched to: MeshShader (EXT)");
-                } else {
-                    IX_LOG_WARN("ForwardPlusSandbox",
-                                "MeshShader requested, but unsupported on active GPU/Tier; falling back to PrimaryVertex.");
+            constexpr std::array<GeometryPipelinePath, 4> kCycleOrder{{
+                GeometryPipelinePath::PrimaryVertex,
+                GeometryPipelinePath::PrimaryVertexGpuDriven,
+                GeometryPipelinePath::OpportunisticMeshShader,
+                GeometryPipelinePath::OpportunisticMeshShaderIndirect
+            }};
+            GeometryPipelinePath resolvedCurrent = frameCfg.geometryPath;
+            if (resolvedCurrent == GeometryPipelinePath::Auto) {
+                resolvedCurrent = renderer.SupportsMeshShaderPath()
+                                      ? GeometryPipelinePath::OpportunisticMeshShader
+                                      : GeometryPipelinePath::PrimaryVertex;
+            }
+            usize curIdx = 0U;
+            for (usize i = 0U; i < kCycleOrder.size(); ++i) {
+                if (kCycleOrder[i] == resolvedCurrent) {
+                    curIdx = i;
+                    break;
                 }
             }
+            frameCfg.geometryPath = kCycleOrder[(curIdx + 1U) % kCycleOrder.size()];
+            IX_LOG_INFO("ForwardPlusSandbox", "Geometry path switched to: %s", ToString(frameCfg.geometryPath));
+        }
+
+        if (input.IsKeyPressed(KeyCode::H)) {
+            if (renderer.SupportsHiZCulling()) {
+                frameCfg.enableHiZCulling = !frameCfg.enableHiZCulling;
+                IX_LOG_INFO("ForwardPlusSandbox", "Hi-Z Occlusion Culling toggled: %s (Two-Phase=%s)",
+                            frameCfg.enableHiZCulling ? "ON" : "OFF",
+                            frameCfg.enableTwoPhaseHiZ ? "ON" : "OFF");
+            } else {
+                IX_LOG_WARN("ForwardPlusSandbox", "Hi-Z Occlusion Culling unavailable on active renderer.");
+            }
+        }
+
+        if (input.IsKeyPressed(KeyCode::F)) {
+            frameCfg.freezeCullingCamera = !frameCfg.freezeCullingCamera;
+            IX_LOG_INFO("ForwardPlusSandbox", "Freeze Culling Camera toggled: %s",
+                        frameCfg.freezeCullingCamera ? "FROZEN" : "LIVE");
         }
 
         if (input.IsKeyPressed(KeyCode::Left)) {

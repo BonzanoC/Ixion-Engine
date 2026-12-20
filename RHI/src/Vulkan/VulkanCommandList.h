@@ -54,6 +54,27 @@ public:
                      u32 firstInstance) noexcept override;
     void DrawMeshTasks(u32 groupCountX, u32 groupCountY, u32 groupCountZ) noexcept override;
 
+    void DrawIndexedIndirect(RhiBufferHandle indirectBuffer,
+                             usize offsetBytes,
+                             u32 drawCount,
+                             u32 strideBytes) noexcept override;
+    void DrawIndexedIndirectCount(RhiBufferHandle indirectBuffer,
+                                  usize offsetBytes,
+                                  RhiBufferHandle countBuffer,
+                                  usize countBufferOffsetBytes,
+                                  u32 maxDrawCount,
+                                  u32 strideBytes) noexcept override;
+    void DrawMeshTasksIndirect(RhiBufferHandle indirectBuffer,
+                               usize offsetBytes,
+                               u32 drawCount,
+                               u32 strideBytes) noexcept override;
+    void DrawMeshTasksIndirectCount(RhiBufferHandle indirectBuffer,
+                                    usize offsetBytes,
+                                    RhiBufferHandle countBuffer,
+                                    usize countBufferOffsetBytes,
+                                    u32 maxDrawCount,
+                                    u32 strideBytes) noexcept override;
+
     void SetDepthBias(f32 constantFactor, f32 clamp, f32 slopeFactor) noexcept override;
 
     bool BindComputePipeline(RhiPipelineHandle pipeline) noexcept override;

@@ -8,6 +8,7 @@
 #include "ixion/engine/MeshComponent.h"
 #include "ixion/engine/MeshData.h"
 #include "ixion/engine/ScenePicking.h"
+#include "ixion/render/IndustrialStressScene.h"
 
 #include <glm/gtc/quaternion.hpp>
 #include <imgui.h>
@@ -138,10 +139,28 @@ EditorLaunchOptions EditorApp::ParseArgs(int argc, char** argv) noexcept {
             opts.hdrPath = arg + 6;
         } else if (std::strcmp(arg, "--wireframe") == 0) {
             opts.startWireframe = true;
+        } else if (std::strcmp(arg, "--stress-scene") == 0) {
+            opts.startStressScene = true;
+        } else if (std::strcmp(arg, "--gpu-driven") == 0) {
+            opts.initialGeometryPath = GeometryPipelinePath::PrimaryVertexGpuDriven;
+        } else if (std::strcmp(arg, "--mesh-shader-indirect") == 0) {
+            opts.initialGeometryPath = GeometryPipelinePath::OpportunisticMeshShaderIndirect;
         } else if (std::strcmp(arg, "--mesh-shader") == 0) {
             opts.initialGeometryPath = GeometryPipelinePath::OpportunisticMeshShader;
         } else if (std::strcmp(arg, "--primary-vertex") == 0) {
             opts.initialGeometryPath = GeometryPipelinePath::PrimaryVertex;
+        } else if (std::strcmp(arg, "--hiz") == 0) {
+            opts.enableHiZ = true;
+        } else if (std::strcmp(arg, "--no-two-phase") == 0) {
+            opts.disableTwoPhase = true;
+        } else if (std::strcmp(arg, "--indirect-fallback") == 0) {
+            opts.forceIndirectFallback = true;
+        } else if (std::strcmp(arg, "--freeze-cull") == 0) {
+            opts.freezeCull = true;
+        } else if (std::strcmp(arg, "--validation") == 0) {
+            opts.enableValidation = true;
+        } else if (std::strcmp(arg, "--no-validation") == 0) {
+            opts.enableValidation = false;
         } else if (std::strncmp(arg, "--max-frames=", 13) == 0) {
             const long long val = std::strtoll(arg + 13, nullptr, 10);
             if (val > 0LL) {
@@ -241,7 +260,7 @@ bool EditorApp::Initialize(const EditorLaunchOptions& options) noexcept {
     RhiDeviceDesc devDesc{};
     devDesc.preferredBackend  = RhiBackend::Vulkan;
     devDesc.appName           = "IxionEditor";
-    devDesc.enableValidation  = true;
+    devDesc.enableValidation  = m_options.enableValidation;
     devDesc.preferDiscreteGpu = true;
 
     m_device = CreateRhiDevice(devDesc);
@@ -368,10 +387,14 @@ bool EditorApp::Initialize(const EditorLaunchOptions& options) noexcept {
         }
     }
     if (!loadedExternal) {
-        LoadProceduralCalibrationScene();
+        if (m_options.startStressScene) {
+            LoadIndustrialStressScene();
+        } else {
+            LoadProceduralCalibrationScene();
+        }
     }
 
-    // 9. Frame config defaults + CLI wireframe
+    // 9. Frame config defaults + CLI overrides
     m_viewPreset = ViewPreset::PbrIbl;
     ApplyViewPreset(m_viewPreset);
     m_frameConfig.enableDepthPrepass       = m_tierPolicy.enableDepthPrepass;
@@ -380,6 +403,10 @@ bool EditorApp::Initialize(const EditorLaunchOptions& options) noexcept {
     m_frameConfig.enableIbl                = true;
     m_frameConfig.wireframe                = m_options.startWireframe && m_renderer.SupportsWireframe();
     m_frameConfig.geometryPath             = m_options.initialGeometryPath;
+    m_frameConfig.enableHiZCulling         = m_options.enableHiZ && m_renderer.SupportsHiZCulling();
+    m_frameConfig.enableTwoPhaseHiZ        = !m_options.disableTwoPhase;
+    m_frameConfig.forceIndirectFallback    = m_options.forceIndirectFallback;
+    m_frameConfig.freezeCullingCamera      = m_options.freezeCull;
     SyncFrameConfigWithProjectModules();
 
     m_dockLayoutInitialized  = false;
@@ -475,6 +502,12 @@ void EditorApp::ApplyViewPreset(ViewPreset preset) noexcept {
 }
 
 void EditorApp::LoadProceduralCalibrationScene() noexcept {
+    if (m_device) {
+        m_device->WaitIdle();
+    }
+    m_frameConfig.freezeCullingCamera = false;
+    m_renderer.InvalidateHiZHistory();
+
     m_scene          = Scene{};
     m_selectedEntity = kNullEntity;
     m_animatedLights.clear();
@@ -641,6 +674,80 @@ void EditorApp::LoadProceduralCalibrationScene() noexcept {
     m_scene.UpdateWorldTransforms();
     FrameCameraToScene(m_sceneBounds);
     m_statusMessage = "Loaded procedural 5x5 PBR calibration scene.";
+}
+
+void EditorApp::LoadIndustrialStressScene() noexcept {
+    if (m_device) {
+        m_device->WaitIdle();
+    }
+    m_frameConfig.freezeCullingCamera = false;
+    m_renderer.InvalidateHiZHistory();
+
+    m_scene          = Scene{};
+    m_selectedEntity = kNullEntity;
+    m_animatedLights.clear();
+
+    m_sceneMeta.sourceGltf.clear();
+    m_sceneMeta.proceduralPreset = "industrial_stress_2048";
+    m_sceneMeta.entityPrimitiveKinds.clear();
+    m_sceneMeta.materials.clear();
+    EnsureBuiltinPrimitiveMetadata();
+
+    IndustrialStressSceneDesc desc{};
+    desc.existingSphereMeshAssetId = m_primitiveSphereMeshId;
+    desc.existingCubeMeshAssetId   = m_primitiveCubeMeshId;
+
+    IndustrialStressSceneSummary summary{};
+    if (!BuildIndustrialStressScene(m_scene, m_renderer, desc, &summary)) {
+        m_statusMessage = "Failed to build Industrial Stress scene.";
+        return;
+    }
+
+    EnsureBuiltinPrimitiveMetadata();
+    SyncSerializedMaterialsMetadata();
+
+    m_sceneBounds = summary.sceneBounds;
+    const Vec3 center = m_sceneBounds.Center();
+    const auto& reg   = m_scene.GetRegistry();
+    const auto  view  = reg.view<const TransformComponent, const LightComponent>();
+    u32         idx   = 0U;
+    for (const Entity ent : view) {
+        const auto& lc = view.get<const LightComponent>(ent);
+        if (lc.type != LightType::Point) {
+            continue;
+        }
+        const Vec3 p     = view.get<const TransformComponent>(ent).local.position;
+        const Vec3 delta = p - center;
+        const f32  r     = std::max(std::sqrt(delta.x * delta.x + delta.z * delta.z), 2.0f);
+        const f32  ang   = std::atan2(delta.z, delta.x);
+        const f32  speed = ((idx % 2U) == 0U ? 1.0f : -1.0f) * (0.20f + 0.06f * static_cast<f32>(idx % 4U));
+        m_animatedLights.push_back(AnimatedLightRecord{ent, ang, r, p.y, speed, 0.45f});
+        ++idx;
+    }
+
+    // Frame camera to recommended industrial aisle viewpoint
+    const f32 aspect    = (m_vpHeight > 0U) ? (static_cast<f32>(m_vpWidth) / static_cast<f32>(m_vpHeight)) : (16.0f / 9.0f);
+    const f32 sceneDiag = std::max(glm::length(m_sceneBounds.Size()), 20.0f);
+    (void)m_camera.SetPerspective(math::ToRadians(55.0f), aspect, 0.1f, std::max(sceneDiag * 4.0f, 250.0f));
+    m_camera.SetPosition(summary.recommendedCameraPos);
+    m_camera.LookAt(summary.recommendedCameraTarget);
+
+    m_cameraController.mode             = CameraControlMode::FreeFly;
+    m_cameraController.orbitTarget      = summary.recommendedCameraTarget;
+    m_cameraController.orbitDistance    = std::max(glm::length(summary.recommendedCameraPos - summary.recommendedCameraTarget), 4.0f);
+    m_cameraController.minOrbitDistance = 0.5f;
+    m_cameraController.maxOrbitDistance = std::max(sceneDiag * 2.5f, 150.0f);
+    m_cameraController.moveSpeed        = 16.0f;
+    m_cameraController.zoomSpeed        = 12.0f;
+
+    char msg[128]{};
+    std::snprintf(msg,
+                  sizeof(msg),
+                  "Loaded Industrial Stress (%u spheres, %u occluders, %u meshes).",
+                  summary.denseSphereEntities,
+                  summary.occluderWallEntities,
+                  summary.totalMeshEntities);
+    m_statusMessage = msg;
 }
 
 bool EditorApp::LoadExternalGltfScene(const std::string& path) noexcept {
@@ -1180,10 +1287,35 @@ void EditorApp::StartPlaySession() noexcept {
     }
 
     const std::filesystem::path runtimeExe(IXION_RUNTIME_EXECUTABLE_PATH);
-    const std::vector<std::string> launchArgs{
+    std::vector<std::string> launchArgs{
         "--scene=" + m_playSnapshotPath.string(),
         "--play-session"
     };
+    switch (m_frameConfig.geometryPath) {
+        case GeometryPipelinePath::PrimaryVertexGpuDriven:
+            launchArgs.emplace_back("--gpu-driven");
+            break;
+        case GeometryPipelinePath::OpportunisticMeshShaderIndirect:
+            launchArgs.emplace_back("--mesh-shader-indirect");
+            break;
+        case GeometryPipelinePath::OpportunisticMeshShader:
+            launchArgs.emplace_back("--mesh-shader");
+            break;
+        case GeometryPipelinePath::PrimaryVertex:
+            launchArgs.emplace_back("--primary-vertex");
+            break;
+        case GeometryPipelinePath::Auto:
+            break;
+    }
+    if (m_frameConfig.enableHiZCulling) {
+        launchArgs.emplace_back("--hiz");
+    }
+    if (!m_frameConfig.enableTwoPhaseHiZ) {
+        launchArgs.emplace_back("--no-two-phase");
+    }
+    if (m_frameConfig.forceIndirectFallback) {
+        launchArgs.emplace_back("--indirect-fallback");
+    }
 
     m_playProcessLaunched = m_playProcess.Launch(runtimeExe, launchArgs);
     if (!m_playProcessLaunched) {
@@ -1300,6 +1432,16 @@ void EditorApp::DrawMainMenuBar() noexcept {
         ImGui::Separator();
         if (ImGui::MenuItem("Exit")) {
             m_window->RequestClose();
+        }
+        ImGui::EndMenu();
+    }
+
+    if (ImGui::BeginMenu("Scene")) {
+        if (ImGui::MenuItem("Load Industrial Stress (2,048+)", nullptr, false, !isPlaying)) {
+            LoadIndustrialStressScene();
+        }
+        if (ImGui::MenuItem("Reset Default 5x5 Scene", nullptr, false, !isPlaying)) {
+            LoadProceduralCalibrationScene();
         }
         ImGui::EndMenu();
     }
@@ -1439,20 +1581,73 @@ void EditorApp::DrawViewportPanel(u32 activeFrameSlot) noexcept {
                 ImGui::OpenPopup("LodMeshletsPopover");
             }
             if (ImGui::BeginPopup("LodMeshletsPopover")) {
-                const char* geoPathLabels[] = {"Auto", "Primary (Vertex)", "Mesh Shader (EXT)"};
-                int         geoPathIdx      = static_cast<int>(m_frameConfig.geometryPath);
-                ImGui::SetNextItemWidth(160.0f);
-                if (ImGui::Combo("Geometry Path", &geoPathIdx, geoPathLabels, 3)) {
-                    m_frameConfig.geometryPath = static_cast<GeometryPipelinePath>(std::clamp(geoPathIdx, 0, 2));
+                const char* geoPathLabels[] = {
+                    "Auto",
+                    "Primary (CPU)",
+                    "Primary (GPU-Driven)",
+                    "Mesh Shader (Direct)",
+                    "Mesh Shader (Indirect)"
+                };
+                constexpr std::array<GeometryPipelinePath, 5> kComboToPath{{
+                    GeometryPipelinePath::Auto,
+                    GeometryPipelinePath::PrimaryVertex,
+                    GeometryPipelinePath::PrimaryVertexGpuDriven,
+                    GeometryPipelinePath::OpportunisticMeshShader,
+                    GeometryPipelinePath::OpportunisticMeshShaderIndirect
+                }};
+                int geoPathIdx = 0;
+                for (int i = 0; i < 5; ++i) {
+                    if (kComboToPath[static_cast<usize>(i)] == m_frameConfig.geometryPath) {
+                        geoPathIdx = i;
+                        break;
+                    }
                 }
-                if (m_renderer.SupportsMeshShaderPath()) {
+                ImGui::SetNextItemWidth(190.0f);
+                if (ImGui::Combo("Geometry Path", &geoPathIdx, geoPathLabels, 5)) {
+                    m_frameConfig.geometryPath = kComboToPath[static_cast<usize>(std::clamp(geoPathIdx, 0, 4))];
+                }
+
+                if (m_renderer.SupportsGpuDrivenPath()) {
+                    const bool indirectCountActive =
+                        m_device &&
+                        m_device->GetGpuCapabilities().supportsDrawIndirectCount &&
+                        !m_frameConfig.forceIndirectFallback;
                     ImGui::TextColored(ImVec4(0.45f, 0.92f, 0.55f, 1.0f),
-                                       "Mesh Shaders: Supported (%s)",
-                                       ToString(m_tierPolicy.tier));
+                                       "GPU-Driven: ON (%s)",
+                                       indirectCountActive ? "IndirectCount" : "Fallback");
                 } else {
                     ImGui::TextColored(ImVec4(0.95f, 0.72f, 0.35f, 1.0f),
-                                       "Mesh Shaders: Unavailable / Fallback to Primary");
+                                       "GPU-Driven: Unavailable");
                 }
+
+                if (m_renderer.SupportsMeshShaderPath()) {
+                    ImGui::TextColored(ImVec4(0.45f, 0.92f, 0.55f, 1.0f),
+                                       "Mesh Shaders: Supported (%s%s)",
+                                       ToString(m_tierPolicy.tier),
+                                       m_renderer.SupportsIndirectMeshShaderPath() ? ", Indirect OK" : "");
+                } else {
+                    ImGui::TextColored(ImVec4(0.95f, 0.72f, 0.35f, 1.0f),
+                                       "Mesh Shaders: Unavailable");
+                }
+                ImGui::Separator();
+
+                const bool supportsHiZ = m_renderer.SupportsHiZCulling();
+                if (!supportsHiZ) {
+                    ImGui::BeginDisabled();
+                }
+                ImGui::Checkbox("Hi-Z Occlusion", &m_frameConfig.enableHiZCulling);
+                if (!m_frameConfig.enableHiZCulling) {
+                    ImGui::BeginDisabled();
+                }
+                ImGui::Checkbox("Two-Phase Hi-Z", &m_frameConfig.enableTwoPhaseHiZ);
+                if (!m_frameConfig.enableHiZCulling) {
+                    ImGui::EndDisabled();
+                }
+                if (!supportsHiZ) {
+                    ImGui::EndDisabled();
+                }
+                ImGui::Checkbox("Freeze Culling Camera", &m_frameConfig.freezeCullingCamera);
+                ImGui::Checkbox("Force Indirect Fallback", &m_frameConfig.forceIndirectFallback);
                 ImGui::Separator();
 
                 const char* lodLabels[] = {"Auto", "LOD 0", "LOD 1", "LOD 2", "LOD 3"};
@@ -1506,6 +1701,10 @@ void EditorApp::DrawViewportPanel(u32 activeFrameSlot) noexcept {
 
             if (ImGui::Button("Reset Cam")) {
                 FrameCameraToScene(m_sceneBounds);
+            }
+            if (m_frameConfig.freezeCullingCamera) {
+                ImGui::SameLine();
+                ImGui::TextColored(ImVec4(1.0f, 0.45f, 0.14f, 1.0f), "[CULL FROZEN]");
             }
         } else {
             ImGui::TextDisabled("Runtime Preview (Main Camera - PBR+IBL)");
@@ -2110,23 +2309,61 @@ void EditorApp::DrawGpuProfilerPanel() noexcept {
                     m_lastMetrics.activeLocalLights,
                     m_lastMetrics.executedGraphPasses,
                     m_lastMetrics.culledGraphPasses);
-        if (m_lastMetrics.meshShaderPathActive) {
+        if (m_lastMetrics.indirectMeshShaderPathActive) {
+            ImGui::TextColored(ImVec4(0.35f, 0.95f, 0.85f, 1.0f),
+                               "Path: Mesh Shader (Indirect) | IndirectMeshDispatches: %u",
+                               m_lastMetrics.submittedIndirectMeshTaskDispatches);
+        } else if (m_lastMetrics.gpuDrivenPathActive) {
+            ImGui::TextColored(ImVec4(0.45f, 0.85f, 1.0f, 1.0f),
+                               "Path: Primary (GPU-Driven) | IndirectDraws: %u",
+                               m_lastMetrics.submittedIndirectDraws);
+        } else if (m_lastMetrics.meshShaderPathActive) {
             ImGui::TextColored(ImVec4(0.45f, 0.92f, 0.55f, 1.0f),
-                               "Path: MeshShader (EXT) | TaskDispatches: %u",
+                               "Path: Mesh Shader (Direct) | TaskDispatches: %u",
                                m_lastMetrics.submittedMeshTaskDispatches);
         } else {
-            ImGui::Text("Path: Primary (Vertex) | Draws: %u",
+            ImGui::Text("Path: Primary (CPU) | Draws: %u",
                         m_lastMetrics.submittedMeshletDraws);
         }
-        ImGui::Text("Meshlets: %u/%u (culled %u) | Draws: %u | LODs: [%u/%u/%u/%u]",
-                    m_lastMetrics.visibleMeshlets,
-                    m_lastMetrics.totalMeshlets,
-                    m_lastMetrics.culledMeshlets,
-                    m_lastMetrics.submittedMeshletDraws,
-                    m_lastMetrics.lodEntityCounts[0],
-                    m_lastMetrics.lodEntityCounts[1],
-                    m_lastMetrics.lodEntityCounts[2],
-                    m_lastMetrics.lodEntityCounts[3]);
+
+        if (m_lastMetrics.gpuDrivenPathActive) {
+            const GpuCullStats& gs = m_lastMetrics.gpuCullStats;
+            const u32 totalGpuInst = gs.visibleInstanceCount + gs.frustumCulledInstanceCount;
+            ImGui::Text("GPU Inst: %u/%u (frustumCulled=%u)",
+                        gs.visibleInstanceCount,
+                        totalGpuInst,
+                        gs.frustumCulledInstanceCount);
+            ImGui::Text("GPU Meshlets: %u/%u (frustum=%u cone=%u hiZ=%u disocc=%u ovf=%u)",
+                        gs.visibleMeshletCount,
+                        gs.totalCandidateMeshlets,
+                        gs.frustumCulledMeshletCount,
+                        gs.coneCulledMeshletCount,
+                        gs.hiZCulledMeshletCount,
+                        gs.hiZDisoccludedMeshletCount,
+                        gs.overflowedDrawCount);
+            const char* hiZState = m_lastMetrics.hiZCullingActive
+                                       ? (m_lastMetrics.hiZTwoPhaseActive ? "ON(2-Phase)" : "ON(1-Phase)")
+                                       : "OFF";
+            ImGui::Text("Buckets: single=%u double=%u | LODs: [%u/%u/%u/%u] | Hi-Z: %s%s",
+                        gs.singleSidedDrawCount,
+                        gs.doubleSidedDrawCount,
+                        gs.lodInstanceCounts[0],
+                        gs.lodInstanceCounts[1],
+                        gs.lodInstanceCounts[2],
+                        gs.lodInstanceCounts[3],
+                        hiZState,
+                        m_lastMetrics.cullingCameraFrozen ? " [FROZEN]" : "");
+        } else {
+            ImGui::Text("Meshlets: %u/%u (culled %u) | Draws: %u | LODs: [%u/%u/%u/%u]",
+                        m_lastMetrics.visibleMeshlets,
+                        m_lastMetrics.totalMeshlets,
+                        m_lastMetrics.culledMeshlets,
+                        m_lastMetrics.submittedMeshletDraws,
+                        m_lastMetrics.lodEntityCounts[0],
+                        m_lastMetrics.lodEntityCounts[1],
+                        m_lastMetrics.lodEntityCounts[2],
+                        m_lastMetrics.lodEntityCounts[3]);
+        }
         ImGui::Checkbox("Animate Demo Lights", &m_animateLights);
         ImGui::Separator();
 

@@ -221,11 +221,16 @@ bool ForwardPlusPass::Initialize(IRhiDevice& device,
             return device.UpdateDescriptorSet(w);
         };
 
+        m_clusterParamsBuffers[f]       = clusterSystem.GetParamsBuffer(f);
+        m_clusterLightsBuffers[f]       = clusterSystem.GetLightsBuffer(f);
+        m_clusterLightGridBuffers[f]    = clusterSystem.GetLightGridBuffer(f);
+        m_clusterLightIndicesBuffers[f] = clusterSystem.GetLightIndicesBuffer(f);
+
         if (!writeBuf(0U, RhiDescriptorType::UniformBuffer, m_sceneUbo[f]) ||
-            !writeBuf(1U, RhiDescriptorType::UniformBuffer, clusterSystem.GetParamsBuffer(f)) ||
-            !writeBuf(2U, RhiDescriptorType::StorageBuffer, clusterSystem.GetLightsBuffer(f)) ||
-            !writeBuf(3U, RhiDescriptorType::StorageBuffer, clusterSystem.GetLightGridBuffer(f)) ||
-            !writeBuf(4U, RhiDescriptorType::StorageBuffer, clusterSystem.GetLightIndicesBuffer(f))) {
+            !writeBuf(1U, RhiDescriptorType::UniformBuffer, m_clusterParamsBuffers[f]) ||
+            !writeBuf(2U, RhiDescriptorType::StorageBuffer, m_clusterLightsBuffers[f]) ||
+            !writeBuf(3U, RhiDescriptorType::StorageBuffer, m_clusterLightGridBuffers[f]) ||
+            !writeBuf(4U, RhiDescriptorType::StorageBuffer, m_clusterLightIndicesBuffers[f])) {
             IX_LOG_ERROR("ForwardPlusPass", "Failed to update Forward+ per-frame Scene DescriptorSet.");
             Shutdown();
             return false;
@@ -502,7 +507,8 @@ bool ForwardPlusPass::InitializeBindlessIbl(RhiDescriptorSetLayoutHandle bindles
         m_frameBindlessDrawItems[f].reserve(256U);
     }
 
-    m_bindlessInitialized = true;
+    m_boundShadowSetLayout = resolvedShadowLayout;
+    m_bindlessInitialized  = true;
     return true;
 }
 
@@ -529,6 +535,13 @@ bool ForwardPlusPass::InitializeMeshShaders(const ClusteredLightSystem& clusterS
                 p = {};
             }
         };
+        destroyPipe(m_gpuDrivenWireframePipeline);
+        destroyPipe(m_gpuDrivenDoubleSidedDirectPipeline);
+        destroyPipe(m_gpuDrivenOpaqueDirectPipeline);
+        destroyPipe(m_gpuDrivenDoubleSidedPrepassPipeline);
+        destroyPipe(m_gpuDrivenOpaquePrepassPipeline);
+        destroyPipe(m_gpuDrivenDepthDoubleSidedPipeline);
+        destroyPipe(m_gpuDrivenDepthPrepassPipeline);
         destroyPipe(m_meshWireframePipeline);
         destroyPipe(m_meshOpaqueDirectDoubleSidedPipeline);
         destroyPipe(m_meshOpaqueDirectPipeline);
@@ -538,6 +551,10 @@ bool ForwardPlusPass::InitializeMeshShaders(const ClusteredLightSystem& clusterS
         destroyPipe(m_meshDepthPrepassPipeline);
 
         for (u32 f = 0U; f < kRgMaxFramesInFlight; ++f) {
+            if (m_gpuDrivenSceneSets[f].IsValid()) {
+                m_device->DestroyDescriptorSet(m_gpuDrivenSceneSets[f]);
+                m_gpuDrivenSceneSets[f] = {};
+            }
             if (m_meshSceneSets[f].IsValid()) {
                 m_device->DestroyDescriptorSet(m_meshSceneSets[f]);
                 m_meshSceneSets[f] = {};
@@ -634,11 +651,16 @@ bool ForwardPlusPass::InitializeMeshShaders(const ClusteredLightSystem& clusterS
             return m_device->UpdateDescriptorSet(w);
         };
 
+        m_clusterParamsBuffers[f]       = clusterSystem.GetParamsBuffer(f);
+        m_clusterLightsBuffers[f]       = clusterSystem.GetLightsBuffer(f);
+        m_clusterLightGridBuffers[f]    = clusterSystem.GetLightGridBuffer(f);
+        m_clusterLightIndicesBuffers[f] = clusterSystem.GetLightIndicesBuffer(f);
+
         if (!writeBuf(0U, RhiDescriptorType::UniformBuffer, m_sceneUbo[f]) ||
-            !writeBuf(1U, RhiDescriptorType::UniformBuffer, clusterSystem.GetParamsBuffer(f)) ||
-            !writeBuf(2U, RhiDescriptorType::StorageBuffer, clusterSystem.GetLightsBuffer(f)) ||
-            !writeBuf(3U, RhiDescriptorType::StorageBuffer, clusterSystem.GetLightGridBuffer(f)) ||
-            !writeBuf(4U, RhiDescriptorType::StorageBuffer, clusterSystem.GetLightIndicesBuffer(f))) {
+            !writeBuf(1U, RhiDescriptorType::UniformBuffer, m_clusterParamsBuffers[f]) ||
+            !writeBuf(2U, RhiDescriptorType::StorageBuffer, m_clusterLightsBuffers[f]) ||
+            !writeBuf(3U, RhiDescriptorType::StorageBuffer, m_clusterLightGridBuffers[f]) ||
+            !writeBuf(4U, RhiDescriptorType::StorageBuffer, m_clusterLightIndicesBuffers[f])) {
             destroyMeshShaders();
             return false;
         }
@@ -767,6 +789,557 @@ bool ForwardPlusPass::UpdateMeshShaderGeometryBindings(u32 frameIndex,
            writeStorage(9U, globalMeshletTriangleBuffer);
 }
 
+bool ForwardPlusPass::InitializeGpuDriven(const ClusteredLightSystem& clusterSystem,
+                                          RhiDescriptorSetLayoutHandle bindlessMaterialLayout,
+                                          RhiDescriptorSetLayoutHandle shadowSetLayout,
+                                          std::span<const u32> gpuDrivenVertSpirv,
+                                          std::span<const u32> gpuDrivenDepthVertSpirv,
+                                          std::span<const u32> bindlessFragSpirv) noexcept {
+    (void)bindlessFragSpirv;
+    if (!m_initialized || !m_bindlessInitialized || m_device == nullptr ||
+        !clusterSystem.IsInitialized() || !bindlessMaterialLayout.IsValid() ||
+        gpuDrivenVertSpirv.empty() || gpuDrivenDepthVertSpirv.empty()) {
+        return false;
+    }
+
+    auto destroyGpuDriven = [&]() noexcept {
+        if (m_device == nullptr) {
+            return;
+        }
+        auto destroyPipe = [&](RhiPipelineHandle& p) noexcept {
+            if (p.IsValid()) {
+                m_device->DestroyPipeline(p);
+                p = {};
+            }
+        };
+        destroyPipe(m_gpuDrivenWireframePipeline);
+        destroyPipe(m_gpuDrivenDoubleSidedDirectPipeline);
+        destroyPipe(m_gpuDrivenOpaqueDirectPipeline);
+        destroyPipe(m_gpuDrivenDoubleSidedPrepassPipeline);
+        destroyPipe(m_gpuDrivenOpaquePrepassPipeline);
+        destroyPipe(m_gpuDrivenDepthDoubleSidedPipeline);
+        destroyPipe(m_gpuDrivenDepthPrepassPipeline);
+
+        for (u32 f = 0U; f < kRgMaxFramesInFlight; ++f) {
+            if (m_gpuDrivenSceneSetsPhase2[f].IsValid()) {
+                m_device->DestroyDescriptorSet(m_gpuDrivenSceneSetsPhase2[f]);
+                m_gpuDrivenSceneSetsPhase2[f] = {};
+            }
+            if (m_gpuDrivenSceneSets[f].IsValid()) {
+                m_device->DestroyDescriptorSet(m_gpuDrivenSceneSets[f]);
+                m_gpuDrivenSceneSets[f] = {};
+            }
+        }
+        if (m_gpuDrivenSceneSetLayout.IsValid()) {
+            m_device->DestroyDescriptorSetLayout(m_gpuDrivenSceneSetLayout);
+            m_gpuDrivenSceneSetLayout = {};
+        }
+        if (m_gpuDrivenDepthVertShader.IsValid()) {
+            m_device->DestroyShader(m_gpuDrivenDepthVertShader);
+            m_gpuDrivenDepthVertShader = {};
+        }
+        if (m_gpuDrivenVertShader.IsValid()) {
+            m_device->DestroyShader(m_gpuDrivenVertShader);
+            m_gpuDrivenVertShader = {};
+        }
+        m_gpuDrivenInitialized = false;
+    };
+
+    if (m_gpuDrivenInitialized) {
+        destroyGpuDriven();
+    }
+
+    const RhiDescriptorSetLayoutHandle resolvedShadowLayout =
+        shadowSetLayout.IsValid() ? shadowSetLayout : m_ownedFallbackShadowLayout;
+    if (!resolvedShadowLayout.IsValid() || !m_iblSetLayout.IsValid() || !m_bindlessFragShader.IsValid()) {
+        return false;
+    }
+
+    m_gpuDrivenVertShader = m_device->CreateShader(RhiShaderDesc{
+        RhiShaderStage::Vertex, gpuDrivenVertSpirv, "main", "ForwardPlusGpuDrivenVS"
+    });
+    m_gpuDrivenDepthVertShader = m_device->CreateShader(RhiShaderDesc{
+        RhiShaderStage::Vertex, gpuDrivenDepthVertSpirv, "main", "DepthPrepassGpuDrivenVS"
+    });
+    if (!m_gpuDrivenVertShader.IsValid() || !m_gpuDrivenDepthVertShader.IsValid()) {
+        IX_LOG_WARN("ForwardPlusPass", "InitializeGpuDriven: failed to create GPU-driven vertex shaders.");
+        destroyGpuDriven();
+        return false;
+    }
+
+    // Set 0 (bindings 0..4 scene/clusters + bindings 5..6 GPU-driven instances/visible draws)
+    RhiDescriptorSetLayoutDesc gpuSceneLayoutDesc{};
+    gpuSceneLayoutDesc.bindingCount = 7U;
+    gpuSceneLayoutDesc.debugName    = "ForwardPlusGpuDrivenSceneSetLayout";
+    gpuSceneLayoutDesc.bindings[0]  = RhiDescriptorBinding{
+        0U, RhiDescriptorType::UniformBuffer, 1U, RhiShaderStageFlags::Vertex | RhiShaderStageFlags::Fragment
+    };
+    gpuSceneLayoutDesc.bindings[1]  = RhiDescriptorBinding{1U, RhiDescriptorType::UniformBuffer, 1U, RhiShaderStageFlags::Fragment};
+    gpuSceneLayoutDesc.bindings[2]  = RhiDescriptorBinding{2U, RhiDescriptorType::StorageBuffer, 1U, RhiShaderStageFlags::Fragment};
+    gpuSceneLayoutDesc.bindings[3]  = RhiDescriptorBinding{3U, RhiDescriptorType::StorageBuffer, 1U, RhiShaderStageFlags::Fragment};
+    gpuSceneLayoutDesc.bindings[4]  = RhiDescriptorBinding{4U, RhiDescriptorType::StorageBuffer, 1U, RhiShaderStageFlags::Fragment};
+    gpuSceneLayoutDesc.bindings[5]  = RhiDescriptorBinding{5U, RhiDescriptorType::StorageBuffer, 1U, RhiShaderStageFlags::Vertex};
+    gpuSceneLayoutDesc.bindings[6]  = RhiDescriptorBinding{6U, RhiDescriptorType::StorageBuffer, 1U, RhiShaderStageFlags::Vertex};
+
+    m_gpuDrivenSceneSetLayout = m_device->CreateDescriptorSetLayout(gpuSceneLayoutDesc);
+    if (!m_gpuDrivenSceneSetLayout.IsValid()) {
+        IX_LOG_WARN("ForwardPlusPass", "InitializeGpuDriven: failed to create Set 0 GPU-driven layout.");
+        destroyGpuDriven();
+        return false;
+    }
+
+    for (u32 f = 0U; f < kRgMaxFramesInFlight; ++f) {
+        m_gpuDrivenSceneSets[f]       = m_device->CreateDescriptorSet(m_gpuDrivenSceneSetLayout);
+        m_gpuDrivenSceneSetsPhase2[f] = m_device->CreateDescriptorSet(m_gpuDrivenSceneSetLayout);
+        if (!m_gpuDrivenSceneSets[f].IsValid() || !m_gpuDrivenSceneSetsPhase2[f].IsValid()) {
+            destroyGpuDriven();
+            return false;
+        }
+
+        auto writeBuf = [&](RhiDescriptorSetHandle set, u32 binding, RhiDescriptorType type, RhiBufferHandle buf) noexcept {
+            RhiDescriptorWrite w{};
+            w.set     = set;
+            w.binding = binding;
+            w.type    = type;
+            w.buffer  = buf;
+            return m_device->UpdateDescriptorSet(w);
+        };
+
+        if (!writeBuf(m_gpuDrivenSceneSets[f], 0U, RhiDescriptorType::UniformBuffer, m_sceneUbo[f]) ||
+            !writeBuf(m_gpuDrivenSceneSets[f], 1U, RhiDescriptorType::UniformBuffer, clusterSystem.GetParamsBuffer(f)) ||
+            !writeBuf(m_gpuDrivenSceneSets[f], 2U, RhiDescriptorType::StorageBuffer, clusterSystem.GetLightsBuffer(f)) ||
+            !writeBuf(m_gpuDrivenSceneSets[f], 3U, RhiDescriptorType::StorageBuffer, clusterSystem.GetLightGridBuffer(f)) ||
+            !writeBuf(m_gpuDrivenSceneSets[f], 4U, RhiDescriptorType::StorageBuffer, clusterSystem.GetLightIndicesBuffer(f)) ||
+            !writeBuf(m_gpuDrivenSceneSetsPhase2[f], 0U, RhiDescriptorType::UniformBuffer, m_sceneUbo[f]) ||
+            !writeBuf(m_gpuDrivenSceneSetsPhase2[f], 1U, RhiDescriptorType::UniformBuffer, clusterSystem.GetParamsBuffer(f)) ||
+            !writeBuf(m_gpuDrivenSceneSetsPhase2[f], 2U, RhiDescriptorType::StorageBuffer, clusterSystem.GetLightsBuffer(f)) ||
+            !writeBuf(m_gpuDrivenSceneSetsPhase2[f], 3U, RhiDescriptorType::StorageBuffer, clusterSystem.GetLightGridBuffer(f)) ||
+            !writeBuf(m_gpuDrivenSceneSetsPhase2[f], 4U, RhiDescriptorType::StorageBuffer, clusterSystem.GetLightIndicesBuffer(f))) {
+            destroyGpuDriven();
+            return false;
+        }
+    }
+
+    const RhiVertexBinding vertexBinding{0U, static_cast<u32>(sizeof(Vertex3D)), false};
+    const RhiVertexAttribute depthPositionAttr{
+        0U, 0U, RhiFormat::R32G32B32_FLOAT, static_cast<u32>(offsetof(Vertex3D, position))
+    };
+    const std::array<RhiVertexAttribute, 4> forwardAttributes{{
+        RhiVertexAttribute{0U, 0U, RhiFormat::R32G32B32_FLOAT, static_cast<u32>(offsetof(Vertex3D, position))},
+        RhiVertexAttribute{1U, 0U, RhiFormat::R32G32B32_FLOAT, static_cast<u32>(offsetof(Vertex3D, normal))},
+        RhiVertexAttribute{2U, 0U, RhiFormat::R32G32_FLOAT, static_cast<u32>(offsetof(Vertex3D, uv))},
+        RhiVertexAttribute{3U, 0U, RhiFormat::R32G32B32A32_FLOAT, static_cast<u32>(offsetof(Vertex3D, tangent))}
+    }};
+    const std::array<RhiDescriptorSetLayoutHandle, 4> gpuDrivenOpaqueLayouts{
+        m_gpuDrivenSceneSetLayout, bindlessMaterialLayout, m_iblSetLayout, resolvedShadowLayout
+    };
+
+    // 1. ZPrepass pipelines (depth-only, zero push constants)
+    RhiGraphicsPipelineDesc depthDesc{};
+    depthDesc.vertexShader         = m_gpuDrivenDepthVertShader;
+    depthDesc.vertexBindings       = std::span<const RhiVertexBinding>(&vertexBinding, 1U);
+    depthDesc.vertexAttributes     = std::span<const RhiVertexAttribute>(&depthPositionAttr, 1U);
+    depthDesc.descriptorSetLayouts = std::span<const RhiDescriptorSetLayoutHandle>(&m_gpuDrivenSceneSetLayout, 1U);
+    depthDesc.cullMode             = RhiCullMode::Back;
+    depthDesc.frontFace            = RhiFrontFace::CounterClockwise;
+    depthDesc.colorFormat          = RhiFormat::Unknown;
+    depthDesc.depthFormat          = m_depthFormat;
+    depthDesc.depthTestEnable      = true;
+    depthDesc.depthWriteEnable     = true;
+    depthDesc.depthCompareOp       = RhiCompareOp::Less;
+    depthDesc.debugName            = "GpuDrivenZPrepassPipeline";
+    m_gpuDrivenDepthPrepassPipeline = m_device->CreateGraphicsPipeline(depthDesc);
+
+    depthDesc.cullMode                   = RhiCullMode::None;
+    depthDesc.debugName                  = "GpuDrivenZPrepassDoubleSidedPipeline";
+    m_gpuDrivenDepthDoubleSidedPipeline  = m_device->CreateGraphicsPipeline(depthDesc);
+
+    // 2. Opaque Prepass pipelines (IMR: depthWrite = false, Equal)
+    RhiGraphicsPipelineDesc opaqueDesc{};
+    opaqueDesc.vertexShader         = m_gpuDrivenVertShader;
+    opaqueDesc.fragmentShader       = m_bindlessFragShader;
+    opaqueDesc.vertexBindings       = std::span<const RhiVertexBinding>(&vertexBinding, 1U);
+    opaqueDesc.vertexAttributes     = forwardAttributes;
+    opaqueDesc.descriptorSetLayouts = gpuDrivenOpaqueLayouts;
+    opaqueDesc.cullMode             = RhiCullMode::Back;
+    opaqueDesc.frontFace            = RhiFrontFace::CounterClockwise;
+    opaqueDesc.colorFormat          = m_colorFormat;
+    opaqueDesc.depthFormat          = m_depthFormat;
+    opaqueDesc.depthTestEnable      = true;
+    opaqueDesc.depthWriteEnable     = false;
+    opaqueDesc.depthCompareOp       = RhiCompareOp::Equal;
+    opaqueDesc.debugName            = "GpuDrivenOpaquePrepassPipeline";
+    m_gpuDrivenOpaquePrepassPipeline = m_device->CreateGraphicsPipeline(opaqueDesc);
+
+    opaqueDesc.cullMode                     = RhiCullMode::None;
+    opaqueDesc.debugName                    = "GpuDrivenDoubleSidedPrepassPipeline";
+    m_gpuDrivenDoubleSidedPrepassPipeline   = m_device->CreateGraphicsPipeline(opaqueDesc);
+
+    // 3. Opaque Direct pipelines (TBDR: depthWrite = true, Less)
+    opaqueDesc.cullMode               = RhiCullMode::Back;
+    opaqueDesc.depthWriteEnable       = true;
+    opaqueDesc.depthCompareOp         = RhiCompareOp::Less;
+    opaqueDesc.debugName              = "GpuDrivenOpaqueDirectPipeline";
+    m_gpuDrivenOpaqueDirectPipeline   = m_device->CreateGraphicsPipeline(opaqueDesc);
+
+    opaqueDesc.cullMode                    = RhiCullMode::None;
+    opaqueDesc.debugName                   = "GpuDrivenDoubleSidedDirectPipeline";
+    m_gpuDrivenDoubleSidedDirectPipeline   = m_device->CreateGraphicsPipeline(opaqueDesc);
+
+    if (!m_gpuDrivenDepthPrepassPipeline.IsValid() || !m_gpuDrivenDepthDoubleSidedPipeline.IsValid() ||
+        !m_gpuDrivenOpaquePrepassPipeline.IsValid() || !m_gpuDrivenDoubleSidedPrepassPipeline.IsValid() ||
+        !m_gpuDrivenOpaqueDirectPipeline.IsValid() || !m_gpuDrivenDoubleSidedDirectPipeline.IsValid()) {
+        IX_LOG_WARN("ForwardPlusPass", "InitializeGpuDriven: failed to create GPU-driven graphics pipelines.");
+        destroyGpuDriven();
+        return false;
+    }
+
+    // 4. Optional Wireframe pipeline
+    if (m_device->GetGpuCapabilities().supportsWireframe) {
+        opaqueDesc.cullMode         = RhiCullMode::None;
+        opaqueDesc.polygonMode      = RhiPolygonMode::Line;
+        opaqueDesc.depthTestEnable  = true;
+        opaqueDesc.depthWriteEnable = true;
+        opaqueDesc.depthCompareOp   = RhiCompareOp::Less;
+        opaqueDesc.debugName        = "GpuDrivenWireframePipeline";
+        m_gpuDrivenWireframePipeline = m_device->CreateGraphicsPipeline(opaqueDesc);
+        if (!m_gpuDrivenWireframePipeline.IsValid()) {
+            IX_LOG_WARN("ForwardPlusPass", "InitializeGpuDriven: failed to create GpuDrivenWireframePipeline.");
+            destroyGpuDriven();
+            return false;
+        }
+    }
+
+    m_gpuDrivenInitialized = true;
+    return true;
+}
+
+bool ForwardPlusPass::UpdateGpuDrivenBuffers(u32 frameIndex,
+                                             RhiBufferHandle instanceBuffer,
+                                             RhiBufferHandle visibleDrawBuffer) noexcept {
+    if (!m_gpuDrivenInitialized || m_device == nullptr ||
+        !instanceBuffer.IsValid() || !visibleDrawBuffer.IsValid()) {
+        return false;
+    }
+
+    const u32 slot = frameIndex % kRgMaxFramesInFlight;
+    auto writeStorage = [&](u32 binding, RhiBufferHandle buf) noexcept {
+        RhiDescriptorWrite w{};
+        w.set     = m_gpuDrivenSceneSets[slot];
+        w.binding = binding;
+        w.type    = RhiDescriptorType::StorageBuffer;
+        w.buffer  = buf;
+        return m_device->UpdateDescriptorSet(w);
+    };
+
+    return writeStorage(5U, instanceBuffer) && writeStorage(6U, visibleDrawBuffer);
+}
+
+bool ForwardPlusPass::UpdateGpuDrivenPhase2Buffers(u32 frameIndex,
+                                                   RhiBufferHandle instanceBuffer,
+                                                   RhiBufferHandle phase2VisibleDrawBuffer) noexcept {
+    if (!m_gpuDrivenInitialized || m_device == nullptr ||
+        !instanceBuffer.IsValid() || !phase2VisibleDrawBuffer.IsValid()) {
+        return false;
+    }
+
+    const u32 slot = frameIndex % kRgMaxFramesInFlight;
+    auto writeStorage = [&](u32 binding, RhiBufferHandle buf) noexcept {
+        RhiDescriptorWrite w{};
+        w.set     = m_gpuDrivenSceneSetsPhase2[slot];
+        w.binding = binding;
+        w.type    = RhiDescriptorType::StorageBuffer;
+        w.buffer  = buf;
+        return m_device->UpdateDescriptorSet(w);
+    };
+
+    return writeStorage(5U, instanceBuffer) && writeStorage(6U, phase2VisibleDrawBuffer);
+}
+
+bool ForwardPlusPass::InitializeIndirectMeshShaders(RhiDescriptorSetLayoutHandle bindlessMaterialLayout,
+                                                    std::span<const u32> indirectTaskSpirv,
+                                                    std::span<const u32> indirectMeshSpirv,
+                                                    std::span<const u32> indirectDepthMeshSpirv,
+                                                    std::span<const u32> bindlessFragSpirv) noexcept {
+    (void)bindlessFragSpirv;
+    if (!m_initialized || !m_bindlessInitialized || m_device == nullptr ||
+        !bindlessMaterialLayout.IsValid() ||
+        !m_device->GetGpuCapabilities().supportsMeshShaders ||
+        indirectTaskSpirv.empty() || indirectMeshSpirv.empty() || indirectDepthMeshSpirv.empty()) {
+        return false;
+    }
+
+    auto destroyIndirectMeshShaders = [&]() noexcept {
+        if (m_device == nullptr) {
+            return;
+        }
+        auto destroyPipe = [&](RhiPipelineHandle& p) noexcept {
+            if (p.IsValid()) {
+                m_device->DestroyPipeline(p);
+                p = {};
+            }
+        };
+        destroyPipe(m_indirectMeshWireframePipeline);
+        destroyPipe(m_indirectMeshDoubleSidedDirectPipeline);
+        destroyPipe(m_indirectMeshOpaqueDirectPipeline);
+        destroyPipe(m_indirectMeshDoubleSidedPrepassPipeline);
+        destroyPipe(m_indirectMeshOpaquePrepassPipeline);
+        destroyPipe(m_indirectMeshDepthDoubleSidedPipeline);
+        destroyPipe(m_indirectMeshDepthPrepassPipeline);
+
+        for (u32 f = 0U; f < kRgMaxFramesInFlight; ++f) {
+            if (m_indirectMeshSceneSetsPhase2[f].IsValid()) {
+                m_device->DestroyDescriptorSet(m_indirectMeshSceneSetsPhase2[f]);
+                m_indirectMeshSceneSetsPhase2[f] = {};
+            }
+            if (m_indirectMeshSceneSets[f].IsValid()) {
+                m_device->DestroyDescriptorSet(m_indirectMeshSceneSets[f]);
+                m_indirectMeshSceneSets[f] = {};
+            }
+        }
+        if (m_indirectMeshSceneSetLayout.IsValid()) {
+            m_device->DestroyDescriptorSetLayout(m_indirectMeshSceneSetLayout);
+            m_indirectMeshSceneSetLayout = {};
+        }
+        if (m_indirectMeshDepthShader.IsValid()) {
+            m_device->DestroyShader(m_indirectMeshDepthShader);
+            m_indirectMeshDepthShader = {};
+        }
+        if (m_indirectMeshShader.IsValid()) {
+            m_device->DestroyShader(m_indirectMeshShader);
+            m_indirectMeshShader = {};
+        }
+        if (m_indirectMeshTaskShader.IsValid()) {
+            m_device->DestroyShader(m_indirectMeshTaskShader);
+            m_indirectMeshTaskShader = {};
+        }
+        m_indirectMeshShadersInitialized = false;
+    };
+
+    if (m_indirectMeshShadersInitialized) {
+        destroyIndirectMeshShaders();
+    }
+
+    if (!m_boundShadowSetLayout.IsValid() || !m_iblSetLayout.IsValid() || !m_bindlessFragShader.IsValid()) {
+        return false;
+    }
+
+    m_indirectMeshTaskShader = m_device->CreateShader(RhiShaderDesc{
+        RhiShaderStage::Task, indirectTaskSpirv, "main", "MeshletIndirectTS"
+    });
+    m_indirectMeshShader = m_device->CreateShader(RhiShaderDesc{
+        RhiShaderStage::Mesh, indirectMeshSpirv, "main", "MeshletIndirectMS"
+    });
+    m_indirectMeshDepthShader = m_device->CreateShader(RhiShaderDesc{
+        RhiShaderStage::Mesh, indirectDepthMeshSpirv, "main", "MeshletIndirectDepthMS"
+    });
+    if (!m_indirectMeshTaskShader.IsValid() || !m_indirectMeshShader.IsValid() ||
+        !m_indirectMeshDepthShader.IsValid()) {
+        IX_LOG_WARN("ForwardPlusPass", "InitializeIndirectMeshShaders: failed to create indirect Task/Mesh shaders.");
+        destroyIndirectMeshShaders();
+        return false;
+    }
+
+    // Set 0: bindings 0..4 (SceneUBO + ClusteredLightSystem) + bindings 5..12 (GPU-driven indirect mesh pool)
+    RhiDescriptorSetLayoutDesc indLayoutDesc{};
+    indLayoutDesc.bindingCount = 13U;
+    indLayoutDesc.debugName    = "ForwardPlusIndirectMeshSceneSetLayout";
+    indLayoutDesc.bindings[0]  = RhiDescriptorBinding{
+        0U, RhiDescriptorType::UniformBuffer, 1U,
+        RhiShaderStageFlags::Task | RhiShaderStageFlags::Mesh | RhiShaderStageFlags::Fragment
+    };
+    indLayoutDesc.bindings[1]  = RhiDescriptorBinding{1U, RhiDescriptorType::UniformBuffer, 1U, RhiShaderStageFlags::Fragment};
+    indLayoutDesc.bindings[2]  = RhiDescriptorBinding{2U, RhiDescriptorType::StorageBuffer, 1U, RhiShaderStageFlags::Fragment};
+    indLayoutDesc.bindings[3]  = RhiDescriptorBinding{3U, RhiDescriptorType::StorageBuffer, 1U, RhiShaderStageFlags::Fragment};
+    indLayoutDesc.bindings[4]  = RhiDescriptorBinding{4U, RhiDescriptorType::StorageBuffer, 1U, RhiShaderStageFlags::Fragment};
+    indLayoutDesc.bindings[5]  = RhiDescriptorBinding{5U, RhiDescriptorType::StorageBuffer, 1U, RhiShaderStageFlags::Mesh};
+    indLayoutDesc.bindings[6]  = RhiDescriptorBinding{6U, RhiDescriptorType::StorageBuffer, 1U, RhiShaderStageFlags::Mesh};
+    indLayoutDesc.bindings[7]  = RhiDescriptorBinding{7U, RhiDescriptorType::StorageBuffer, 1U, RhiShaderStageFlags::Mesh};
+    indLayoutDesc.bindings[8]  = RhiDescriptorBinding{8U, RhiDescriptorType::StorageBuffer, 1U, RhiShaderStageFlags::Task};
+    indLayoutDesc.bindings[9]  = RhiDescriptorBinding{9U, RhiDescriptorType::StorageBuffer, 1U, RhiShaderStageFlags::Mesh};
+    indLayoutDesc.bindings[10] = RhiDescriptorBinding{10U, RhiDescriptorType::StorageBuffer, 1U, RhiShaderStageFlags::Mesh};
+    indLayoutDesc.bindings[11] = RhiDescriptorBinding{11U, RhiDescriptorType::StorageBuffer, 1U, RhiShaderStageFlags::Mesh};
+    indLayoutDesc.bindings[12] = RhiDescriptorBinding{12U, RhiDescriptorType::StorageBuffer, 1U, RhiShaderStageFlags::Mesh};
+
+    m_indirectMeshSceneSetLayout = m_device->CreateDescriptorSetLayout(indLayoutDesc);
+    if (!m_indirectMeshSceneSetLayout.IsValid()) {
+        IX_LOG_WARN("ForwardPlusPass", "InitializeIndirectMeshShaders: failed to create Set 0 indirect mesh layout.");
+        destroyIndirectMeshShaders();
+        return false;
+    }
+
+    for (u32 f = 0U; f < kRgMaxFramesInFlight; ++f) {
+        m_indirectMeshSceneSets[f]       = m_device->CreateDescriptorSet(m_indirectMeshSceneSetLayout);
+        m_indirectMeshSceneSetsPhase2[f] = m_device->CreateDescriptorSet(m_indirectMeshSceneSetLayout);
+        if (!m_indirectMeshSceneSets[f].IsValid() || !m_indirectMeshSceneSetsPhase2[f].IsValid()) {
+            destroyIndirectMeshShaders();
+            return false;
+        }
+
+        auto writeBuf = [&](RhiDescriptorSetHandle set, u32 binding, RhiDescriptorType type, RhiBufferHandle buf) noexcept {
+            RhiDescriptorWrite w{};
+            w.set     = set;
+            w.binding = binding;
+            w.type    = type;
+            w.buffer  = buf;
+            return m_device->UpdateDescriptorSet(w);
+        };
+
+        if (!writeBuf(m_indirectMeshSceneSets[f], 0U, RhiDescriptorType::UniformBuffer, m_sceneUbo[f]) ||
+            !writeBuf(m_indirectMeshSceneSets[f], 1U, RhiDescriptorType::UniformBuffer, m_clusterParamsBuffers[f]) ||
+            !writeBuf(m_indirectMeshSceneSets[f], 2U, RhiDescriptorType::StorageBuffer, m_clusterLightsBuffers[f]) ||
+            !writeBuf(m_indirectMeshSceneSets[f], 3U, RhiDescriptorType::StorageBuffer, m_clusterLightGridBuffers[f]) ||
+            !writeBuf(m_indirectMeshSceneSets[f], 4U, RhiDescriptorType::StorageBuffer, m_clusterLightIndicesBuffers[f]) ||
+            !writeBuf(m_indirectMeshSceneSetsPhase2[f], 0U, RhiDescriptorType::UniformBuffer, m_sceneUbo[f]) ||
+            !writeBuf(m_indirectMeshSceneSetsPhase2[f], 1U, RhiDescriptorType::UniformBuffer, m_clusterParamsBuffers[f]) ||
+            !writeBuf(m_indirectMeshSceneSetsPhase2[f], 2U, RhiDescriptorType::StorageBuffer, m_clusterLightsBuffers[f]) ||
+            !writeBuf(m_indirectMeshSceneSetsPhase2[f], 3U, RhiDescriptorType::StorageBuffer, m_clusterLightGridBuffers[f]) ||
+            !writeBuf(m_indirectMeshSceneSetsPhase2[f], 4U, RhiDescriptorType::StorageBuffer, m_clusterLightIndicesBuffers[f])) {
+            destroyIndirectMeshShaders();
+            return false;
+        }
+    }
+
+    const RhiPushConstantRange pushRange{
+        RhiShaderStageFlags::Task | RhiShaderStageFlags::Mesh,
+        0U,
+        static_cast<u32>(sizeof(IndirectMeshShaderPushConstants))
+    };
+    const std::array<RhiDescriptorSetLayoutHandle, 4> opaqueLayouts{
+        m_indirectMeshSceneSetLayout, bindlessMaterialLayout, m_iblSetLayout, m_boundShadowSetLayout
+    };
+
+    // 1. ZPrepass indirect mesh pipelines (depth-only)
+    RhiMeshPipelineDesc depthDesc{};
+    depthDesc.taskShader           = m_indirectMeshTaskShader;
+    depthDesc.meshShader           = m_indirectMeshDepthShader;
+    depthDesc.descriptorSetLayouts = std::span<const RhiDescriptorSetLayoutHandle>(&m_indirectMeshSceneSetLayout, 1U);
+    depthDesc.pushConstantRanges   = std::span<const RhiPushConstantRange>(&pushRange, 1U);
+    depthDesc.cullMode             = RhiCullMode::Back;
+    depthDesc.frontFace            = RhiFrontFace::CounterClockwise;
+    depthDesc.polygonMode          = RhiPolygonMode::Fill;
+    depthDesc.blendMode            = RhiBlendMode::None;
+    depthDesc.colorFormat          = RhiFormat::Unknown;
+    depthDesc.depthFormat          = m_depthFormat;
+    depthDesc.depthTestEnable      = true;
+    depthDesc.depthWriteEnable     = true;
+    depthDesc.depthCompareOp       = RhiCompareOp::Less;
+    depthDesc.debugName            = "IndirectMeshZPrepassPipeline";
+    m_indirectMeshDepthPrepassPipeline = m_device->CreateMeshPipeline(depthDesc);
+
+    depthDesc.cullMode                     = RhiCullMode::None;
+    depthDesc.debugName                    = "IndirectMeshZPrepassDoubleSidedPipeline";
+    m_indirectMeshDepthDoubleSidedPipeline = m_device->CreateMeshPipeline(depthDesc);
+
+    // 2. Opaque Prepass indirect mesh pipelines (IMR: depthWrite = false, Equal)
+    RhiMeshPipelineDesc opaqueDesc{};
+    opaqueDesc.taskShader           = m_indirectMeshTaskShader;
+    opaqueDesc.meshShader           = m_indirectMeshShader;
+    opaqueDesc.fragmentShader       = m_bindlessFragShader;
+    opaqueDesc.descriptorSetLayouts = opaqueLayouts;
+    opaqueDesc.pushConstantRanges   = std::span<const RhiPushConstantRange>(&pushRange, 1U);
+    opaqueDesc.cullMode             = RhiCullMode::Back;
+    opaqueDesc.frontFace            = RhiFrontFace::CounterClockwise;
+    opaqueDesc.polygonMode          = RhiPolygonMode::Fill;
+    opaqueDesc.blendMode            = RhiBlendMode::None;
+    opaqueDesc.colorFormat          = m_colorFormat;
+    opaqueDesc.depthFormat          = m_depthFormat;
+    opaqueDesc.depthTestEnable      = true;
+    opaqueDesc.depthWriteEnable     = false;
+    opaqueDesc.depthCompareOp       = RhiCompareOp::Equal;
+    opaqueDesc.debugName            = "IndirectMeshOpaquePrepassPipeline";
+    m_indirectMeshOpaquePrepassPipeline = m_device->CreateMeshPipeline(opaqueDesc);
+
+    opaqueDesc.cullMode                       = RhiCullMode::None;
+    opaqueDesc.debugName                      = "IndirectMeshDoubleSidedPrepassPipeline";
+    m_indirectMeshDoubleSidedPrepassPipeline  = m_device->CreateMeshPipeline(opaqueDesc);
+
+    // 3. Opaque Direct indirect mesh pipelines (TBDR: depthWrite = true, Less)
+    opaqueDesc.cullMode                = RhiCullMode::Back;
+    opaqueDesc.depthWriteEnable        = true;
+    opaqueDesc.depthCompareOp          = RhiCompareOp::Less;
+    opaqueDesc.debugName               = "IndirectMeshOpaqueDirectPipeline";
+    m_indirectMeshOpaqueDirectPipeline = m_device->CreateMeshPipeline(opaqueDesc);
+
+    opaqueDesc.cullMode                     = RhiCullMode::None;
+    opaqueDesc.debugName                    = "IndirectMeshDoubleSidedDirectPipeline";
+    m_indirectMeshDoubleSidedDirectPipeline = m_device->CreateMeshPipeline(opaqueDesc);
+
+    if (!m_indirectMeshDepthPrepassPipeline.IsValid() || !m_indirectMeshDepthDoubleSidedPipeline.IsValid() ||
+        !m_indirectMeshOpaquePrepassPipeline.IsValid() || !m_indirectMeshDoubleSidedPrepassPipeline.IsValid() ||
+        !m_indirectMeshOpaqueDirectPipeline.IsValid() || !m_indirectMeshDoubleSidedDirectPipeline.IsValid()) {
+        IX_LOG_WARN("ForwardPlusPass", "InitializeIndirectMeshShaders: failed to create indirect mesh pipelines.");
+        destroyIndirectMeshShaders();
+        return false;
+    }
+
+    // 4. Optional Wireframe indirect mesh pipeline
+    if (m_device->GetGpuCapabilities().supportsWireframe) {
+        opaqueDesc.cullMode             = RhiCullMode::None;
+        opaqueDesc.polygonMode          = RhiPolygonMode::Line;
+        opaqueDesc.depthTestEnable      = true;
+        opaqueDesc.depthWriteEnable     = true;
+        opaqueDesc.depthCompareOp       = RhiCompareOp::Less;
+        opaqueDesc.debugName            = "IndirectMeshWireframePipeline";
+        m_indirectMeshWireframePipeline = m_device->CreateMeshPipeline(opaqueDesc);
+        if (!m_indirectMeshWireframePipeline.IsValid()) {
+            IX_LOG_WARN("ForwardPlusPass", "InitializeIndirectMeshShaders: failed to create IndirectMeshWireframePipeline.");
+            destroyIndirectMeshShaders();
+            return false;
+        }
+    }
+
+    m_indirectMeshShadersInitialized = true;
+    return true;
+}
+
+bool ForwardPlusPass::UpdateIndirectMeshShaderBuffers(u32 frameIndex,
+                                                      RhiBufferHandle instanceBuffer,
+                                                      RhiBufferHandle visibleDrawBuffer,
+                                                      RhiBufferHandle countAndStatsBuffer,
+                                                      RhiBufferHandle phase2VisibleDrawBuffer,
+                                                      RhiBufferHandle phase2CountAndStatsBuffer,
+                                                      RhiBufferHandle meshInfoBuffer,
+                                                      RhiBufferHandle globalVertexBuffer,
+                                                      RhiBufferHandle globalMeshletBuffer,
+                                                      RhiBufferHandle globalMeshletVertexBuffer,
+                                                      RhiBufferHandle globalMeshletTriangleBuffer) noexcept {
+    if (!m_indirectMeshShadersInitialized || m_device == nullptr ||
+        !instanceBuffer.IsValid() || !visibleDrawBuffer.IsValid() || !countAndStatsBuffer.IsValid() ||
+        !phase2VisibleDrawBuffer.IsValid() || !phase2CountAndStatsBuffer.IsValid() ||
+        !meshInfoBuffer.IsValid() || !globalVertexBuffer.IsValid() || !globalMeshletBuffer.IsValid() ||
+        !globalMeshletVertexBuffer.IsValid() || !globalMeshletTriangleBuffer.IsValid()) {
+        return false;
+    }
+
+    const u32 slot = frameIndex % kRgMaxFramesInFlight;
+    auto writeStorage = [&](RhiDescriptorSetHandle set, u32 binding, RhiBufferHandle buf) noexcept {
+        RhiDescriptorWrite w{};
+        w.set     = set;
+        w.binding = binding;
+        w.type    = RhiDescriptorType::StorageBuffer;
+        w.buffer  = buf;
+        return m_device->UpdateDescriptorSet(w);
+    };
+
+    return writeStorage(m_indirectMeshSceneSets[slot], 5U, instanceBuffer) &&
+           writeStorage(m_indirectMeshSceneSets[slot], 6U, visibleDrawBuffer) &&
+           writeStorage(m_indirectMeshSceneSets[slot], 7U, meshInfoBuffer) &&
+           writeStorage(m_indirectMeshSceneSets[slot], 8U, countAndStatsBuffer) &&
+           writeStorage(m_indirectMeshSceneSets[slot], 9U, globalVertexBuffer) &&
+           writeStorage(m_indirectMeshSceneSets[slot], 10U, globalMeshletBuffer) &&
+           writeStorage(m_indirectMeshSceneSets[slot], 11U, globalMeshletVertexBuffer) &&
+           writeStorage(m_indirectMeshSceneSets[slot], 12U, globalMeshletTriangleBuffer) &&
+           writeStorage(m_indirectMeshSceneSetsPhase2[slot], 5U, instanceBuffer) &&
+           writeStorage(m_indirectMeshSceneSetsPhase2[slot], 6U, phase2VisibleDrawBuffer) &&
+           writeStorage(m_indirectMeshSceneSetsPhase2[slot], 7U, meshInfoBuffer) &&
+           writeStorage(m_indirectMeshSceneSetsPhase2[slot], 8U, phase2CountAndStatsBuffer) &&
+           writeStorage(m_indirectMeshSceneSetsPhase2[slot], 9U, globalVertexBuffer) &&
+           writeStorage(m_indirectMeshSceneSetsPhase2[slot], 10U, globalMeshletBuffer) &&
+           writeStorage(m_indirectMeshSceneSetsPhase2[slot], 11U, globalMeshletVertexBuffer) &&
+           writeStorage(m_indirectMeshSceneSetsPhase2[slot], 12U, globalMeshletTriangleBuffer);
+}
+
 bool ForwardPlusPass::BindIblResources(const IblResources& ibl, f32 intensity, bool enabled) noexcept {
     if (!m_bindlessInitialized || m_device == nullptr || !ibl.IsValid()) {
         return false;
@@ -826,6 +1399,22 @@ bool ForwardPlusPass::BindIblResources(const IblResources& ibl, f32 intensity, b
 void ForwardPlusPass::Shutdown() noexcept {
     if (m_device != nullptr) {
         for (u32 f = 0U; f < kRgMaxFramesInFlight; ++f) {
+            if (m_indirectMeshSceneSetsPhase2[f].IsValid()) {
+                m_device->DestroyDescriptorSet(m_indirectMeshSceneSetsPhase2[f]);
+                m_indirectMeshSceneSetsPhase2[f] = {};
+            }
+            if (m_indirectMeshSceneSets[f].IsValid()) {
+                m_device->DestroyDescriptorSet(m_indirectMeshSceneSets[f]);
+                m_indirectMeshSceneSets[f] = {};
+            }
+            if (m_gpuDrivenSceneSetsPhase2[f].IsValid()) {
+                m_device->DestroyDescriptorSet(m_gpuDrivenSceneSetsPhase2[f]);
+                m_gpuDrivenSceneSetsPhase2[f] = {};
+            }
+            if (m_gpuDrivenSceneSets[f].IsValid()) {
+                m_device->DestroyDescriptorSet(m_gpuDrivenSceneSets[f]);
+                m_gpuDrivenSceneSets[f] = {};
+            }
             if (m_meshSceneSets[f].IsValid()) {
                 m_device->DestroyDescriptorSet(m_meshSceneSets[f]);
                 m_meshSceneSets[f] = {};
@@ -838,6 +1427,10 @@ void ForwardPlusPass::Shutdown() noexcept {
                 m_device->DestroyBuffer(m_sceneUbo[f]);
                 m_sceneUbo[f] = {};
             }
+            m_clusterParamsBuffers[f]       = {};
+            m_clusterLightsBuffers[f]       = {};
+            m_clusterLightGridBuffers[f]    = {};
+            m_clusterLightIndicesBuffers[f] = {};
             m_frameDrawItems[f].clear();
             m_frameBindlessDrawItems[f].clear();
             m_frameMeshDispatchItems[f].clear();
@@ -849,6 +1442,20 @@ void ForwardPlusPass::Shutdown() noexcept {
                 p = {};
             }
         };
+        destroyPipe(m_indirectMeshWireframePipeline);
+        destroyPipe(m_indirectMeshDoubleSidedDirectPipeline);
+        destroyPipe(m_indirectMeshOpaqueDirectPipeline);
+        destroyPipe(m_indirectMeshDoubleSidedPrepassPipeline);
+        destroyPipe(m_indirectMeshOpaquePrepassPipeline);
+        destroyPipe(m_indirectMeshDepthDoubleSidedPipeline);
+        destroyPipe(m_indirectMeshDepthPrepassPipeline);
+        destroyPipe(m_gpuDrivenWireframePipeline);
+        destroyPipe(m_gpuDrivenDoubleSidedDirectPipeline);
+        destroyPipe(m_gpuDrivenOpaqueDirectPipeline);
+        destroyPipe(m_gpuDrivenDoubleSidedPrepassPipeline);
+        destroyPipe(m_gpuDrivenOpaquePrepassPipeline);
+        destroyPipe(m_gpuDrivenDepthDoubleSidedPipeline);
+        destroyPipe(m_gpuDrivenDepthPrepassPipeline);
         destroyPipe(m_meshWireframePipeline);
         destroyPipe(m_meshOpaqueDirectDoubleSidedPipeline);
         destroyPipe(m_meshOpaqueDirectPipeline);
@@ -905,6 +1512,14 @@ void ForwardPlusPass::Shutdown() noexcept {
             m_device->DestroyDescriptorSetLayout(m_materialSetLayout);
             m_materialSetLayout = {};
         }
+        if (m_indirectMeshSceneSetLayout.IsValid()) {
+            m_device->DestroyDescriptorSetLayout(m_indirectMeshSceneSetLayout);
+            m_indirectMeshSceneSetLayout = {};
+        }
+        if (m_gpuDrivenSceneSetLayout.IsValid()) {
+            m_device->DestroyDescriptorSetLayout(m_gpuDrivenSceneSetLayout);
+            m_gpuDrivenSceneSetLayout = {};
+        }
         if (m_meshSceneSetLayout.IsValid()) {
             m_device->DestroyDescriptorSetLayout(m_meshSceneSetLayout);
             m_meshSceneSetLayout = {};
@@ -912,6 +1527,26 @@ void ForwardPlusPass::Shutdown() noexcept {
         if (m_sceneSetLayout.IsValid()) {
             m_device->DestroyDescriptorSetLayout(m_sceneSetLayout);
             m_sceneSetLayout = {};
+        }
+        if (m_indirectMeshDepthShader.IsValid()) {
+            m_device->DestroyShader(m_indirectMeshDepthShader);
+            m_indirectMeshDepthShader = {};
+        }
+        if (m_indirectMeshShader.IsValid()) {
+            m_device->DestroyShader(m_indirectMeshShader);
+            m_indirectMeshShader = {};
+        }
+        if (m_indirectMeshTaskShader.IsValid()) {
+            m_device->DestroyShader(m_indirectMeshTaskShader);
+            m_indirectMeshTaskShader = {};
+        }
+        if (m_gpuDrivenDepthVertShader.IsValid()) {
+            m_device->DestroyShader(m_gpuDrivenDepthVertShader);
+            m_gpuDrivenDepthVertShader = {};
+        }
+        if (m_gpuDrivenVertShader.IsValid()) {
+            m_device->DestroyShader(m_gpuDrivenVertShader);
+            m_gpuDrivenVertShader = {};
         }
         if (m_meshletDepthMeshShader.IsValid()) {
             m_device->DestroyShader(m_meshletDepthMeshShader);
@@ -947,11 +1582,14 @@ void ForwardPlusPass::Shutdown() noexcept {
         }
     }
 
-    m_device                 = nullptr;
-    m_initialized            = false;
-    m_bindlessInitialized    = false;
-    m_meshShadersInitialized = false;
-    m_iblBound               = false;
+    m_boundShadowSetLayout           = {};
+    m_device                         = nullptr;
+    m_initialized                    = false;
+    m_bindlessInitialized            = false;
+    m_meshShadersInitialized         = false;
+    m_gpuDrivenInitialized           = false;
+    m_indirectMeshShadersInitialized = false;
+    m_iblBound                       = false;
 }
 
 bool ForwardPlusPass::AddToRenderGraph(RenderGraph& graph,
@@ -1454,6 +2092,810 @@ bool ForwardPlusPass::AddMeshShaderToRenderGraph(RenderGraph& graph,
         });
 
     return addedOpaque;
+}
+
+bool ForwardPlusPass::AddGpuDrivenToRenderGraph(RenderGraph& graph,
+                                                u32 frameIndex,
+                                                const SceneUniformData& sceneUbo,
+                                                const ClusteredPassHandles& clusterHandles,
+                                                const BindlessMaterialRegistry& materials,
+                                                const GpuCullPassHandles& cullHandles,
+                                                RhiBufferHandle globalVertexBuffer,
+                                                RhiBufferHandle globalIndexBuffer,
+                                                RgTextureHandle hdrColorTarget,
+                                                RgTextureHandle depthTarget,
+                                                bool enableDepthPrepass,
+                                                bool wireframe,
+                                                RhiClearColor clearColor,
+                                                const ShadowMapPass* shadowPass,
+                                                RgTextureHandle shadowMapHandle,
+                                                const GpuDrivenHiZOptions* hiZOptions) noexcept {
+    if (hiZOptions != nullptr) {
+        if (hiZOptions->outCurrHiZRg != nullptr) {
+            *hiZOptions->outCurrHiZRg = {};
+        }
+        if (hiZOptions->outPhase2Executed != nullptr) {
+            *hiZOptions->outPhase2Executed = false;
+        }
+    }
+
+    if (!m_initialized || !m_bindlessInitialized || !m_gpuDrivenInitialized || !m_iblBound ||
+        m_device == nullptr || !materials.IsInitialized() || !cullHandles.IsValid() ||
+        !hdrColorTarget.IsValid() || !depthTarget.IsValid() ||
+        !clusterHandles.lights.IsValid() || !clusterHandles.lightGrid.IsValid() ||
+        !clusterHandles.lightIndices.IsValid()) {
+        return false;
+    }
+
+    const u32 slot = frameIndex % kRgMaxFramesInFlight;
+    if (!m_device->UploadBufferData(m_sceneUbo[slot], &sceneUbo, sizeof(SceneUniformData), 0U)) {
+        IX_LOG_ERROR("ForwardPlusPass", "Failed to upload SceneUniformData (GPU-driven path).");
+        return false;
+    }
+
+    const RhiDescriptorSetHandle sceneSet       = m_gpuDrivenSceneSets[slot];
+    const RhiDescriptorSetHandle phase2SceneSet = m_gpuDrivenSceneSetsPhase2[slot];
+    const RhiDescriptorSetHandle matSet         = materials.GetDescriptorSet();
+    const RhiDescriptorSetHandle iblSet         = m_iblDescriptorSet;
+    const bool useExternalShadow                = (shadowPass != nullptr) &&
+                                                  shadowPass->IsInitialized() &&
+                                                  shadowMapHandle.IsValid();
+    const RhiDescriptorSetHandle shadowSet = useExternalShadow
+                                                 ? shadowPass->GetDescriptorSet(slot)
+                                                 : m_fallbackShadowSet;
+    const bool useWireframe = wireframe && SupportsGpuDrivenWireframe();
+    const bool usePrepass   = enableDepthPrepass && !useWireframe;
+
+    const bool wantBuildHiZ = !useWireframe &&
+                              hiZOptions != nullptr &&
+                              hiZOptions->buildHiZPyramid &&
+                              hiZOptions->hiZPass != nullptr &&
+                              hiZOptions->hiZPass->IsInitialized();
+    const bool wantTwoPhase = wantBuildHiZ &&
+                              hiZOptions->enableTwoPhase &&
+                              hiZOptions->gpuCulling != nullptr &&
+                              hiZOptions->phase2CullParams != nullptr;
+
+    auto declareCullReads = [](RgPassBuilder& b, const GpuCullPassHandles& handles) {
+        b.ReadBuffer(handles.instanceBuffer, RgBufferUsage::StorageReadVertex);
+        b.ReadBuffer(handles.visibleDrawBuffer, RgBufferUsage::StorageReadVertex);
+        b.ReadBuffer(handles.indirectCommandBuffer, RgBufferUsage::IndirectRead);
+        if (handles.useIndirectCount) {
+            b.ReadBuffer(handles.countAndStatsBuffer, RgBufferUsage::IndirectRead);
+        }
+    };
+
+    struct GpuDrivenZPrepassData {
+        RhiPipelineHandle      pipeBack;
+        RhiPipelineHandle      pipeDoubleSided;
+        RhiDescriptorSetHandle sceneSet;
+        RhiBufferHandle        globalVertexBuffer;
+        RhiBufferHandle        globalIndexBuffer;
+        RgBufferHandle         indirectCommandBuffer;
+        RgBufferHandle         countAndStatsBuffer;
+        u32                    maxDrawsPerBucket;
+        usize                  singleSidedIndirectOffset;
+        usize                  doubleSidedIndirectOffset;
+        usize                  singleSidedCountOffset;
+        usize                  doubleSidedCountOffset;
+        bool                   useIndirectCount;
+    };
+
+    auto recordDepthDraws = [](const GpuDrivenZPrepassData& d, const RgPassContext& ctx) {
+        if (!d.globalVertexBuffer.IsValid() || !d.globalIndexBuffer.IsValid() || d.maxDrawsPerBucket == 0U) {
+            return;
+        }
+        IRhiCommandList& cmd       = ctx.GetCommandList();
+        const RhiBufferHandle ind  = ctx.GetBuffer(d.indirectCommandBuffer);
+        const RhiBufferHandle cnt  = ctx.GetBuffer(d.countAndStatsBuffer);
+        const u32             strd = static_cast<u32>(sizeof(RhiDrawIndexedIndirectCommand));
+
+        cmd.BindVertexBuffer(0U, d.globalVertexBuffer, 0U);
+        cmd.BindIndexBuffer(d.globalIndexBuffer, 0U, false);
+
+        // Bucket 0: single-sided (Backface culling)
+        cmd.BindPipeline(d.pipeBack);
+        cmd.BindDescriptorSet(0U, d.pipeBack, d.sceneSet);
+        if (d.useIndirectCount) {
+            cmd.DrawIndexedIndirectCount(ind, d.singleSidedIndirectOffset, cnt, d.singleSidedCountOffset,
+                                         d.maxDrawsPerBucket, strd);
+        } else {
+            cmd.DrawIndexedIndirect(ind, d.singleSidedIndirectOffset, d.maxDrawsPerBucket, strd);
+        }
+
+        // Bucket 1: double-sided (CullMode::None)
+        cmd.BindPipeline(d.pipeDoubleSided);
+        cmd.BindDescriptorSet(0U, d.pipeDoubleSided, d.sceneSet);
+        if (d.useIndirectCount) {
+            cmd.DrawIndexedIndirectCount(ind, d.doubleSidedIndirectOffset, cnt, d.doubleSidedCountOffset,
+                                         d.maxDrawsPerBucket, strd);
+        } else {
+            cmd.DrawIndexedIndirect(ind, d.doubleSidedIndirectOffset, d.maxDrawsPerBucket, strd);
+        }
+    };
+
+    RgTextureHandle    currHiZRg{};
+    GpuCullPassHandles phase2Handles{};
+    bool               hasPhase2 = false;
+
+    if (usePrepass) {
+        // IMR Step 1: ZPrepass (Clear 1.0f, Phase 1)
+        const bool addedZPrepass = graph.AddPass<GpuDrivenZPrepassData>(
+            "ZPrepass",
+            RgPassType::Graphics,
+            [&](RgPassBuilder& b, GpuDrivenZPrepassData& d) {
+                d.pipeBack                  = m_gpuDrivenDepthPrepassPipeline;
+                d.pipeDoubleSided           = m_gpuDrivenDepthDoubleSidedPipeline;
+                d.sceneSet                  = sceneSet;
+                d.globalVertexBuffer        = globalVertexBuffer;
+                d.globalIndexBuffer         = globalIndexBuffer;
+                d.indirectCommandBuffer     = cullHandles.indirectCommandBuffer;
+                d.countAndStatsBuffer       = cullHandles.countAndStatsBuffer;
+                d.maxDrawsPerBucket         = cullHandles.maxDrawsPerBucket;
+                d.singleSidedIndirectOffset = cullHandles.singleSidedIndirectOffset;
+                d.doubleSidedIndirectOffset = cullHandles.doubleSidedIndirectOffset;
+                d.singleSidedCountOffset    = cullHandles.singleSidedCountOffset;
+                d.doubleSidedCountOffset    = cullHandles.doubleSidedCountOffset;
+                d.useIndirectCount          = cullHandles.useIndirectCount;
+
+                declareCullReads(b, cullHandles);
+                b.WriteTexture(depthTarget, RgTextureUsage::DepthAttachment, {}, RhiLoadOp::Clear, {}, 1.0f);
+            },
+            recordDepthDraws);
+        if (!addedZPrepass) {
+            return false;
+        }
+
+        // IMR Step 2: Optional HiZBuild from ZPrepass depth
+        if (wantBuildHiZ) {
+            if (!hiZOptions->hiZPass->AddBuildToRenderGraph(graph, frameIndex, depthTarget, currHiZRg)) {
+                return false;
+            }
+        }
+
+        // IMR Step 3: Optional Two-Phase disocclusion cull + ZPrepassPhase2 (LoadOp::Load)
+        if (wantTwoPhase && currHiZRg.IsValid()) {
+            if (!hiZOptions->gpuCulling->AddPhase2ToRenderGraph(graph,
+                                                                frameIndex,
+                                                                *hiZOptions->phase2CullParams,
+                                                                hiZOptions->phase2InstanceCount,
+                                                                hiZOptions->prevHiZRg,
+                                                                currHiZRg,
+                                                                hiZOptions->clearIndirectFallback,
+                                                                phase2Handles)) {
+                return false;
+            }
+            hasPhase2 = phase2Handles.IsValid();
+
+            if (hasPhase2) {
+                const bool addedZPrepassP2 = graph.AddPass<GpuDrivenZPrepassData>(
+                    "ZPrepassPhase2",
+                    RgPassType::Graphics,
+                    [&](RgPassBuilder& b, GpuDrivenZPrepassData& d) {
+                        d.pipeBack                  = m_gpuDrivenDepthPrepassPipeline;
+                        d.pipeDoubleSided           = m_gpuDrivenDepthDoubleSidedPipeline;
+                        d.sceneSet                  = phase2SceneSet;
+                        d.globalVertexBuffer        = globalVertexBuffer;
+                        d.globalIndexBuffer         = globalIndexBuffer;
+                        d.indirectCommandBuffer     = phase2Handles.indirectCommandBuffer;
+                        d.countAndStatsBuffer       = phase2Handles.countAndStatsBuffer;
+                        d.maxDrawsPerBucket         = phase2Handles.maxDrawsPerBucket;
+                        d.singleSidedIndirectOffset = phase2Handles.singleSidedIndirectOffset;
+                        d.doubleSidedIndirectOffset = phase2Handles.doubleSidedIndirectOffset;
+                        d.singleSidedCountOffset    = phase2Handles.singleSidedCountOffset;
+                        d.doubleSidedCountOffset    = phase2Handles.doubleSidedCountOffset;
+                        d.useIndirectCount          = phase2Handles.useIndirectCount;
+
+                        declareCullReads(b, phase2Handles);
+                        b.WriteTexture(depthTarget, RgTextureUsage::DepthAttachment, {}, RhiLoadOp::Load, {}, 1.0f);
+                    },
+                    recordDepthDraws);
+                if (!addedZPrepassP2) {
+                    return false;
+                }
+            }
+        }
+    }
+
+    struct GpuDrivenOpaqueData {
+        RhiPipelineHandle      pipeBack;
+        RhiPipelineHandle      pipeDoubleSided;
+        RhiDescriptorSetHandle sceneSet;
+        RhiDescriptorSetHandle phase2SceneSet;
+        RhiDescriptorSetHandle materialSet;
+        RhiDescriptorSetHandle iblSet;
+        RhiDescriptorSetHandle shadowSet;
+        RhiBufferHandle        globalVertexBuffer;
+        RhiBufferHandle        globalIndexBuffer;
+        RgBufferHandle         indirectCommandBuffer;
+        RgBufferHandle         countAndStatsBuffer;
+        u32                    maxDrawsPerBucket;
+        usize                  singleSidedIndirectOffset;
+        usize                  doubleSidedIndirectOffset;
+        usize                  singleSidedCountOffset;
+        usize                  doubleSidedCountOffset;
+        bool                   useIndirectCount;
+        bool                   drawPhase2Inline;
+        RgBufferHandle         phase2IndirectCommandBuffer;
+        RgBufferHandle         phase2CountAndStatsBuffer;
+        u32                    phase2MaxDrawsPerBucket;
+        usize                  phase2SingleSidedIndirectOffset;
+        usize                  phase2DoubleSidedIndirectOffset;
+        usize                  phase2SingleSidedCountOffset;
+        usize                  phase2DoubleSidedCountOffset;
+        bool                   phase2UseIndirectCount;
+    };
+
+    auto recordOpaqueDraws = [](const GpuDrivenOpaqueData& d, const RgPassContext& ctx) {
+        if (!d.globalVertexBuffer.IsValid() || !d.globalIndexBuffer.IsValid() || d.maxDrawsPerBucket == 0U) {
+            return;
+        }
+        IRhiCommandList& cmd       = ctx.GetCommandList();
+        const RhiBufferHandle ind  = ctx.GetBuffer(d.indirectCommandBuffer);
+        const RhiBufferHandle cnt  = ctx.GetBuffer(d.countAndStatsBuffer);
+        const u32             strd = static_cast<u32>(sizeof(RhiDrawIndexedIndirectCommand));
+
+        cmd.BindVertexBuffer(0U, d.globalVertexBuffer, 0U);
+        cmd.BindIndexBuffer(d.globalIndexBuffer, 0U, false);
+
+        // Bucket 0: single-sided
+        cmd.BindPipeline(d.pipeBack);
+        cmd.BindDescriptorSet(0U, d.pipeBack, d.sceneSet);
+        cmd.BindDescriptorSet(1U, d.pipeBack, d.materialSet);
+        cmd.BindDescriptorSet(2U, d.pipeBack, d.iblSet);
+        cmd.BindDescriptorSet(3U, d.pipeBack, d.shadowSet);
+        if (d.useIndirectCount) {
+            cmd.DrawIndexedIndirectCount(ind, d.singleSidedIndirectOffset, cnt, d.singleSidedCountOffset,
+                                         d.maxDrawsPerBucket, strd);
+        } else {
+            cmd.DrawIndexedIndirect(ind, d.singleSidedIndirectOffset, d.maxDrawsPerBucket, strd);
+        }
+
+        // Bucket 1: double-sided (same compatible layout)
+        if (!(d.pipeDoubleSided == d.pipeBack)) {
+            cmd.BindPipeline(d.pipeDoubleSided);
+        }
+        if (d.useIndirectCount) {
+            cmd.DrawIndexedIndirectCount(ind, d.doubleSidedIndirectOffset, cnt, d.doubleSidedCountOffset,
+                                         d.maxDrawsPerBucket, strd);
+        } else {
+            cmd.DrawIndexedIndirect(ind, d.doubleSidedIndirectOffset, d.maxDrawsPerBucket, strd);
+        }
+
+        // IMR inline Phase 2 disoccluded draws inside the same Equal-depth render pass
+        if (d.drawPhase2Inline && d.phase2MaxDrawsPerBucket > 0U) {
+            const RhiBufferHandle p2Ind = ctx.GetBuffer(d.phase2IndirectCommandBuffer);
+            const RhiBufferHandle p2Cnt = ctx.GetBuffer(d.phase2CountAndStatsBuffer);
+
+            cmd.BindPipeline(d.pipeBack);
+            cmd.BindDescriptorSet(0U, d.pipeBack, d.phase2SceneSet);
+            if (d.phase2UseIndirectCount) {
+                cmd.DrawIndexedIndirectCount(p2Ind, d.phase2SingleSidedIndirectOffset, p2Cnt,
+                                             d.phase2SingleSidedCountOffset, d.phase2MaxDrawsPerBucket, strd);
+            } else {
+                cmd.DrawIndexedIndirect(p2Ind, d.phase2SingleSidedIndirectOffset, d.phase2MaxDrawsPerBucket, strd);
+            }
+
+            if (!(d.pipeDoubleSided == d.pipeBack)) {
+                cmd.BindPipeline(d.pipeDoubleSided);
+            }
+            if (d.phase2UseIndirectCount) {
+                cmd.DrawIndexedIndirectCount(p2Ind, d.phase2DoubleSidedIndirectOffset, p2Cnt,
+                                             d.phase2DoubleSidedCountOffset, d.phase2MaxDrawsPerBucket, strd);
+            } else {
+                cmd.DrawIndexedIndirect(p2Ind, d.phase2DoubleSidedIndirectOffset, d.phase2MaxDrawsPerBucket, strd);
+            }
+        }
+    };
+
+    // IMR Step 4 (Phase 1 + inline Phase 2) OR TBDR Step 1 (Phase 1)
+    const bool addedOpaque = graph.AddPass<GpuDrivenOpaqueData>(
+        "ForwardPlusOpaque",
+        RgPassType::Graphics,
+        [&](RgPassBuilder& b, GpuDrivenOpaqueData& d) {
+            if (useWireframe) {
+                d.pipeBack        = m_gpuDrivenWireframePipeline;
+                d.pipeDoubleSided = m_gpuDrivenWireframePipeline;
+            } else {
+                d.pipeBack        = usePrepass ? m_gpuDrivenOpaquePrepassPipeline : m_gpuDrivenOpaqueDirectPipeline;
+                d.pipeDoubleSided = usePrepass ? m_gpuDrivenDoubleSidedPrepassPipeline : m_gpuDrivenDoubleSidedDirectPipeline;
+            }
+            d.sceneSet                  = sceneSet;
+            d.phase2SceneSet            = phase2SceneSet;
+            d.materialSet               = matSet;
+            d.iblSet                    = iblSet;
+            d.shadowSet                 = shadowSet;
+            d.globalVertexBuffer        = globalVertexBuffer;
+            d.globalIndexBuffer         = globalIndexBuffer;
+            d.indirectCommandBuffer     = cullHandles.indirectCommandBuffer;
+            d.countAndStatsBuffer       = cullHandles.countAndStatsBuffer;
+            d.maxDrawsPerBucket         = cullHandles.maxDrawsPerBucket;
+            d.singleSidedIndirectOffset = cullHandles.singleSidedIndirectOffset;
+            d.doubleSidedIndirectOffset = cullHandles.doubleSidedIndirectOffset;
+            d.singleSidedCountOffset    = cullHandles.singleSidedCountOffset;
+            d.doubleSidedCountOffset    = cullHandles.doubleSidedCountOffset;
+            d.useIndirectCount          = cullHandles.useIndirectCount;
+            d.drawPhase2Inline          = usePrepass && hasPhase2;
+            if (d.drawPhase2Inline) {
+                d.phase2IndirectCommandBuffer     = phase2Handles.indirectCommandBuffer;
+                d.phase2CountAndStatsBuffer       = phase2Handles.countAndStatsBuffer;
+                d.phase2MaxDrawsPerBucket         = phase2Handles.maxDrawsPerBucket;
+                d.phase2SingleSidedIndirectOffset = phase2Handles.singleSidedIndirectOffset;
+                d.phase2DoubleSidedIndirectOffset = phase2Handles.doubleSidedIndirectOffset;
+                d.phase2SingleSidedCountOffset    = phase2Handles.singleSidedCountOffset;
+                d.phase2DoubleSidedCountOffset    = phase2Handles.doubleSidedCountOffset;
+                d.phase2UseIndirectCount          = phase2Handles.useIndirectCount;
+            }
+
+            if (usePrepass) {
+                b.ReadTexture(depthTarget, RgTextureUsage::DepthReadOnly);
+            } else {
+                b.WriteTexture(depthTarget, RgTextureUsage::DepthAttachment, {}, RhiLoadOp::Clear, {}, 1.0f);
+            }
+            if (useExternalShadow) {
+                b.ReadTexture(shadowMapHandle,
+                              RgTextureUsage::SampledFragment,
+                              RhiTextureSubresourceRange{0U, 1U, 0U, kAllSubresources});
+            }
+            b.ReadBuffer(clusterHandles.lights, RgBufferUsage::StorageReadFragment);
+            b.ReadBuffer(clusterHandles.lightGrid, RgBufferUsage::StorageReadFragment);
+            b.ReadBuffer(clusterHandles.lightIndices, RgBufferUsage::StorageReadFragment);
+            declareCullReads(b, cullHandles);
+            if (d.drawPhase2Inline) {
+                declareCullReads(b, phase2Handles);
+            }
+            b.WriteTexture(hdrColorTarget, RgTextureUsage::ColorAttachment, {}, RhiLoadOp::Clear, clearColor);
+        },
+        recordOpaqueDraws);
+    if (!addedOpaque) {
+        return false;
+    }
+
+    // TBDR Steps 2 & 3: HiZBuild + optional Phase 2 cull & ForwardPlusOpaquePhase2 (Load HDR + Load depth)
+    if (!usePrepass && !useWireframe) {
+        if (wantBuildHiZ) {
+            if (!hiZOptions->hiZPass->AddBuildToRenderGraph(graph, frameIndex, depthTarget, currHiZRg)) {
+                return false;
+            }
+        }
+
+        if (wantTwoPhase && currHiZRg.IsValid()) {
+            if (!hiZOptions->gpuCulling->AddPhase2ToRenderGraph(graph,
+                                                                frameIndex,
+                                                                *hiZOptions->phase2CullParams,
+                                                                hiZOptions->phase2InstanceCount,
+                                                                hiZOptions->prevHiZRg,
+                                                                currHiZRg,
+                                                                hiZOptions->clearIndirectFallback,
+                                                                phase2Handles)) {
+                return false;
+            }
+            hasPhase2 = phase2Handles.IsValid();
+
+            if (hasPhase2) {
+                const bool addedOpaqueP2 = graph.AddPass<GpuDrivenOpaqueData>(
+                    "ForwardPlusOpaquePhase2",
+                    RgPassType::Graphics,
+                    [&](RgPassBuilder& b, GpuDrivenOpaqueData& d) {
+                        d.pipeBack                  = m_gpuDrivenOpaqueDirectPipeline;
+                        d.pipeDoubleSided           = m_gpuDrivenDoubleSidedDirectPipeline;
+                        d.sceneSet                  = phase2SceneSet;
+                        d.phase2SceneSet            = {};
+                        d.materialSet               = matSet;
+                        d.iblSet                    = iblSet;
+                        d.shadowSet                 = shadowSet;
+                        d.globalVertexBuffer        = globalVertexBuffer;
+                        d.globalIndexBuffer         = globalIndexBuffer;
+                        d.indirectCommandBuffer     = phase2Handles.indirectCommandBuffer;
+                        d.countAndStatsBuffer       = phase2Handles.countAndStatsBuffer;
+                        d.maxDrawsPerBucket         = phase2Handles.maxDrawsPerBucket;
+                        d.singleSidedIndirectOffset = phase2Handles.singleSidedIndirectOffset;
+                        d.doubleSidedIndirectOffset = phase2Handles.doubleSidedIndirectOffset;
+                        d.singleSidedCountOffset    = phase2Handles.singleSidedCountOffset;
+                        d.doubleSidedCountOffset    = phase2Handles.doubleSidedCountOffset;
+                        d.useIndirectCount          = phase2Handles.useIndirectCount;
+                        d.drawPhase2Inline          = false;
+
+                        b.WriteTexture(depthTarget, RgTextureUsage::DepthAttachment, {}, RhiLoadOp::Load, {}, 1.0f);
+                        if (useExternalShadow) {
+                            b.ReadTexture(shadowMapHandle,
+                                          RgTextureUsage::SampledFragment,
+                                          RhiTextureSubresourceRange{0U, 1U, 0U, kAllSubresources});
+                        }
+                        b.ReadBuffer(clusterHandles.lights, RgBufferUsage::StorageReadFragment);
+                        b.ReadBuffer(clusterHandles.lightGrid, RgBufferUsage::StorageReadFragment);
+                        b.ReadBuffer(clusterHandles.lightIndices, RgBufferUsage::StorageReadFragment);
+                        declareCullReads(b, phase2Handles);
+                        b.WriteTexture(hdrColorTarget, RgTextureUsage::ColorAttachment, {}, RhiLoadOp::Load, clearColor);
+                    },
+                    recordOpaqueDraws);
+                if (!addedOpaqueP2) {
+                    return false;
+                }
+            }
+        }
+    }
+
+    if (hiZOptions != nullptr) {
+        if (hiZOptions->outCurrHiZRg != nullptr) {
+            *hiZOptions->outCurrHiZRg = currHiZRg;
+        }
+        if (hiZOptions->outPhase2Executed != nullptr) {
+            *hiZOptions->outPhase2Executed = hasPhase2;
+        }
+    }
+
+    return true;
+}
+
+bool ForwardPlusPass::AddGpuDrivenMeshShaderToRenderGraph(RenderGraph& graph,
+                                                          u32 frameIndex,
+                                                          const SceneUniformData& sceneUbo,
+                                                          const ClusteredPassHandles& clusterHandles,
+                                                          const BindlessMaterialRegistry& materials,
+                                                          const GpuCullPassHandles& cullHandles,
+                                                          bool hasGeometryReady,
+                                                          RgTextureHandle hdrColorTarget,
+                                                          RgTextureHandle depthTarget,
+                                                          bool enableDepthPrepass,
+                                                          bool wireframe,
+                                                          RhiClearColor clearColor,
+                                                          const ShadowMapPass* shadowPass,
+                                                          RgTextureHandle shadowMapHandle,
+                                                          const GpuDrivenHiZOptions* hiZOptions) noexcept {
+    if (hiZOptions != nullptr) {
+        if (hiZOptions->outCurrHiZRg != nullptr) {
+            *hiZOptions->outCurrHiZRg = {};
+        }
+        if (hiZOptions->outPhase2Executed != nullptr) {
+            *hiZOptions->outPhase2Executed = false;
+        }
+    }
+
+    if (!m_initialized || !m_bindlessInitialized || !m_indirectMeshShadersInitialized || !m_iblBound ||
+        m_device == nullptr || !materials.IsInitialized() || !cullHandles.IsValid() ||
+        !hdrColorTarget.IsValid() || !depthTarget.IsValid() ||
+        !clusterHandles.lights.IsValid() || !clusterHandles.lightGrid.IsValid() ||
+        !clusterHandles.lightIndices.IsValid()) {
+        return false;
+    }
+
+    const u32 slot = frameIndex % kRgMaxFramesInFlight;
+    if (!m_device->UploadBufferData(m_sceneUbo[slot], &sceneUbo, sizeof(SceneUniformData), 0U)) {
+        IX_LOG_ERROR("ForwardPlusPass", "Failed to upload SceneUniformData (indirect mesh shader path).");
+        return false;
+    }
+
+    const RhiDescriptorSetHandle sceneSet       = m_indirectMeshSceneSets[slot];
+    const RhiDescriptorSetHandle phase2SceneSet = m_indirectMeshSceneSetsPhase2[slot];
+    const RhiDescriptorSetHandle matSet         = materials.GetDescriptorSet();
+    const RhiDescriptorSetHandle iblSet         = m_iblDescriptorSet;
+    const bool useExternalShadow                = (shadowPass != nullptr) &&
+                                                  shadowPass->IsInitialized() &&
+                                                  shadowMapHandle.IsValid();
+    const RhiDescriptorSetHandle shadowSet = useExternalShadow
+                                                 ? shadowPass->GetDescriptorSet(slot)
+                                                 : m_fallbackShadowSet;
+    const bool useWireframe = wireframe && SupportsIndirectMeshWireframe();
+    const bool usePrepass   = enableDepthPrepass && !useWireframe;
+
+    const bool wantBuildHiZ = !useWireframe &&
+                              hiZOptions != nullptr &&
+                              hiZOptions->buildHiZPyramid &&
+                              hiZOptions->hiZPass != nullptr &&
+                              hiZOptions->hiZPass->IsInitialized();
+    const bool wantTwoPhase = wantBuildHiZ &&
+                              hiZOptions->enableTwoPhase &&
+                              hiZOptions->gpuCulling != nullptr &&
+                              hiZOptions->phase2CullParams != nullptr;
+
+    auto declareIndirectMeshCullReads = [](RgPassBuilder& b, const GpuCullPassHandles& handles) {
+        b.ReadBuffer(handles.instanceBuffer, RgBufferUsage::StorageReadGraphics);
+        b.ReadBuffer(handles.visibleDrawBuffer, RgBufferUsage::StorageReadGraphics);
+        b.ReadBuffer(handles.countAndStatsBuffer, RgBufferUsage::StorageReadGraphics);
+        b.ReadBuffer(handles.meshTaskIndirectBuffer, RgBufferUsage::IndirectRead);
+    };
+
+    struct IndirectMeshZPrepassData {
+        RhiPipelineHandle      pipeBack;
+        RhiPipelineHandle      pipeDoubleSided;
+        RhiDescriptorSetHandle sceneSet;
+        RgBufferHandle         meshTaskIndirectBuffer;
+        u32                    maxDrawsPerBucket;
+        bool                   hasGeometryReady;
+    };
+
+    auto recordDepthDispatches = [](const IndirectMeshZPrepassData& d, const RgPassContext& ctx) {
+        if (!d.hasGeometryReady || d.maxDrawsPerBucket == 0U) {
+            return;
+        }
+        IRhiCommandList& cmd           = ctx.GetCommandList();
+        const RhiBufferHandle meshInd  = ctx.GetBuffer(d.meshTaskIndirectBuffer);
+        const u32             cmdStrd  = static_cast<u32>(sizeof(RhiDrawMeshTasksIndirectCommand));
+
+        // Bucket 0: single-sided
+        cmd.BindPipeline(d.pipeBack);
+        cmd.BindDescriptorSet(0U, d.pipeBack, d.sceneSet);
+        const IndirectMeshShaderPushConstants push0{0U, 0U, d.maxDrawsPerBucket, 0U};
+        cmd.PushConstants(d.pipeBack,
+                          RhiShaderStageFlags::Task | RhiShaderStageFlags::Mesh,
+                          0U,
+                          static_cast<u32>(sizeof(IndirectMeshShaderPushConstants)),
+                          &push0);
+        cmd.DrawMeshTasksIndirect(meshInd, 0U, 1U, cmdStrd);
+
+        // Bucket 1: double-sided
+        cmd.BindPipeline(d.pipeDoubleSided);
+        cmd.BindDescriptorSet(0U, d.pipeDoubleSided, d.sceneSet);
+        const IndirectMeshShaderPushConstants push1{d.maxDrawsPerBucket, 1U, d.maxDrawsPerBucket, 0U};
+        cmd.PushConstants(d.pipeDoubleSided,
+                          RhiShaderStageFlags::Task | RhiShaderStageFlags::Mesh,
+                          0U,
+                          static_cast<u32>(sizeof(IndirectMeshShaderPushConstants)),
+                          &push1);
+        cmd.DrawMeshTasksIndirect(meshInd, sizeof(RhiDrawMeshTasksIndirectCommand), 1U, cmdStrd);
+    };
+
+    RgTextureHandle    currHiZRg{};
+    GpuCullPassHandles phase2Handles{};
+    bool               hasPhase2 = false;
+
+    if (usePrepass) {
+        const bool addedZPrepass = graph.AddPass<IndirectMeshZPrepassData>(
+            "ZPrepass",
+            RgPassType::Graphics,
+            [&](RgPassBuilder& b, IndirectMeshZPrepassData& d) {
+                d.pipeBack               = m_indirectMeshDepthPrepassPipeline;
+                d.pipeDoubleSided        = m_indirectMeshDepthDoubleSidedPipeline;
+                d.sceneSet               = sceneSet;
+                d.meshTaskIndirectBuffer = cullHandles.meshTaskIndirectBuffer;
+                d.maxDrawsPerBucket      = cullHandles.maxDrawsPerBucket;
+                d.hasGeometryReady       = hasGeometryReady;
+
+                declareIndirectMeshCullReads(b, cullHandles);
+                b.WriteTexture(depthTarget, RgTextureUsage::DepthAttachment, {}, RhiLoadOp::Clear, {}, 1.0f);
+            },
+            recordDepthDispatches);
+        if (!addedZPrepass) {
+            return false;
+        }
+
+        if (wantBuildHiZ) {
+            if (!hiZOptions->hiZPass->AddBuildToRenderGraph(graph, frameIndex, depthTarget, currHiZRg)) {
+                return false;
+            }
+        }
+
+        if (wantTwoPhase && currHiZRg.IsValid()) {
+            if (!hiZOptions->gpuCulling->AddPhase2ToRenderGraph(graph,
+                                                                frameIndex,
+                                                                *hiZOptions->phase2CullParams,
+                                                                hiZOptions->phase2InstanceCount,
+                                                                hiZOptions->prevHiZRg,
+                                                                currHiZRg,
+                                                                false,
+                                                                phase2Handles)) {
+                return false;
+            }
+            hasPhase2 = phase2Handles.IsValid();
+
+            if (hasPhase2) {
+                const bool addedZPrepassP2 = graph.AddPass<IndirectMeshZPrepassData>(
+                    "ZPrepassPhase2",
+                    RgPassType::Graphics,
+                    [&](RgPassBuilder& b, IndirectMeshZPrepassData& d) {
+                        d.pipeBack               = m_indirectMeshDepthPrepassPipeline;
+                        d.pipeDoubleSided        = m_indirectMeshDepthDoubleSidedPipeline;
+                        d.sceneSet               = phase2SceneSet;
+                        d.meshTaskIndirectBuffer = phase2Handles.meshTaskIndirectBuffer;
+                        d.maxDrawsPerBucket      = phase2Handles.maxDrawsPerBucket;
+                        d.hasGeometryReady       = hasGeometryReady;
+
+                        declareIndirectMeshCullReads(b, phase2Handles);
+                        b.WriteTexture(depthTarget, RgTextureUsage::DepthAttachment, {}, RhiLoadOp::Load, {}, 1.0f);
+                    },
+                    recordDepthDispatches);
+                if (!addedZPrepassP2) {
+                    return false;
+                }
+            }
+        }
+    }
+
+    struct IndirectMeshOpaqueData {
+        RhiPipelineHandle      pipeBack;
+        RhiPipelineHandle      pipeDoubleSided;
+        RhiDescriptorSetHandle sceneSet;
+        RhiDescriptorSetHandle phase2SceneSet;
+        RhiDescriptorSetHandle materialSet;
+        RhiDescriptorSetHandle iblSet;
+        RhiDescriptorSetHandle shadowSet;
+        RgBufferHandle         meshTaskIndirectBuffer;
+        u32                    maxDrawsPerBucket;
+        bool                   hasGeometryReady;
+        bool                   drawPhase2Inline;
+        RgBufferHandle         phase2MeshTaskIndirectBuffer;
+        u32                    phase2MaxDrawsPerBucket;
+    };
+
+    auto recordOpaqueDispatches = [](const IndirectMeshOpaqueData& d, const RgPassContext& ctx) {
+        if (!d.hasGeometryReady || d.maxDrawsPerBucket == 0U) {
+            return;
+        }
+        IRhiCommandList& cmd          = ctx.GetCommandList();
+        const RhiBufferHandle meshInd = ctx.GetBuffer(d.meshTaskIndirectBuffer);
+        const u32             cmdStrd = static_cast<u32>(sizeof(RhiDrawMeshTasksIndirectCommand));
+
+        // Bucket 0: single-sided
+        cmd.BindPipeline(d.pipeBack);
+        cmd.BindDescriptorSet(0U, d.pipeBack, d.sceneSet);
+        cmd.BindDescriptorSet(1U, d.pipeBack, d.materialSet);
+        cmd.BindDescriptorSet(2U, d.pipeBack, d.iblSet);
+        cmd.BindDescriptorSet(3U, d.pipeBack, d.shadowSet);
+        const IndirectMeshShaderPushConstants push0{0U, 0U, d.maxDrawsPerBucket, 0U};
+        cmd.PushConstants(d.pipeBack,
+                          RhiShaderStageFlags::Task | RhiShaderStageFlags::Mesh,
+                          0U,
+                          static_cast<u32>(sizeof(IndirectMeshShaderPushConstants)),
+                          &push0);
+        cmd.DrawMeshTasksIndirect(meshInd, 0U, 1U, cmdStrd);
+
+        // Bucket 1: double-sided (same compatible layout)
+        if (!(d.pipeDoubleSided == d.pipeBack)) {
+            cmd.BindPipeline(d.pipeDoubleSided);
+        }
+        const IndirectMeshShaderPushConstants push1{d.maxDrawsPerBucket, 1U, d.maxDrawsPerBucket, 0U};
+        cmd.PushConstants(d.pipeDoubleSided,
+                          RhiShaderStageFlags::Task | RhiShaderStageFlags::Mesh,
+                          0U,
+                          static_cast<u32>(sizeof(IndirectMeshShaderPushConstants)),
+                          &push1);
+        cmd.DrawMeshTasksIndirect(meshInd, sizeof(RhiDrawMeshTasksIndirectCommand), 1U, cmdStrd);
+
+        // IMR inline Phase 2 disoccluded dispatches
+        if (d.drawPhase2Inline && d.phase2MaxDrawsPerBucket > 0U) {
+            const RhiBufferHandle p2MeshInd = ctx.GetBuffer(d.phase2MeshTaskIndirectBuffer);
+
+            cmd.BindPipeline(d.pipeBack);
+            cmd.BindDescriptorSet(0U, d.pipeBack, d.phase2SceneSet);
+            const IndirectMeshShaderPushConstants p2Push0{0U, 0U, d.phase2MaxDrawsPerBucket, 0U};
+            cmd.PushConstants(d.pipeBack,
+                              RhiShaderStageFlags::Task | RhiShaderStageFlags::Mesh,
+                              0U,
+                              static_cast<u32>(sizeof(IndirectMeshShaderPushConstants)),
+                              &p2Push0);
+            cmd.DrawMeshTasksIndirect(p2MeshInd, 0U, 1U, cmdStrd);
+
+            if (!(d.pipeDoubleSided == d.pipeBack)) {
+                cmd.BindPipeline(d.pipeDoubleSided);
+            }
+            const IndirectMeshShaderPushConstants p2Push1{d.phase2MaxDrawsPerBucket, 1U, d.phase2MaxDrawsPerBucket, 0U};
+            cmd.PushConstants(d.pipeDoubleSided,
+                              RhiShaderStageFlags::Task | RhiShaderStageFlags::Mesh,
+                              0U,
+                              static_cast<u32>(sizeof(IndirectMeshShaderPushConstants)),
+                              &p2Push1);
+            cmd.DrawMeshTasksIndirect(p2MeshInd, sizeof(RhiDrawMeshTasksIndirectCommand), 1U, cmdStrd);
+        }
+    };
+
+    const bool addedOpaque = graph.AddPass<IndirectMeshOpaqueData>(
+        "ForwardPlusOpaque",
+        RgPassType::Graphics,
+        [&](RgPassBuilder& b, IndirectMeshOpaqueData& d) {
+            if (useWireframe) {
+                d.pipeBack        = m_indirectMeshWireframePipeline;
+                d.pipeDoubleSided = m_indirectMeshWireframePipeline;
+            } else {
+                d.pipeBack        = usePrepass ? m_indirectMeshOpaquePrepassPipeline : m_indirectMeshOpaqueDirectPipeline;
+                d.pipeDoubleSided = usePrepass ? m_indirectMeshDoubleSidedPrepassPipeline : m_indirectMeshDoubleSidedDirectPipeline;
+            }
+            d.sceneSet               = sceneSet;
+            d.phase2SceneSet         = phase2SceneSet;
+            d.materialSet            = matSet;
+            d.iblSet                 = iblSet;
+            d.shadowSet              = shadowSet;
+            d.meshTaskIndirectBuffer = cullHandles.meshTaskIndirectBuffer;
+            d.maxDrawsPerBucket      = cullHandles.maxDrawsPerBucket;
+            d.hasGeometryReady       = hasGeometryReady;
+            d.drawPhase2Inline       = usePrepass && hasPhase2;
+            if (d.drawPhase2Inline) {
+                d.phase2MeshTaskIndirectBuffer = phase2Handles.meshTaskIndirectBuffer;
+                d.phase2MaxDrawsPerBucket      = phase2Handles.maxDrawsPerBucket;
+            }
+
+            if (usePrepass) {
+                b.ReadTexture(depthTarget, RgTextureUsage::DepthReadOnly);
+            } else {
+                b.WriteTexture(depthTarget, RgTextureUsage::DepthAttachment, {}, RhiLoadOp::Clear, {}, 1.0f);
+            }
+            if (useExternalShadow) {
+                b.ReadTexture(shadowMapHandle,
+                              RgTextureUsage::SampledFragment,
+                              RhiTextureSubresourceRange{0U, 1U, 0U, kAllSubresources});
+            }
+            b.ReadBuffer(clusterHandles.lights, RgBufferUsage::StorageReadFragment);
+            b.ReadBuffer(clusterHandles.lightGrid, RgBufferUsage::StorageReadFragment);
+            b.ReadBuffer(clusterHandles.lightIndices, RgBufferUsage::StorageReadFragment);
+            declareIndirectMeshCullReads(b, cullHandles);
+            if (d.drawPhase2Inline) {
+                declareIndirectMeshCullReads(b, phase2Handles);
+            }
+            b.WriteTexture(hdrColorTarget, RgTextureUsage::ColorAttachment, {}, RhiLoadOp::Clear, clearColor);
+        },
+        recordOpaqueDispatches);
+    if (!addedOpaque) {
+        return false;
+    }
+
+    // TBDR Steps 2 & 3: HiZBuild + optional Phase 2 cull & ForwardPlusOpaquePhase2
+    if (!usePrepass && !useWireframe) {
+        if (wantBuildHiZ) {
+            if (!hiZOptions->hiZPass->AddBuildToRenderGraph(graph, frameIndex, depthTarget, currHiZRg)) {
+                return false;
+            }
+        }
+
+        if (wantTwoPhase && currHiZRg.IsValid()) {
+            if (!hiZOptions->gpuCulling->AddPhase2ToRenderGraph(graph,
+                                                                frameIndex,
+                                                                *hiZOptions->phase2CullParams,
+                                                                hiZOptions->phase2InstanceCount,
+                                                                hiZOptions->prevHiZRg,
+                                                                currHiZRg,
+                                                                false,
+                                                                phase2Handles)) {
+                return false;
+            }
+            hasPhase2 = phase2Handles.IsValid();
+
+            if (hasPhase2) {
+                const bool addedOpaqueP2 = graph.AddPass<IndirectMeshOpaqueData>(
+                    "ForwardPlusOpaquePhase2",
+                    RgPassType::Graphics,
+                    [&](RgPassBuilder& b, IndirectMeshOpaqueData& d) {
+                        d.pipeBack               = m_indirectMeshOpaqueDirectPipeline;
+                        d.pipeDoubleSided        = m_indirectMeshDoubleSidedDirectPipeline;
+                        d.sceneSet               = phase2SceneSet;
+                        d.phase2SceneSet         = {};
+                        d.materialSet            = matSet;
+                        d.iblSet                 = iblSet;
+                        d.shadowSet              = shadowSet;
+                        d.meshTaskIndirectBuffer = phase2Handles.meshTaskIndirectBuffer;
+                        d.maxDrawsPerBucket      = phase2Handles.maxDrawsPerBucket;
+                        d.hasGeometryReady       = hasGeometryReady;
+                        d.drawPhase2Inline       = false;
+
+                        b.WriteTexture(depthTarget, RgTextureUsage::DepthAttachment, {}, RhiLoadOp::Load, {}, 1.0f);
+                        if (useExternalShadow) {
+                            b.ReadTexture(shadowMapHandle,
+                                          RgTextureUsage::SampledFragment,
+                                          RhiTextureSubresourceRange{0U, 1U, 0U, kAllSubresources});
+                        }
+                        b.ReadBuffer(clusterHandles.lights, RgBufferUsage::StorageReadFragment);
+                        b.ReadBuffer(clusterHandles.lightGrid, RgBufferUsage::StorageReadFragment);
+                        b.ReadBuffer(clusterHandles.lightIndices, RgBufferUsage::StorageReadFragment);
+                        declareIndirectMeshCullReads(b, phase2Handles);
+                        b.WriteTexture(hdrColorTarget, RgTextureUsage::ColorAttachment, {}, RhiLoadOp::Load, clearColor);
+                    },
+                    recordOpaqueDispatches);
+                if (!addedOpaqueP2) {
+                    return false;
+                }
+            }
+        }
+    }
+
+    if (hiZOptions != nullptr) {
+        if (hiZOptions->outCurrHiZRg != nullptr) {
+            *hiZOptions->outCurrHiZRg = currHiZRg;
+        }
+        if (hiZOptions->outPhase2Executed != nullptr) {
+            *hiZOptions->outPhase2Executed = hasPhase2;
+        }
+    }
+
+    return true;
 }
 
 } // namespace ixion

@@ -135,6 +135,22 @@ target_link_libraries(IxionForwardPlusRendererTests PRIVATE
 )
 add_test(NAME IxionForwardPlusRendererTests COMMAND IxionForwardPlusRendererTests)
 
+add_executable(IxionGpuCullTests
+    Unit/GpuCullTests.cpp
+)
+target_link_libraries(IxionGpuCullTests PRIVATE
+    Ixion::Render
+    IxionBuildOptions
+)
+if (IXION_USE_VULKAN AND TARGET IxionRenderShaders)
+    add_dependencies(IxionGpuCullTests IxionRenderShaders)
+    target_compile_definitions(IxionGpuCullTests PRIVATE
+        IXION_GPU_CULL_HAS_VULKAN=1
+        IXION_RENDER_SHADER_DIR="${IXION_RENDER_SHADER_OUT_DIR}"
+    )
+endif()
+add_test(NAME IxionGpuCullTests COMMAND IxionGpuCullTests)
+
 add_executable(IxionPakTests
     Unit/PakTests.cpp
 )

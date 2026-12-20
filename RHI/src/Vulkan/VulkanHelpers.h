@@ -18,6 +18,7 @@ constexpr VkFormat ToVkFormat(RhiFormat format) noexcept {
         case RhiFormat::RGBA16_FLOAT:       return VK_FORMAT_R16G16B16A16_SFLOAT;
         case RhiFormat::R16G16_FLOAT:       return VK_FORMAT_R16G16_SFLOAT;
         case RhiFormat::RGBA32_FLOAT:       return VK_FORMAT_R32G32B32A32_SFLOAT;
+        case RhiFormat::R32_FLOAT:          return VK_FORMAT_R32_SFLOAT;
         case RhiFormat::BC7_SRGB:           return VK_FORMAT_BC7_SRGB_BLOCK;
         case RhiFormat::BC7_UNORM:          return VK_FORMAT_BC7_UNORM_BLOCK;
         case RhiFormat::ASTC_4x4_SRGB:      return VK_FORMAT_ASTC_4x4_SRGB_BLOCK;
@@ -170,6 +171,7 @@ constexpr usize BytesPerPixel(RhiFormat format) noexcept {
         case RhiFormat::D32_FLOAT:
         case RhiFormat::D24_UNORM_S8_UINT:
         case RhiFormat::R16G16_FLOAT:
+        case RhiFormat::R32_FLOAT:
             return 4;
         case RhiFormat::R32G32_FLOAT:
         case RhiFormat::RGBA16_FLOAT:

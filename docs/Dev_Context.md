@@ -1,7 +1,7 @@
 # Ixion Engine — Developer & Architecture Context
 
 > **Propósito:** Documento de referencia rápida del estado actual, contratos de arquitectura, grafo de compilación y reglas de ingeniería de Ixion Engine.  
-> **Último hito cerrado:** Phase 2 — Mes 7: Geometría Primaria (Meshlets, LODs, `VK_EXT_mesh_shader`, `.ixmesh` v2) y Validación Linux ARM64 Vulkan (`v0.0.6-month7-meshlets-lods`).  
+> **Último hito cerrado:** Phase 2 — Mes 8: GPU-Driven Culling (`DrawIndexedIndirectCount`), Pirámide Hi-Z *Two-Phase*, *Freeze Culling Camera*, `VK_EXT_mesh_shader` Indirecto y Escena Industrial `2,048+` (`v0.0.7-month8-gpu-driven-hiz`).  
 > **Licencia:** Apache 2.0 (`LICENSE`, `NOTICE.txt`).
 
 ---
@@ -18,7 +18,7 @@ Reglas de cumplimiento obligatorio (ver `docs/decisions/ADR-001.txt` .. `ADR-013
    * **Tier 1:** Embebido/Industrial Vulkan completo (ej. NVIDIA Jetson Orin ARM64/TBDR, Raspberry Pi 5, CrossControl X1200 x86_64/IMR).
    * **Tier 2:** Workstation de desarrollo con GPU discreta.
    * El tier se detecta automáticamente en runtime (incluyendo sondeo real de `GpuCapabilities` desde el RHI) y puede forzarse por CLI (`--tier=0|1|2`) o archivo (`--config=ixion.cfg`).
-3. **Pipeline gráfico pragmático (ADR-005, ADR-006):** Rasterización tradicional (*vertex → fragment*) con *meshlets*, LODs discretos y *culling* como ruta primaria universal. *Mesh shaders* (`VK_EXT_mesh_shader`) únicamente como aceleración oportunista con *fallback* obligatorio a `PrimaryVertex` en hardware o tiers sin soporte. RHI dual-backend: Vulkan 1.2/1.3 primario; GLES 3.1 acotado como hito tardío.
+3. **Pipeline gráfico pragmático (ADR-005, ADR-006):** Rasterización tradicional (*vertex → fragment*) con *meshlets*, LODs discretos y *culling* GPU-driven (`DrawIndexedIndirectCount` + Hi-Z *Two-Phase*, con *fallback* automático a `DrawIndexedIndirect`) como ruta primaria universal. *Mesh shaders* (`VK_EXT_mesh_shader`, directos e indirectos vía `DrawMeshTasksIndirect`) únicamente como aceleración oportunista con *fallback* obligatorio en hardware o tiers sin soporte. RHI dual-backend: Vulkan 1.2/1.3 primario; GLES 3.1 acotado como hito tardío.
 4. **Frontera de módulos de usuario (ADR-013):** Toda lógica de usuario se escribe como módulos implementando `IUserModule` cargados por `ModuleHost`. **El estado persistente vive siempre del lado del motor (`EngineContext` / `Scene`), nunca en variables miembro o globales del módulo.** v0.1.0 implementa Play/Stop (snapshot de escena → ejecución aislada → estado efímero → restauración); el *hot-reload* dinámico queda para v0.2.0+ (Política A) y v0.3.0+ (Política B aspiracional).
 5. **Aislamiento e higiene de IP/Licencias (ADR-001, ADR-003, ADR-011):** El código exploratorio vive únicamente en `experiments/`. Cero artefactos propietarios de terceros. Prohibido incorporar dependencias GPLv2-only; toda librería externa se registra en `NOTICE.txt`.
 
@@ -39,6 +39,7 @@ Para soportar procesadores embebidos con recursos acotados y compilación cruzad
   * `IXION_ENABLE_SHADER_COMPILER=OFF` excluye `Tools/ShaderCompiler` (`shaderc` / *glslang* / *SPIRV-Tools*).
   * `third_party/meshoptimizer/` se enlaza como dependencia estática `PRIVATE` de `Ixion::Engine`; `PakArchive` y `IxionRuntime` no invocan `BuildOptimizedMesh`, permitiendo que `-Wl,--gc-sections` descarte `meshoptimizer` del binario `IxionRuntime` embebido.
   * En `Release` se aplican `/Gy`, `/OPT:REF`, `/OPT:ICF` (MSVC) y `-ffunction-sections -fdata-sections -Wl,--gc-sections` (GCC/Clang).
+  * En aplicaciones interactivas (`IxionEditor`, `IxionForwardPlusSandbox`, `IxionRuntime`), las **Validation Layers** están activas por defecto en `Debug` y desactivadas por defecto en `Release` (`NDEBUG`), con overrides `--validation` / `--no-validation`. Todas las suites bajo `Testing/Unit/` mantienen siempre `enableValidation = true`.
 * **Higiene hacia Post-v0.1.0 (`docs/roadmap_post_v0.1.0.md`):**
   * Mantener las cabeceras deterministas de `Core` libres de APIs pesadas del SO para la futura extracción de `Ixion::EdgeMicro` (RTOS/MCU).
   * Mantener `Ixion::RHI` agnóstico a 2D/3D y `Ixion::Engine` desacoplado de `Platform` y `RHI` para que `Ixion::Render2D` / `Ixion::HMI` (v0.2.0) y `Render3D` convivan como clientes hermanos sobre el mismo RHI.
@@ -72,8 +73,9 @@ ixion/
 ├── Platform/                # Ixion::Platform (PUBLIC: Ixion::Core; PRIVATE: SDL3 si !HEADLESS_ONLY)
 │   └── include/ixion/platform/ # PlatformTypes (WSI-HAL + NativeWindowHandle), Input, Window, Process
 ├── RHI/                     # Ixion::RHI (PUBLIC: Ixion::Core, Ixion::Platform; PRIVATE: Vulkan::Vulkan, Ixion::VMA si IXION_USE_VULKAN)
-│   ├── include/ixion/rhi/   # RhiTypes (handles 8 B, Compute, Bindless, Timestamps, BC7/ASTC, Task/Mesh, RhiMeshPipelineDesc),
-│   │                        # IRhiDevice (incluye CreateMeshPipeline y ReadbackTextureData), IRhiSwapchain, IRhiCommandList (DrawMeshTasks)
+│   ├── include/ixion/rhi/   # RhiTypes (R32_FLOAT, mipLevelCount, RhiDrawIndexedIndirectCommand 20 B, RhiDrawMeshTasksIndirectCommand 12 B,
+│   │                        # Compute, Bindless, Timestamps, BC7/ASTC, Task/Mesh), IRhiDevice, IRhiSwapchain,
+│   │                        # IRhiCommandList (DrawIndexedIndirect[Count], DrawMeshTasksIndirect[Count], DrawMeshTasks, FillBuffer, CopyBuffer)
 │   └── src/                 # HandlePool, RhiFactory, Null/NullRhiDevice,
 │                            # Vulkan/{VulkanMemory,VulkanHelpers,VulkanDevice,VulkanSwapchain,VulkanCommandList}
 ├── Engine/                  # Ixion::Engine (PUBLIC: Ixion::Core, Ixion::EnTT; PRIVATE: STB, CGLTF, MeshOptimizer)
@@ -82,24 +84,31 @@ ixion/
 │   │                         # MeshComponent, AssetLoader, Camera, Material, Light, PakFormat (.pak/.ixmesh v1-v2/.ixtex), PakArchive
 │   ├── src/                  # Scene, SceneSerializer, ScenePicking, ThirdPartyAssets, AssetLoader,
 │   │                         # MeshOptimizer, Camera, Material, Light, PakArchive
-│   └── Render/               # Ixion::Render (PUBLIC: Ixion::Engine, Ixion::RHI; target opcional IxionRenderShaders -> 19 .spv)
-│       ├── include/ixion/render/ # RenderGraph, TransientResourcePool, ClusteredLightSystem, BindlessMaterialRegistry,
-│       │                         # IblBuilder, ShadowMapPass, ForwardPlusPass, PostProcessPass, ForwardPlusRenderer
-│       └── Shaders/              # 19 shaders GLSL 4.60 (--target-env=vulkan1.3): cluster, IBL, CSM, ZPrepass,
+│   └── Render/               # Ixion::Render (PUBLIC: Ixion::Engine, Ixion::RHI; target opcional IxionRenderShaders -> 26 .spv)
+│       ├── include/ixion/render/ # RenderGraph (IndirectRead, StorageReadGraphics, TransferRead/Write, Depth->Compute),
+│       │                         # TransientResourcePool, ClusteredLightSystem, BindlessMaterialRegistry, IblBuilder,
+│       │                         # ShadowMapPass, GpuCullingSystem, HiZPyramidPass, ForwardPlusPass, PostProcessPass,
+│       │                         # ForwardPlusRenderer, IndustrialStressScene
+│       └── Shaders/              # 26 shaders GLSL 4.60 (--target-env=vulkan1.3): cluster, IBL, CSM, ZPrepass,
 │                                 # Forward+ PBR Bindless (6 modos debug), Bloom, Tonemap ACES,
-│                                 # meshlet_opportunistic.{task,mesh}, meshlet_depth.mesh
+│                                 # meshlet_opportunistic.{task,mesh}, meshlet_depth.mesh,
+│                                 # gpu_cull_meshlets.comp, forward_plus_gpu_driven.vert, depth_prepass_gpu_driven.vert,
+│                                 # hiz_downsample.comp, meshlet_indirect.{task,mesh}, meshlet_indirect_depth.mesh
 ├── ModuleHost/              # Ixion::ModuleHost (PUBLIC: Ixion::Engine, Ixion::Platform, Ixion::RHI)
 │   └── include/ixion/modulehost/ # EngineContext, IUserModule (API v1), ModuleHost
 ├── Editor/                  # Ixion::EditorCore + Ixion::EditorUI + IxionEditor (solo IXION_BUILD_EDITOR=ON)
 │   └── src/                 # ProjectManifest (.ixproj), ModuleAuditor, ExportPipeline, ImGuiPlatformBridge,
-│                            # ImGuiRhiRenderer, EditorApp (Docking, Play/Stop, LOD/Meshlets, Geometry Path, GPU Profiler)
+│                            # ImGuiRhiRenderer, EditorApp (Docking, Play/Stop, 5 rutas geometría, Hi-Z Two-Phase,
+│                            # Freeze Culling Camera [CULL FROZEN], Industrial Stress 2,048+, GPU Profiler)
 ├── Runtime/                 # IxionRuntime (PRIVATE: Ixion::ModuleHost, Ixion::SampleModule; + Ixion::Render si IXION_USE_VULKAN)
 │                            # Soporta --headless, auto-descubrimiento .pak/.ixscene/ixion.cfg, --offscreen (--shaders=, --output-ppm=),
-│                            # --mesh-shader, --primary-vertex, --meshlet-debug, --lod-debug, --force-lod=0..3
+│                            # --primary-vertex, --gpu-driven, --mesh-shader, --mesh-shader-indirect,
+│                            # --hiz, --no-two-phase, --indirect-fallback, --freeze-cull, --meshlet-debug, --lod-debug,
+│                            # --force-lod=0..3, --validation / --no-validation
 ├── Tools/
 │   ├── ShaderCompiler/      # Ixion::ShaderCompiler + IxionShaderTool (opcional, PRIVATE: Vulkan::shaderc_combined)
 │   └── AssetBaker/          # Ixion::AssetBakerLib + IxionAssetBaker (offline: glTF/--builtin-sphere -> .ixmesh v2 + BC7/ASTC + .pak)
-├── Testing/                 # 28 suites CTest en Win / 19 en ARM64 Headless + Samples/IxionSampleModule
+├── Testing/                 # 29 suites CTest en Win / 20 en ARM64 Headless + Samples/IxionSampleModule
 │                            # + Manual/{Platform,RhiVulkan,RhiTriangle,RhiMesh3D,ForwardPlus,ImGui}Sandbox
 │                            # + validate-windows.bat, validate-arm64.bat, validate-arm64-vulkan.bat, build-and-validate.bat
 ├── docker/

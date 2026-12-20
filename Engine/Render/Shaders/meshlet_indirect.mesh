@@ -1,0 +1,154 @@
+#version 460
+#extension GL_EXT_mesh_shader : require
+
+layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
+layout(triangles, max_vertices = 64, max_primitives = 124) out;
+
+layout(set = 0, binding = 0, std140) uniform SceneUBO {
+    mat4 view;
+    mat4 proj;
+    mat4 viewProj;
+    vec4 cameraPosition;
+    vec4 sunDirection;
+    vec4 sunColor;
+} uScene;
+
+struct GpuCullInstance {
+    mat4 model;
+    mat4 normalMatrix;
+    vec4 worldBoundsSphere;
+    uint meshIndex;
+    uint materialId;
+    uint flags;
+    uint prevLod;
+};
+
+struct GpuVisibleDrawData {
+    uint instanceIndex;
+    uint materialId;
+    uint lodLevel;
+    uint meshletId;
+};
+
+struct GpuCullMeshInfo {
+    uint  globalVertexOffset;
+    uint  lodCount;
+    uint  globalMeshletVertexOffset;
+    uint  globalMeshletTriangleU32Offset;
+    vec4  localBoundingSphere;
+    uvec4 lodMeshletOffset;
+    uvec4 lodMeshletCount;
+    vec4  lodScreenError;
+};
+
+struct GpuMeshletDescriptor {
+    uint vertexOffset;
+    uint triangleOffset;
+    uint vertexCount;
+    uint triangleCount;
+    vec4 boundingSphere;
+    vec4 coneApexAndCutoff;
+    vec4 coneAxisAndPad;
+};
+
+layout(set = 0, binding = 5, std430) readonly buffer GpuCullInstanceBuffer {
+    GpuCullInstance instances[];
+} uInstances;
+
+layout(set = 0, binding = 6, std430) readonly buffer GpuVisibleDrawBuffer {
+    GpuVisibleDrawData draws[];
+} uVisibleDraws;
+
+layout(set = 0, binding = 7, std430) readonly buffer GpuCullMeshInfoBuffer {
+    GpuCullMeshInfo meshes[];
+} uMeshInfos;
+
+// Vertex3D is 48 B exact = 3 vec4: [pos.xyz, norm.x], [norm.yz, uv.xy], [tangent.xyzw]
+layout(set = 0, binding = 9, std430) readonly buffer GlobalVertexBuffer {
+    vec4 data[];
+} uVertices;
+
+layout(set = 0, binding = 10, std430) readonly buffer GlobalMeshletBuffer {
+    GpuMeshletDescriptor meshlets[];
+} uMeshlets;
+
+layout(set = 0, binding = 11, std430) readonly buffer GlobalMeshletVertexBuffer {
+    uint indices[];
+} uMeshletVertices;
+
+layout(set = 0, binding = 12, std430) readonly buffer GlobalMeshletTriangleBuffer {
+    uint words[];
+} uMeshletTriangles;
+
+struct TaskPayload {
+    uint baseDrawIndex;
+};
+
+taskPayloadSharedEXT TaskPayload inPayload;
+
+layout(location = 0) out vec3      fragWorldPos[];
+layout(location = 1) out vec3      fragNormal[];
+layout(location = 2) out vec2      fragUv[];
+layout(location = 3) out vec4      fragTangent[];
+layout(location = 4) out float     fragViewDepth[];
+layout(location = 5) flat out uint fragMaterialId[];
+layout(location = 6) flat out uint fragLodLevel[];
+layout(location = 7) flat out uint fragMeshletId[];
+
+uint ReadTriangleByte(uint byteOffset) {
+    uint word  = uMeshletTriangles.words[byteOffset >> 2u];
+    uint shift = (byteOffset & 3u) * 8u;
+    return (word >> shift) & 0xFFu;
+}
+
+void main() {
+    uint drawIdx             = inPayload.baseDrawIndex + gl_WorkGroupID.x;
+    GpuVisibleDrawData draw  = uVisibleDraws.draws[drawIdx];
+    GpuCullInstance inst     = uInstances.instances[draw.instanceIndex];
+    GpuCullMeshInfo meshInfo = uMeshInfos.meshes[inst.meshIndex];
+    GpuMeshletDescriptor m   = uMeshlets.meshlets[meshInfo.lodMeshletOffset[draw.lodLevel] + draw.meshletId];
+
+    uint vertCount = min(m.vertexCount, 64u);
+    uint triCount  = min(m.triangleCount, 124u);
+    SetMeshOutputsEXT(vertCount, triCount);
+
+    mat3 normalMat3 = mat3(inst.normalMatrix);
+    mat3 modelMat3  = mat3(inst.model);
+
+    for (uint i = gl_LocalInvocationIndex; i < vertCount; i += 32u) {
+        uint localVertIdx = uMeshletVertices.indices[meshInfo.globalMeshletVertexOffset + m.vertexOffset + i];
+        uint gv           = meshInfo.globalVertexOffset + localVertIdx;
+        uint base         = gv * 3u;
+
+        vec4 v0 = uVertices.data[base + 0u];
+        vec4 v1 = uVertices.data[base + 1u];
+        vec4 v2 = uVertices.data[base + 2u];
+
+        vec3 inPosition = v0.xyz;
+        vec3 inNormal   = vec3(v0.w, v1.x, v1.y);
+        vec2 inUv       = v1.zw;
+        vec4 inTangent  = v2;
+
+        vec4 worldPos = inst.model * vec4(inPosition, 1.0);
+        vec4 viewPos  = uScene.view * worldPos;
+
+        gl_MeshVerticesEXT[i].gl_Position = uScene.viewProj * worldPos;
+        fragWorldPos[i]                   = worldPos.xyz;
+        fragNormal[i]                     = normalMat3 * inNormal;
+        fragUv[i]                         = inUv;
+        fragTangent[i]                    = vec4(modelMat3 * inTangent.xyz, inTangent.w);
+        fragViewDepth[i]                  = -viewPos.z;
+        fragMaterialId[i]                 = draw.materialId;
+        fragLodLevel[i]                   = draw.lodLevel;
+        fragMeshletId[i]                  = draw.meshletId;
+    }
+
+    uint meshTriBaseByte = meshInfo.globalMeshletTriangleU32Offset << 2u;
+    for (uint t = gl_LocalInvocationIndex; t < triCount; t += 32u) {
+        uint triByteBase = meshTriBaseByte + m.triangleOffset + t * 3u;
+        uint i0          = ReadTriangleByte(triByteBase + 0u);
+        uint i1          = ReadTriangleByte(triByteBase + 1u);
+        uint i2          = ReadTriangleByte(triByteBase + 2u);
+        gl_PrimitiveTriangleIndicesEXT[t] = uvec3(i0, i1, i2);
+    }
+}

@@ -5,6 +5,7 @@
 
 #include <array>
 #include <span>
+#include <type_traits>
 
 namespace ixion {
 
@@ -35,6 +36,7 @@ enum class RhiFormat : u8 {
     RGBA16_FLOAT,
     R16G16_FLOAT,
     RGBA32_FLOAT,
+    R32_FLOAT,
     BC7_SRGB,
     BC7_UNORM,
     ASTC_4x4_SRGB,
@@ -447,6 +449,7 @@ struct RhiDescriptorWrite {
     u32                    mipLevel        = 0;
     u32                    baseArrayLayer  = 0;
     u32                    arrayLayerCount = 0; // 0 = remaining array layers from baseArrayLayer
+    u32                    mipLevelCount   = 0; // 0 = kAllSubresources (remaining mips for sampled, 1 for storage)
 };
 
 struct RhiPushConstantRange {
@@ -591,6 +594,28 @@ struct RhiQueryPoolDesc {
     u32         queryCount = 0;
     const char* debugName  = nullptr;
 };
+
+struct RhiDrawIndexedIndirectCommand {
+    u32 indexCount    = 0;
+    u32 instanceCount = 0;
+    u32 firstIndex    = 0;
+    i32 vertexOffset  = 0;
+    u32 firstInstance = 0;
+};
+static_assert(sizeof(RhiDrawIndexedIndirectCommand) == 20 &&
+                  alignof(RhiDrawIndexedIndirectCommand) == 4 &&
+                  std::is_trivially_copyable_v<RhiDrawIndexedIndirectCommand>,
+              "Unexpected RhiDrawIndexedIndirectCommand layout");
+
+struct RhiDrawMeshTasksIndirectCommand {
+    u32 groupCountX = 0;
+    u32 groupCountY = 0;
+    u32 groupCountZ = 0;
+};
+static_assert(sizeof(RhiDrawMeshTasksIndirectCommand) == 12 &&
+                  alignof(RhiDrawMeshTasksIndirectCommand) == 4 &&
+                  std::is_trivially_copyable_v<RhiDrawMeshTasksIndirectCommand>,
+              "Unexpected RhiDrawMeshTasksIndirectCommand layout");
 
 struct RhiResourceStats {
     u32   liveBuffers           = 0;

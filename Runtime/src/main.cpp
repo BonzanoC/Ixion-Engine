@@ -41,23 +41,33 @@ using namespace ixion;
 namespace {
 
 struct RuntimeArgs {
-    bool        headless            = false;
-    bool        offscreen           = false;
-    bool        noValidation        = false;
-    bool        playSession         = false;
-    u64         maxFrames           = 0; // 0 = unlimited (or default 3 in --offscreen)
-    u32         width               = 256U;
-    u32         height              = 144U;
-    const char* configPath          = nullptr;
-    const char* scenePath           = nullptr;
-    const char* pakPath             = nullptr;
-    const char* shadersPath         = nullptr;
-    const char* outputPpmPath       = nullptr;
-    bool        preferMeshShader    = false;
-    bool        preferPrimaryVertex = false;
-    bool        meshletDebug        = false;
-    bool        lodDebug            = false;
-    i32         forceLod            = -1; // -1 = auto, 0..3 = forced LOD
+    bool        headless                 = false;
+    bool        offscreen                = false;
+#if defined(NDEBUG)
+    bool        enableValidation         = false;
+#else
+    bool        enableValidation         = true;
+#endif
+    bool        playSession              = false;
+    u64         maxFrames                = 0; // 0 = unlimited (or default 3 in --offscreen)
+    u32         width                    = 256U;
+    u32         height                   = 144U;
+    const char* configPath               = nullptr;
+    const char* scenePath                = nullptr;
+    const char* pakPath                  = nullptr;
+    const char* shadersPath              = nullptr;
+    const char* outputPpmPath            = nullptr;
+    bool        preferMeshShader         = false;
+    bool        preferPrimaryVertex      = false;
+    bool        preferGpuDriven          = false;
+    bool        preferMeshShaderIndirect = false;
+    bool        enableHiZ                = false;
+    bool        noTwoPhase               = false;
+    bool        indirectFallback         = false;
+    bool        freezeCull               = false;
+    bool        meshletDebug             = false;
+    bool        lodDebug                 = false;
+    i32         forceLod                 = -1; // -1 = auto, 0..3 = forced LOD
 };
 
 RuntimeArgs ParseRuntimeArgs(int argc, char** argv) noexcept {
@@ -89,16 +99,40 @@ RuntimeArgs ParseRuntimeArgs(int argc, char** argv) noexcept {
             args.headless = true;
         } else if (std::strcmp(argv[i], "--offscreen") == 0) {
             args.offscreen = true;
+        } else if (std::strcmp(argv[i], "--validation") == 0) {
+            args.enableValidation = true;
         } else if (std::strcmp(argv[i], "--no-validation") == 0) {
-            args.noValidation = true;
+            args.enableValidation = false;
         } else if (std::strcmp(argv[i], "--play-session") == 0) {
             args.playSession = true;
         } else if (std::strcmp(argv[i], "--mesh-shader") == 0) {
-            args.preferMeshShader    = true;
-            args.preferPrimaryVertex = false;
+            args.preferMeshShader         = true;
+            args.preferPrimaryVertex      = false;
+            args.preferGpuDriven          = false;
+            args.preferMeshShaderIndirect = false;
         } else if (std::strcmp(argv[i], "--primary-vertex") == 0) {
-            args.preferPrimaryVertex = true;
-            args.preferMeshShader    = false;
+            args.preferPrimaryVertex      = true;
+            args.preferMeshShader         = false;
+            args.preferGpuDriven          = false;
+            args.preferMeshShaderIndirect = false;
+        } else if (std::strcmp(argv[i], "--gpu-driven") == 0) {
+            args.preferGpuDriven          = true;
+            args.preferMeshShader         = false;
+            args.preferPrimaryVertex      = false;
+            args.preferMeshShaderIndirect = false;
+        } else if (std::strcmp(argv[i], "--mesh-shader-indirect") == 0) {
+            args.preferMeshShaderIndirect = true;
+            args.preferGpuDriven          = false;
+            args.preferMeshShader         = false;
+            args.preferPrimaryVertex      = false;
+        } else if (std::strcmp(argv[i], "--hiz") == 0) {
+            args.enableHiZ = true;
+        } else if (std::strcmp(argv[i], "--no-two-phase") == 0) {
+            args.noTwoPhase = true;
+        } else if (std::strcmp(argv[i], "--indirect-fallback") == 0) {
+            args.indirectFallback = true;
+        } else if (std::strcmp(argv[i], "--freeze-cull") == 0) {
+            args.freezeCull = true;
         } else if (std::strcmp(argv[i], "--meshlet-debug") == 0) {
             args.meshletDebug = true;
             args.lodDebug     = false;
@@ -191,7 +225,7 @@ void ReconstructSceneRenderAssets(ForwardPlusRenderer& renderer,
     if (outTotalMipSkips != nullptr) {
         *outTotalMipSkips = 0U;
     }
-    const MeshData primSphere = CreateUvSphereMesh(24U, 32U, 0.5f);
+    const MeshData primSphere = CreateUvSphereMesh(24U, 48U, 0.5f);
     const MeshData primCube   = CreateUnitCubeMesh();
     const MeshData primPlane  = CreatePlaneMesh(24.0f, 24.0f, 8.0f);
 
@@ -455,13 +489,9 @@ int RunOffscreenVulkanMode(const RuntimeArgs& runtimeArgs,
     }
 
     RhiDeviceDesc rhiDesc{};
-    rhiDesc.preferredBackend = RhiBackend::Vulkan;
-    rhiDesc.appName          = "Ixion Engine Runtime [Offscreen]";
-#if defined(NDEBUG)
-    rhiDesc.enableValidation = false;
-#else
-    rhiDesc.enableValidation = !runtimeArgs.noValidation;
-#endif
+    rhiDesc.preferredBackend  = RhiBackend::Vulkan;
+    rhiDesc.appName           = "Ixion Engine Runtime [Offscreen]";
+    rhiDesc.enableValidation  = runtimeArgs.enableValidation;
     rhiDesc.preferDiscreteGpu = true;
 
     auto rhiDevice = CreateRhiDevice(rhiDesc);
@@ -524,7 +554,11 @@ int RunOffscreenVulkanMode(const RuntimeArgs& runtimeArgs,
     } else if (runtimeArgs.lodDebug) {
         frameConfig.debugMode = ForwardPlusDebugMode::LodLevel;
     }
-    if (runtimeArgs.preferMeshShader) {
+    if (runtimeArgs.preferMeshShaderIndirect) {
+        frameConfig.geometryPath = GeometryPipelinePath::OpportunisticMeshShaderIndirect;
+    } else if (runtimeArgs.preferGpuDriven) {
+        frameConfig.geometryPath = GeometryPipelinePath::PrimaryVertexGpuDriven;
+    } else if (runtimeArgs.preferMeshShader) {
         frameConfig.geometryPath = GeometryPipelinePath::OpportunisticMeshShader;
     } else if (runtimeArgs.preferPrimaryVertex) {
         frameConfig.geometryPath = GeometryPipelinePath::PrimaryVertex;
@@ -537,6 +571,10 @@ int RunOffscreenVulkanMode(const RuntimeArgs& runtimeArgs,
     frameConfig.postProcess.bloomEnabled = tierPolicy.enableBloom;
     frameConfig.enableIbl                = true;
     frameConfig.wireframe                = false;
+    frameConfig.enableHiZCulling         = runtimeArgs.enableHiZ && renderer->SupportsHiZCulling();
+    frameConfig.enableTwoPhaseHiZ        = !runtimeArgs.noTwoPhase;
+    frameConfig.forceIndirectFallback    = runtimeArgs.indirectFallback;
+    frameConfig.freezeCullingCamera      = runtimeArgs.freezeCull;
 
     const RhiTextureDesc targetDesc{
         width,
@@ -672,7 +710,16 @@ int RunOffscreenVulkanMode(const RuntimeArgs& runtimeArgs,
     const bool noLeaks = !stats.HasLeaks() && stats.allocatedGpuBytes == 0U;
     const bool pass    = renderOk && readbackOk && (nonBgPixels > 0U) && (distinctColors >= 4U) && ppmOk && noLeaks;
 
-    std::printf("Offscreen Vulkan complete: frames=%llu | size=%ux%u | v2=%u | lods=%u | meshlets=%u | mipSkips=%u | geoPath=%s | readback=%s (nonBg=%zu, distinct=%zu) | liveLeaks=%s | gpuBytes=%zu\n",
+    const char* geoPathStr = "PrimaryVertex";
+    if (lastMetrics.indirectMeshShaderPathActive) {
+        geoPathStr = "MeshShaderIndirect";
+    } else if (lastMetrics.gpuDrivenPathActive) {
+        geoPathStr = "PrimaryVertexGpuDriven";
+    } else if (lastMetrics.meshShaderPathActive) {
+        geoPathStr = "MeshShader";
+    }
+
+    std::printf("Offscreen Vulkan complete: frames=%llu | size=%ux%u | v2=%u | lods=%u | meshlets=%u | mipSkips=%u | geoPath=%s | readback=%s (nonBg=%zu, distinct=%zu) | liveLeaks=%s | gpuBytes=%zu | hiz=%s\n",
                 static_cast<unsigned long long>(frameCount),
                 width,
                 height,
@@ -680,12 +727,13 @@ int RunOffscreenVulkanMode(const RuntimeArgs& runtimeArgs,
                 pakUploadRes.uploadedLodCount,
                 pakUploadRes.uploadedMeshletCount,
                 totalMipSkips,
-                lastMetrics.meshShaderPathActive ? "MeshShader" : "PrimaryVertex",
+                geoPathStr,
                 (readbackOk && nonBgPixels > 0U && distinctColors >= 4U) ? "OK" : "FAIL",
                 nonBgPixels,
                 distinctColors,
                 stats.HasLeaks() ? "YES" : "NO",
-                stats.allocatedGpuBytes);
+                stats.allocatedGpuBytes,
+                lastMetrics.hiZCullingActive ? "ON" : "OFF");
 
     rhiDevice.reset();
     pakArchive.Close();
@@ -846,11 +894,7 @@ int main(int argc, char** argv) {
     RhiDeviceDesc rhiDesc{};
     rhiDesc.preferredBackend  = useHeadless ? RhiBackend::Null : RhiBackend::Vulkan;
     rhiDesc.appName           = runtimeArgs.playSession ? "Ixion Runtime [Play]" : "Ixion Engine Runtime";
-#if defined(NDEBUG)
-    rhiDesc.enableValidation  = false;
-#else
-    rhiDesc.enableValidation  = true;
-#endif
+    rhiDesc.enableValidation  = runtimeArgs.enableValidation;
     rhiDesc.preferDiscreteGpu = true;
 
     auto rhiDevice = CreateRhiDevice(rhiDesc);
@@ -966,7 +1010,11 @@ int main(int argc, char** argv) {
         } else if (runtimeArgs.lodDebug) {
             frameConfig.debugMode = ForwardPlusDebugMode::LodLevel;
         }
-        if (runtimeArgs.preferMeshShader) {
+        if (runtimeArgs.preferMeshShaderIndirect) {
+            frameConfig.geometryPath = GeometryPipelinePath::OpportunisticMeshShaderIndirect;
+        } else if (runtimeArgs.preferGpuDriven) {
+            frameConfig.geometryPath = GeometryPipelinePath::PrimaryVertexGpuDriven;
+        } else if (runtimeArgs.preferMeshShader) {
             frameConfig.geometryPath = GeometryPipelinePath::OpportunisticMeshShader;
         } else if (runtimeArgs.preferPrimaryVertex) {
             frameConfig.geometryPath = GeometryPipelinePath::PrimaryVertex;
@@ -979,6 +1027,10 @@ int main(int argc, char** argv) {
         frameConfig.postProcess.bloomEnabled = tierPolicy.enableBloom;
         frameConfig.enableIbl                = true;
         frameConfig.wireframe                = false;
+        frameConfig.enableHiZCulling         = runtimeArgs.enableHiZ && sceneRenderer->SupportsHiZCulling();
+        frameConfig.enableTwoPhaseHiZ        = !runtimeArgs.noTwoPhase;
+        frameConfig.forceIndirectFallback    = runtimeArgs.indirectFallback;
+        frameConfig.freezeCullingCamera      = runtimeArgs.freezeCull;
     }
 #endif
 
@@ -1172,9 +1224,17 @@ int main(int argc, char** argv) {
         cleanExit = !stats.HasLeaks() && stats.allocatedGpuBytes == 0U;
 #if defined(IXION_RUNTIME_HAS_RENDERER)
         if (hasRendererMetrics) {
+            const char* winGeoPathStr = "PrimaryVertex";
+            if (lastFrameMetrics.indirectMeshShaderPathActive) {
+                winGeoPathStr = "MeshShaderIndirect";
+            } else if (lastFrameMetrics.gpuDrivenPathActive) {
+                winGeoPathStr = "PrimaryVertexGpuDriven";
+            } else if (lastFrameMetrics.meshShaderPathActive) {
+                winGeoPathStr = "MeshShader";
+            }
             std::printf("Closed cleanly after %llu frames | geoPath=%s | lods=[%u/%u/%u/%u] | liveLeaks=%s | gpuBytes=%zu\n",
                         static_cast<unsigned long long>(ctx.frameIndex),
-                        lastFrameMetrics.meshShaderPathActive ? "MeshShader" : "PrimaryVertex",
+                        winGeoPathStr,
                         lastFrameMetrics.lodEntityCounts[0],
                         lastFrameMetrics.lodEntityCounts[1],
                         lastFrameMetrics.lodEntityCounts[2],

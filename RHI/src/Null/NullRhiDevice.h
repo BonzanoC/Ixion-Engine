@@ -41,6 +41,27 @@ public:
                      u32 firstInstance) noexcept override;
     void DrawMeshTasks(u32 groupCountX, u32 groupCountY, u32 groupCountZ) noexcept override;
 
+    void DrawIndexedIndirect(RhiBufferHandle indirectBuffer,
+                             usize offsetBytes,
+                             u32 drawCount,
+                             u32 strideBytes) noexcept override;
+    void DrawIndexedIndirectCount(RhiBufferHandle indirectBuffer,
+                                  usize offsetBytes,
+                                  RhiBufferHandle countBuffer,
+                                  usize countBufferOffsetBytes,
+                                  u32 maxDrawCount,
+                                  u32 strideBytes) noexcept override;
+    void DrawMeshTasksIndirect(RhiBufferHandle indirectBuffer,
+                               usize offsetBytes,
+                               u32 drawCount,
+                               u32 strideBytes) noexcept override;
+    void DrawMeshTasksIndirectCount(RhiBufferHandle indirectBuffer,
+                                    usize offsetBytes,
+                                    RhiBufferHandle countBuffer,
+                                    usize countBufferOffsetBytes,
+                                    u32 maxDrawCount,
+                                    u32 strideBytes) noexcept override;
+
     void SetDepthBias(f32 constantFactor, f32 clamp, f32 slopeFactor) noexcept override;
 
     bool BindComputePipeline(RhiPipelineHandle pipeline) noexcept override;
@@ -75,6 +96,7 @@ public:
     bool IsSubmittedReady() const noexcept { return m_closed && !m_inRenderPass; }
     u32  GetRecordedDrawCount() const noexcept { return m_drawCount; }
     u32  GetRecordedMeshTaskCount() const noexcept { return m_meshTaskCount; }
+    u32  GetRecordedIndirectDrawCount() const noexcept { return m_indirectDrawCount; }
     u32  GetDebugLabelDepth() const noexcept { return m_debugLabelDepth; }
     u32  GetRecordedDebugLabelCount() const noexcept { return m_recordedDebugLabelCount; }
     void MarkSubmitted() noexcept { m_closed = false; }
@@ -86,6 +108,7 @@ private:
     bool                 m_inRenderPass            = false;
     u32                  m_drawCount               = 0;
     u32                  m_meshTaskCount           = 0;
+    u32                  m_indirectDrawCount       = 0;
     u32                  m_debugLabelDepth         = 0;
     u32                  m_recordedDebugLabelCount = 0;
     RhiPipelineHandle    m_boundGraphicsPipeline{};
@@ -215,6 +238,13 @@ public:
                             usize sizeBytes) const noexcept;
     bool ValidateQueryPoolRange(RhiQueryPoolHandle pool, u32 firstQuery, u32 queryCount) const noexcept;
     bool ValidateWriteTimestamp(RhiQueryPoolHandle pool, u32 queryIndex) const noexcept;
+    bool ValidateIndirectBufferRange(RhiBufferHandle buffer,
+                                     usize offsetBytes,
+                                     u32 drawCount,
+                                     u32 strideBytes,
+                                     usize commandSizeBytes) const noexcept;
+    bool ValidateIndirectCountBuffer(RhiBufferHandle countBuffer,
+                                     usize countBufferOffsetBytes) const noexcept;
 
 private:
     struct NullBufferEntry {

@@ -609,6 +609,340 @@ void TestImportedSwapchainAndBuilderGuards() {
     IX_TEST_CHECK(!device->GetResourceStats().HasLeaks());
 }
 
+class BarrierSpyCommandList final : public IRhiCommandList {
+public:
+    struct CapturedBufferBarrier {
+        std::string      passName{};
+        RhiBufferBarrier barrier{};
+    };
+    struct CapturedTextureBarrier {
+        std::string       passName{};
+        RhiTextureBarrier barrier{};
+    };
+
+    explicit BarrierSpyCommandList(IRhiCommandList& inner) noexcept : m_inner(inner) {}
+
+    bool Begin() noexcept override { return m_inner.Begin(); }
+    bool End() noexcept override { return m_inner.End(); }
+    void BeginRenderPass(const RhiRenderPassBeginDesc& desc) noexcept override { m_inner.BeginRenderPass(desc); }
+    void EndRenderPass() noexcept override { m_inner.EndRenderPass(); }
+    void SetViewport(const RhiViewport& viewport) noexcept override { m_inner.SetViewport(viewport); }
+    void SetScissor(const RhiRect2D& scissor) noexcept override { m_inner.SetScissor(scissor); }
+    void BindPipeline(RhiPipelineHandle pipeline) noexcept override { m_inner.BindPipeline(pipeline); }
+    bool BindDescriptorSet(u32 setIndex, RhiPipelineHandle pipeline, RhiDescriptorSetHandle set) noexcept override {
+        return m_inner.BindDescriptorSet(setIndex, pipeline, set);
+    }
+    bool PushConstants(RhiPipelineHandle pipeline, RhiShaderStageFlags stages, u32 offset, u32 size, const void* data) noexcept override {
+        return m_inner.PushConstants(pipeline, stages, offset, size, data);
+    }
+    void BindVertexBuffer(u32 binding, RhiBufferHandle buffer, usize offsetBytes) noexcept override {
+        m_inner.BindVertexBuffer(binding, buffer, offsetBytes);
+    }
+    void BindIndexBuffer(RhiBufferHandle buffer, usize offsetBytes, bool useU16) noexcept override {
+        m_inner.BindIndexBuffer(buffer, offsetBytes, useU16);
+    }
+    void Draw(u32 vertexCount, u32 instanceCount, u32 firstVertex, u32 firstInstance) noexcept override {
+        m_inner.Draw(vertexCount, instanceCount, firstVertex, firstInstance);
+    }
+    void DrawIndexed(u32 indexCount, u32 instanceCount, u32 firstIndex, i32 vertexOffset, u32 firstInstance) noexcept override {
+        m_inner.DrawIndexed(indexCount, instanceCount, firstIndex, vertexOffset, firstInstance);
+    }
+    void DrawMeshTasks(u32 groupCountX, u32 groupCountY, u32 groupCountZ) noexcept override {
+        m_inner.DrawMeshTasks(groupCountX, groupCountY, groupCountZ);
+    }
+    void DrawIndexedIndirect(RhiBufferHandle indirectBuffer, usize offsetBytes, u32 drawCount, u32 strideBytes) noexcept override {
+        m_inner.DrawIndexedIndirect(indirectBuffer, offsetBytes, drawCount, strideBytes);
+    }
+    void DrawIndexedIndirectCount(RhiBufferHandle indirectBuffer, usize offsetBytes, RhiBufferHandle countBuffer,
+                                  usize countBufferOffsetBytes, u32 maxDrawCount, u32 strideBytes) noexcept override {
+        m_inner.DrawIndexedIndirectCount(indirectBuffer, offsetBytes, countBuffer, countBufferOffsetBytes, maxDrawCount, strideBytes);
+    }
+    void DrawMeshTasksIndirect(RhiBufferHandle indirectBuffer, usize offsetBytes, u32 drawCount, u32 strideBytes) noexcept override {
+        m_inner.DrawMeshTasksIndirect(indirectBuffer, offsetBytes, drawCount, strideBytes);
+    }
+    void DrawMeshTasksIndirectCount(RhiBufferHandle indirectBuffer, usize offsetBytes, RhiBufferHandle countBuffer,
+                                    usize countBufferOffsetBytes, u32 maxDrawCount, u32 strideBytes) noexcept override {
+        m_inner.DrawMeshTasksIndirectCount(indirectBuffer, offsetBytes, countBuffer, countBufferOffsetBytes, maxDrawCount, strideBytes);
+    }
+    void SetDepthBias(f32 constantFactor, f32 clamp, f32 slopeFactor) noexcept override {
+        m_inner.SetDepthBias(constantFactor, clamp, slopeFactor);
+    }
+    bool BindComputePipeline(RhiPipelineHandle pipeline) noexcept override { return m_inner.BindComputePipeline(pipeline); }
+    bool BindComputeDescriptorSet(u32 setIndex, RhiPipelineHandle pipeline, RhiDescriptorSetHandle set) noexcept override {
+        return m_inner.BindComputeDescriptorSet(setIndex, pipeline, set);
+    }
+    bool Dispatch(u32 groupCountX, u32 groupCountY, u32 groupCountZ) noexcept override {
+        return m_inner.Dispatch(groupCountX, groupCountY, groupCountZ);
+    }
+    bool BufferBarrier(std::span<const RhiBufferBarrier> barriers) noexcept override {
+        for (const RhiBufferBarrier& b : barriers) {
+            bufferBarriers.push_back(CapturedBufferBarrier{m_currentLabel, b});
+        }
+        return m_inner.BufferBarrier(barriers);
+    }
+    bool TextureBarrier(std::span<const RhiTextureBarrier> barriers) noexcept override {
+        for (const RhiTextureBarrier& b : barriers) {
+            textureBarriers.push_back(CapturedTextureBarrier{m_currentLabel, b});
+        }
+        return m_inner.TextureBarrier(barriers);
+    }
+    bool FillBuffer(RhiBufferHandle buffer, usize offsetBytes, usize sizeBytes, u32 value) noexcept override {
+        return m_inner.FillBuffer(buffer, offsetBytes, sizeBytes, value);
+    }
+    bool CopyBuffer(RhiBufferHandle src, usize srcOffset, RhiBufferHandle dst, usize dstOffset, usize sizeBytes) noexcept override {
+        return m_inner.CopyBuffer(src, srcOffset, dst, dstOffset, sizeBytes);
+    }
+    bool ResetQueryPool(RhiQueryPoolHandle pool, u32 firstQuery, u32 queryCount) noexcept override {
+        return m_inner.ResetQueryPool(pool, firstQuery, queryCount);
+    }
+    bool WriteTimestamp(RhiQueryPoolHandle pool, u32 queryIndex, RhiPipelineStageFlags stage) noexcept override {
+        return m_inner.WriteTimestamp(pool, queryIndex, stage);
+    }
+    void BeginDebugLabel(const char* name, f32 r, f32 g, f32 b, f32 a) noexcept override {
+        m_currentLabel = (name != nullptr) ? name : "";
+        m_inner.BeginDebugLabel(name, r, g, b, a);
+    }
+    void EndDebugLabel() noexcept override {
+        m_currentLabel.clear();
+        m_inner.EndDebugLabel();
+    }
+
+    std::vector<CapturedBufferBarrier>  bufferBarriers{};
+    std::vector<CapturedTextureBarrier> textureBarriers{};
+
+private:
+    IRhiCommandList& m_inner;
+    std::string      m_currentLabel{};
+};
+
+void TestGpuDrivenAndHiZBarriers() {
+    auto device = CreateNullDevice();
+    IX_TEST_CHECK(device != nullptr);
+
+    const RhiTextureDesc hizDesc{
+        64U, 64U, 4U, RhiFormat::R32_FLOAT,
+        RhiTextureUsage::Sampled | RhiTextureUsage::Storage,
+        "ImportedHiZ"
+    };
+    const RhiTextureHandle hizPhysical = device->CreateTexture(hizDesc);
+    IX_TEST_CHECK(hizPhysical.IsValid());
+
+    {
+        RenderGraph graph(*device);
+        const RgBufferHandle countBuf = graph.CreateBuffer("DrawCountBuf", RhiBufferDesc{
+            16U, RhiBufferUsage::None, RhiMemoryUsage::GpuOnly, "DrawCountBuf"
+        });
+        const RgBufferHandle indirectBuf = graph.CreateBuffer("IndirectCmdBuf", RhiBufferDesc{
+            256U, RhiBufferUsage::None, RhiMemoryUsage::GpuOnly, "IndirectCmdBuf"
+        });
+        const RgBufferHandle visibleBuf = graph.CreateBuffer("VisibleInstancesBuf", RhiBufferDesc{
+            1024U, RhiBufferUsage::None, RhiMemoryUsage::GpuOnly, "VisibleInstancesBuf"
+        });
+        const RgTextureHandle depthTex = graph.CreateTexture("SceneDepth", RhiTextureDesc{
+            64U, 64U, 1U, RhiFormat::D32_FLOAT, RhiTextureUsage::None, "SceneDepth"
+        });
+        const RgTextureHandle hizTex = graph.ImportTexture("HiZPyramid", hizPhysical, hizDesc,
+                                                           RhiTextureLayout::Undefined,
+                                                           RhiTextureLayout::ShaderReadOnly);
+
+        // 1. Validation rejections for incompatible pass types / read-write directions
+        IX_TEST_CHECK(!graph.AddPass(
+            "BadIndirectInCompute", RgPassType::Compute,
+            [&](RgPassBuilder& b) { b.ReadBuffer(indirectBuf, RgBufferUsage::IndirectRead); },
+            [](const RgPassContext&) {}));
+        IX_TEST_CHECK(!graph.AddPass(
+            "BadIndirectInTransfer", RgPassType::Transfer,
+            [&](RgPassBuilder& b) { b.ReadBuffer(indirectBuf, RgBufferUsage::IndirectRead); },
+            [](const RgPassContext&) {}));
+        IX_TEST_CHECK(!graph.AddPass(
+            "BadIndirectWriteInGraphics", RgPassType::Graphics,
+            [&](RgPassBuilder& b) { b.WriteBuffer(indirectBuf, RgBufferUsage::IndirectRead); },
+            [](const RgPassContext&) {}));
+        IX_TEST_CHECK(!graph.AddPass(
+            "BadStorageVertexInCompute", RgPassType::Compute,
+            [&](RgPassBuilder& b) { b.ReadBuffer(visibleBuf, RgBufferUsage::StorageReadVertex); },
+            [](const RgPassContext&) {}));
+        IX_TEST_CHECK(!graph.AddPass(
+            "BadTransferWriteInGraphics", RgPassType::Graphics,
+            [&](RgPassBuilder& b) { b.WriteBuffer(countBuf, RgBufferUsage::TransferWrite); },
+            [](const RgPassContext&) {}));
+        IX_TEST_CHECK(!graph.AddPass(
+            "BadTransferReadInGraphics", RgPassType::Graphics,
+            [&](RgPassBuilder& b) { b.ReadBuffer(countBuf, RgBufferUsage::TransferRead); },
+            [](const RgPassContext&) {}));
+
+        // 2. 4-pass GPU-driven + Hi-Z pipeline
+        std::array<u32, 4> execSeq{};
+        u32 execPos = 0U;
+
+        struct SeqData {
+            u32* seq;
+            u32* pos;
+            u32  id;
+        };
+
+        // Pass 0: ResetCounts (Transfer, WriteBuffer TransferWrite)
+        IX_TEST_CHECK(graph.AddPass<SeqData>(
+            "ResetCounts", RgPassType::Transfer,
+            [&](RgPassBuilder& b, SeqData& d) {
+                d = SeqData{execSeq.data(), &execPos, 0U};
+                IX_TEST_CHECK(b.WriteBuffer(countBuf, RgBufferUsage::TransferWrite));
+            },
+            [](const SeqData& d, const RgPassContext&) {
+                d.seq[(*d.pos)++] = d.id;
+            }));
+
+        // Pass 1: GpuCull (Compute, Read/Write countBuf, Write indirectBuf + visibleBuf)
+        IX_TEST_CHECK(graph.AddPass<SeqData>(
+            "GpuCull", RgPassType::Compute,
+            [&](RgPassBuilder& b, SeqData& d) {
+                d = SeqData{execSeq.data(), &execPos, 1U};
+                IX_TEST_CHECK(b.WriteBuffer(countBuf, RgBufferUsage::StorageReadWriteCompute));
+                IX_TEST_CHECK(b.WriteBuffer(indirectBuf, RgBufferUsage::StorageWriteCompute));
+                IX_TEST_CHECK(b.WriteBuffer(visibleBuf, RgBufferUsage::StorageWriteCompute));
+            },
+            [](const SeqData& d, const RgPassContext&) {
+                d.seq[(*d.pos)++] = d.id;
+            }));
+
+        // Pass 2: ZPrepass (Graphics, IndirectRead + StorageReadVertex + DepthAttachment)
+        IX_TEST_CHECK(graph.AddPass<SeqData>(
+            "ZPrepass", RgPassType::Graphics,
+            [&](RgPassBuilder& b, SeqData& d) {
+                d = SeqData{execSeq.data(), &execPos, 2U};
+                IX_TEST_CHECK(b.ReadBuffer(countBuf, RgBufferUsage::IndirectRead));
+                IX_TEST_CHECK(b.ReadBuffer(indirectBuf, RgBufferUsage::IndirectRead));
+                IX_TEST_CHECK(b.ReadBuffer(visibleBuf, RgBufferUsage::StorageReadVertex));
+                IX_TEST_CHECK(b.WriteTexture(depthTex, RgTextureUsage::DepthAttachment));
+            },
+            [](const SeqData& d, const RgPassContext&) {
+                d.seq[(*d.pos)++] = d.id;
+            }));
+
+        // Pass 3: HiZBuild (Compute, ReadTexture Depth as SampledCompute, WriteTexture R32_FLOAT as StorageWriteCompute)
+        IX_TEST_CHECK(graph.AddPass<SeqData>(
+            "HiZBuild", RgPassType::Compute,
+            [&](RgPassBuilder& b, SeqData& d) {
+                d = SeqData{execSeq.data(), &execPos, 3U};
+                IX_TEST_CHECK(b.ReadTexture(depthTex, RgTextureUsage::SampledCompute));
+                IX_TEST_CHECK(b.WriteTexture(hizTex, RgTextureUsage::StorageWriteCompute));
+            },
+            [](const SeqData& d, const RgPassContext&) {
+                d.seq[(*d.pos)++] = d.id;
+            }));
+
+        IX_TEST_CHECK(graph.Compile());
+        const RgCompiledStats& stats = graph.GetCompiledStats();
+        IX_TEST_CHECK(stats.totalPasses == 4U);
+        IX_TEST_CHECK(stats.executedPasses == 4U);
+        IX_TEST_CHECK(stats.culledPasses == 0U);
+
+        const auto infos = graph.GetCompiledPasses();
+        const RgCompiledPassInfo* pReset = FindPassInfo(infos, "ResetCounts");
+        const RgCompiledPassInfo* pCull  = FindPassInfo(infos, "GpuCull");
+        const RgCompiledPassInfo* pZPre  = FindPassInfo(infos, "ZPrepass");
+        const RgCompiledPassInfo* pHiZ   = FindPassInfo(infos, "HiZBuild");
+        IX_TEST_CHECK(pReset != nullptr && !pReset->culled && pReset->executionOrder == 0U);
+        IX_TEST_CHECK(pCull != nullptr && !pCull->culled && pCull->executionOrder == 1U);
+        IX_TEST_CHECK(pZPre != nullptr && !pZPre->culled && pZPre->executionOrder == 2U);
+        IX_TEST_CHECK(pHiZ != nullptr && !pHiZ->culled && pHiZ->executionOrder == 3U);
+
+        IRhiCommandList* rawCmd = device->BeginCommandList();
+        IX_TEST_CHECK(rawCmd != nullptr);
+        BarrierSpyCommandList spy(*rawCmd);
+        IX_TEST_CHECK(graph.Execute(spy, 0U));
+        IX_TEST_CHECK(rawCmd->End());
+        IX_TEST_CHECK(device->SubmitCommandList(rawCmd, nullptr, 0U));
+
+        IX_TEST_CHECK(execPos == 4U);
+        IX_TEST_CHECK(execSeq[0] == 0U && execSeq[1] == 1U && execSeq[2] == 2U && execSeq[3] == 3U);
+
+        // Verify exact synthesized barriers:
+        // - Transfer/TransferWrite -> ComputeShader before GpuCull
+        // - ComputeShader/ShaderWrite -> DrawIndirect/IndirectCommandRead & VertexShader/ShaderRead before ZPrepass
+        // - DepthStencilAttachment -> DepthStencilReadOnly (ComputeShader/ShaderRead) before HiZBuild
+        bool sawTransferToCompute   = false;
+        bool sawComputeToIndirect   = false;
+        bool sawComputeToVertexRead = false;
+        for (const auto& cb : spy.bufferBarriers) {
+            if (cb.passName == "GpuCull" &&
+                cb.barrier.srcStage == RhiPipelineStageFlags::Transfer &&
+                cb.barrier.srcAccess == RhiAccessFlags::TransferWrite &&
+                cb.barrier.dstStage == RhiPipelineStageFlags::ComputeShader &&
+                HasFlag(cb.barrier.dstAccess, RhiAccessFlags::ShaderRead) &&
+                HasFlag(cb.barrier.dstAccess, RhiAccessFlags::ShaderWrite)) {
+                sawTransferToCompute = true;
+            }
+            if (cb.passName == "ZPrepass" &&
+                cb.barrier.srcStage == RhiPipelineStageFlags::ComputeShader &&
+                cb.barrier.srcAccess == RhiAccessFlags::ShaderWrite &&
+                cb.barrier.dstStage == RhiPipelineStageFlags::DrawIndirect &&
+                cb.barrier.dstAccess == RhiAccessFlags::IndirectCommandRead) {
+                sawComputeToIndirect = true;
+            }
+            if (cb.passName == "ZPrepass" &&
+                cb.barrier.srcStage == RhiPipelineStageFlags::ComputeShader &&
+                cb.barrier.srcAccess == RhiAccessFlags::ShaderWrite &&
+                cb.barrier.dstStage == RhiPipelineStageFlags::VertexShader &&
+                cb.barrier.dstAccess == RhiAccessFlags::ShaderRead) {
+                sawComputeToVertexRead = true;
+            }
+        }
+        IX_TEST_CHECK(sawTransferToCompute);
+        IX_TEST_CHECK(sawComputeToIndirect);
+        IX_TEST_CHECK(sawComputeToVertexRead);
+
+        bool sawDepthToComputeReadOnly = false;
+        for (const auto& ct : spy.textureBarriers) {
+            if (ct.passName == "HiZBuild" &&
+                ct.barrier.oldLayout == RhiTextureLayout::DepthStencilAttachment &&
+                ct.barrier.newLayout == RhiTextureLayout::DepthStencilReadOnly &&
+                ct.barrier.dstStage == RhiPipelineStageFlags::ComputeShader &&
+                ct.barrier.dstAccess == RhiAccessFlags::ShaderRead) {
+                sawDepthToComputeReadOnly = true;
+            }
+        }
+        IX_TEST_CHECK(sawDepthToComputeReadOnly);
+
+        // 3. Also verify TransferWrite and TransferRead are valid inside Compute passes (e.g., FillBuffer + telemetry readback)
+        graph.Reset();
+        const RgBufferHandle computeTransferBuf = graph.CreateBuffer("ComputeTransferBuf", RhiBufferDesc{
+            64U, RhiBufferUsage::None, RhiMemoryUsage::GpuOnly, "ComputeTransferBuf"
+        });
+        bool ranComputeFill = false;
+        bool ranComputeRead = false;
+        IX_TEST_CHECK(graph.AddPass(
+            "ComputeFillPass", RgPassType::Compute,
+            [&](RgPassBuilder& b) {
+                IX_TEST_CHECK(b.WriteBuffer(computeTransferBuf, RgBufferUsage::TransferWrite));
+            },
+            [ptr = &ranComputeFill](const RgPassContext&) { *ptr = true; }));
+        IX_TEST_CHECK(graph.AddPass(
+            "ComputeTelemetryRead", RgPassType::Compute,
+            [&](RgPassBuilder& b) {
+                IX_TEST_CHECK(b.ReadBuffer(computeTransferBuf, RgBufferUsage::TransferRead));
+                b.SetSideEffect(true);
+            },
+            [ptr = &ranComputeRead](const RgPassContext&) { *ptr = true; }));
+        IX_TEST_CHECK(graph.Compile());
+        IX_TEST_CHECK(graph.GetCompiledStats().executedPasses == 2U);
+
+        rawCmd = device->BeginCommandList();
+        IX_TEST_CHECK(rawCmd != nullptr);
+        IX_TEST_CHECK(graph.Execute(*rawCmd, 1U));
+        IX_TEST_CHECK(rawCmd->End());
+        IX_TEST_CHECK(device->SubmitCommandList(rawCmd, nullptr, 0U));
+        IX_TEST_CHECK(ranComputeFill && ranComputeRead);
+
+        graph.Shutdown();
+    }
+
+    device->DestroyTexture(hizPhysical);
+    const RhiResourceStats stats = device->GetResourceStats();
+    IX_TEST_CHECK(!stats.HasLeaks());
+    IX_TEST_CHECK(stats.allocatedGpuBytes == 0U);
+}
+
 } // namespace
 
 int main() {
@@ -622,6 +956,7 @@ int main() {
     TestIntraFrameAliasingAndEviction();
     TestLinearAllocatorAndStrictMemoryBudget();
     TestImportedSwapchainAndBuilderGuards();
+    TestGpuDrivenAndHiZBarriers();
 
     if (g_failedChecks == 0) {
         IX_LOG_INFO("Tests", "ALL RENDERGRAPH TESTS PASSED.");

@@ -4,6 +4,8 @@
 #include <ixion/engine/MeshData.h>
 #include <ixion/render/BindlessMaterialRegistry.h>
 #include <ixion/render/ClusteredLightSystem.h>
+#include <ixion/render/GpuCullingSystem.h>
+#include <ixion/render/HiZPyramidPass.h>
 #include <ixion/render/IblBuilder.h>
 #include <ixion/render/RenderGraph.h>
 #include <ixion/render/ShadowMapPass.h>
@@ -94,6 +96,21 @@ static_assert(std::is_trivially_copyable_v<MeshShaderPushConstants>,
 static_assert(sizeof(MeshShaderPushConstants) == 16 && alignof(MeshShaderPushConstants) == 4,
               "Unexpected MeshShaderPushConstants ABI layout");
 
+// Push constants for indirect Task/Mesh pipelines (16 B, Task | Mesh).
+struct IndirectMeshShaderPushConstants {
+    u32 bucketDrawOffset  = 0U;
+    u32 bucketIndex       = 0U;
+    u32 maxDrawsPerBucket = 0U;
+    u32 pad               = 0U;
+};
+
+static_assert(std::is_standard_layout_v<IndirectMeshShaderPushConstants>,
+              "IndirectMeshShaderPushConstants must be standard-layout");
+static_assert(std::is_trivially_copyable_v<IndirectMeshShaderPushConstants>,
+              "IndirectMeshShaderPushConstants must be trivially copyable");
+static_assert(sizeof(IndirectMeshShaderPushConstants) == 16 && alignof(IndirectMeshShaderPushConstants) == 4,
+              "Unexpected IndirectMeshShaderPushConstants ABI layout");
+
 struct ForwardPlusMeshShaderDispatchItem {
     u32  drawObjectIndex = 0U;
     u32  meshletCount    = 0U;
@@ -115,6 +132,19 @@ struct ForwardPlusMeshShaderGeometryHandles {
                globalMeshletVertices.IsValid() &&
                globalMeshletTriangles.IsValid();
     }
+};
+
+struct GpuDrivenHiZOptions {
+    HiZPyramidPass*      hiZPass               = nullptr;
+    GpuCullingSystem*    gpuCulling            = nullptr;
+    const GpuCullParams* phase2CullParams      = nullptr;
+    u32                  phase2InstanceCount   = 0U;
+    RgTextureHandle      prevHiZRg{};
+    bool                 buildHiZPyramid       = false;
+    bool                 enableTwoPhase        = false;
+    bool                 clearIndirectFallback = false;
+    RgTextureHandle*     outCurrHiZRg          = nullptr;
+    bool*                outPhase2Executed     = nullptr;
 };
 
 // Packs materialId, lodLevel, and meshletId into the unused column-3 slots of normalMatrix (128 B push constants).
@@ -161,6 +191,39 @@ public:
                                           RhiBufferHandle globalMeshletVertexBuffer,
                                           RhiBufferHandle globalMeshletTriangleBuffer) noexcept;
 
+    bool InitializeGpuDriven(const ClusteredLightSystem& clusterSystem,
+                             RhiDescriptorSetLayoutHandle bindlessMaterialLayout,
+                             RhiDescriptorSetLayoutHandle shadowSetLayout,
+                             std::span<const u32> gpuDrivenVertSpirv,
+                             std::span<const u32> gpuDrivenDepthVertSpirv,
+                             std::span<const u32> bindlessFragSpirv = {}) noexcept;
+
+    bool UpdateGpuDrivenBuffers(u32 frameIndex,
+                                RhiBufferHandle instanceBuffer,
+                                RhiBufferHandle visibleDrawBuffer) noexcept;
+
+    bool UpdateGpuDrivenPhase2Buffers(u32 frameIndex,
+                                      RhiBufferHandle instanceBuffer,
+                                      RhiBufferHandle phase2VisibleDrawBuffer) noexcept;
+
+    bool InitializeIndirectMeshShaders(RhiDescriptorSetLayoutHandle bindlessMaterialLayout,
+                                       std::span<const u32> indirectTaskSpirv,
+                                       std::span<const u32> indirectMeshSpirv,
+                                       std::span<const u32> indirectDepthMeshSpirv,
+                                       std::span<const u32> bindlessFragSpirv = {}) noexcept;
+
+    bool UpdateIndirectMeshShaderBuffers(u32 frameIndex,
+                                         RhiBufferHandle instanceBuffer,
+                                         RhiBufferHandle visibleDrawBuffer,
+                                         RhiBufferHandle countAndStatsBuffer,
+                                         RhiBufferHandle phase2VisibleDrawBuffer,
+                                         RhiBufferHandle phase2CountAndStatsBuffer,
+                                         RhiBufferHandle meshInfoBuffer,
+                                         RhiBufferHandle globalVertexBuffer,
+                                         RhiBufferHandle globalMeshletBuffer,
+                                         RhiBufferHandle globalMeshletVertexBuffer,
+                                         RhiBufferHandle globalMeshletTriangleBuffer) noexcept;
+
     bool BindIblResources(const IblResources& ibl,
                           f32 intensity = 1.0f,
                           bool enabled = true) noexcept;
@@ -206,24 +269,63 @@ public:
                                     RgTextureHandle shadowMapHandle = {},
                                     bool wireframe = false) noexcept;
 
+    bool AddGpuDrivenToRenderGraph(RenderGraph& graph,
+                                   u32 frameIndex,
+                                   const SceneUniformData& sceneUbo,
+                                   const ClusteredPassHandles& clusterHandles,
+                                   const BindlessMaterialRegistry& materials,
+                                   const GpuCullPassHandles& cullHandles,
+                                   RhiBufferHandle globalVertexBuffer,
+                                   RhiBufferHandle globalIndexBuffer,
+                                   RgTextureHandle hdrColorTarget,
+                                   RgTextureHandle depthTarget,
+                                   bool enableDepthPrepass,
+                                   bool wireframe = false,
+                                   RhiClearColor clearColor = {},
+                                   const ShadowMapPass* shadowPass = nullptr,
+                                   RgTextureHandle shadowMapHandle = {},
+                                   const GpuDrivenHiZOptions* hiZOptions = nullptr) noexcept;
+
+    bool AddGpuDrivenMeshShaderToRenderGraph(RenderGraph& graph,
+                                             u32 frameIndex,
+                                             const SceneUniformData& sceneUbo,
+                                             const ClusteredPassHandles& clusterHandles,
+                                             const BindlessMaterialRegistry& materials,
+                                             const GpuCullPassHandles& cullHandles,
+                                             bool hasGeometryReady,
+                                             RgTextureHandle hdrColorTarget,
+                                             RgTextureHandle depthTarget,
+                                             bool enableDepthPrepass,
+                                             bool wireframe = false,
+                                             RhiClearColor clearColor = {},
+                                             const ShadowMapPass* shadowPass = nullptr,
+                                             RgTextureHandle shadowMapHandle = {},
+                                             const GpuDrivenHiZOptions* hiZOptions = nullptr) noexcept;
+
     bool IsInitialized() const noexcept { return m_initialized; }
     bool IsBindlessIblInitialized() const noexcept { return m_bindlessInitialized; }
     bool SupportsWireframe() const noexcept { return m_bindlessWireframePipeline.IsValid(); }
     bool SupportsMeshShaders() const noexcept { return m_meshShadersInitialized; }
     bool SupportsMeshWireframe() const noexcept { return m_meshWireframePipeline.IsValid(); }
+    bool SupportsGpuDriven() const noexcept { return m_gpuDrivenInitialized; }
+    bool SupportsGpuDrivenWireframe() const noexcept { return m_gpuDrivenWireframePipeline.IsValid(); }
+    bool SupportsIndirectMeshShaders() const noexcept { return m_indirectMeshShadersInitialized; }
+    bool SupportsIndirectMeshWireframe() const noexcept { return m_indirectMeshWireframePipeline.IsValid(); }
 
     RhiDescriptorSetLayoutHandle GetSceneSetLayout() const noexcept { return m_sceneSetLayout; }
     RhiDescriptorSetLayoutHandle GetMaterialSetLayout() const noexcept { return m_materialSetLayout; }
     RhiDescriptorSetLayoutHandle GetIblSetLayout() const noexcept { return m_iblSetLayout; }
 
 private:
-    IRhiDevice* m_device              = nullptr;
-    bool        m_initialized            = false;
-    bool        m_bindlessInitialized    = false;
-    bool        m_meshShadersInitialized = false;
-    bool        m_iblBound               = false;
-    RhiFormat   m_colorFormat            = RhiFormat::RGBA16_FLOAT;
-    RhiFormat   m_depthFormat            = RhiFormat::D32_FLOAT;
+    IRhiDevice* m_device                         = nullptr;
+    bool        m_initialized                    = false;
+    bool        m_bindlessInitialized            = false;
+    bool        m_meshShadersInitialized         = false;
+    bool        m_gpuDrivenInitialized           = false;
+    bool        m_indirectMeshShadersInitialized = false;
+    bool        m_iblBound                       = false;
+    RhiFormat   m_colorFormat                    = RhiFormat::RGBA16_FLOAT;
+    RhiFormat   m_depthFormat                    = RhiFormat::D32_FLOAT;
 
     RhiShaderHandle m_depthPrepassVertShader{};
     RhiShaderHandle m_forwardVertShader{};
@@ -233,11 +335,19 @@ private:
     RhiShaderHandle m_meshletTaskShader{};
     RhiShaderHandle m_meshletMeshShader{};
     RhiShaderHandle m_meshletDepthMeshShader{};
+    RhiShaderHandle m_gpuDrivenVertShader{};
+    RhiShaderHandle m_gpuDrivenDepthVertShader{};
+    RhiShaderHandle m_indirectMeshTaskShader{};
+    RhiShaderHandle m_indirectMeshShader{};
+    RhiShaderHandle m_indirectMeshDepthShader{};
 
     RhiDescriptorSetLayoutHandle m_sceneSetLayout{};
     RhiDescriptorSetLayoutHandle m_meshSceneSetLayout{};
+    RhiDescriptorSetLayoutHandle m_gpuDrivenSceneSetLayout{};
+    RhiDescriptorSetLayoutHandle m_indirectMeshSceneSetLayout{};
     RhiDescriptorSetLayoutHandle m_materialSetLayout{};
     RhiDescriptorSetLayoutHandle m_iblSetLayout{};
+    RhiDescriptorSetLayoutHandle m_boundShadowSetLayout{}; // Non-owning resolved shadow Set 3 layout
 
     RhiPipelineHandle m_depthPrepassPipeline{};
     RhiPipelineHandle m_depthPrepassDoubleSidedPipeline{};
@@ -260,6 +370,22 @@ private:
     RhiPipelineHandle m_meshOpaqueDirectDoubleSidedPipeline{};
     RhiPipelineHandle m_meshWireframePipeline{};
 
+    RhiPipelineHandle m_gpuDrivenDepthPrepassPipeline{};
+    RhiPipelineHandle m_gpuDrivenDepthDoubleSidedPipeline{};
+    RhiPipelineHandle m_gpuDrivenOpaquePrepassPipeline{};
+    RhiPipelineHandle m_gpuDrivenDoubleSidedPrepassPipeline{};
+    RhiPipelineHandle m_gpuDrivenOpaqueDirectPipeline{};
+    RhiPipelineHandle m_gpuDrivenDoubleSidedDirectPipeline{};
+    RhiPipelineHandle m_gpuDrivenWireframePipeline{};
+
+    RhiPipelineHandle m_indirectMeshDepthPrepassPipeline{};
+    RhiPipelineHandle m_indirectMeshDepthDoubleSidedPipeline{};
+    RhiPipelineHandle m_indirectMeshOpaquePrepassPipeline{};
+    RhiPipelineHandle m_indirectMeshDoubleSidedPrepassPipeline{};
+    RhiPipelineHandle m_indirectMeshOpaqueDirectPipeline{};
+    RhiPipelineHandle m_indirectMeshDoubleSidedDirectPipeline{};
+    RhiPipelineHandle m_indirectMeshWireframePipeline{};
+
     RhiBufferHandle        m_iblParamsUbo{};
     RhiDescriptorSetHandle m_iblDescriptorSet{};
 
@@ -271,8 +397,16 @@ private:
     RhiDescriptorSetHandle       m_fallbackShadowSet{};
 
     std::array<RhiBufferHandle, kRgMaxFramesInFlight>                                m_sceneUbo{};
+    std::array<RhiBufferHandle, kRgMaxFramesInFlight>                                m_clusterParamsBuffers{};
+    std::array<RhiBufferHandle, kRgMaxFramesInFlight>                                m_clusterLightsBuffers{};
+    std::array<RhiBufferHandle, kRgMaxFramesInFlight>                                m_clusterLightGridBuffers{};
+    std::array<RhiBufferHandle, kRgMaxFramesInFlight>                                m_clusterLightIndicesBuffers{};
     std::array<RhiDescriptorSetHandle, kRgMaxFramesInFlight>                         m_sceneSets{};
     std::array<RhiDescriptorSetHandle, kRgMaxFramesInFlight>                         m_meshSceneSets{};
+    std::array<RhiDescriptorSetHandle, kRgMaxFramesInFlight>                         m_gpuDrivenSceneSets{};
+    std::array<RhiDescriptorSetHandle, kRgMaxFramesInFlight>                         m_gpuDrivenSceneSetsPhase2{};
+    std::array<RhiDescriptorSetHandle, kRgMaxFramesInFlight>                         m_indirectMeshSceneSets{};
+    std::array<RhiDescriptorSetHandle, kRgMaxFramesInFlight>                         m_indirectMeshSceneSetsPhase2{};
     std::array<std::vector<ForwardPlusDrawItem>, kRgMaxFramesInFlight>               m_frameDrawItems{};
     std::array<std::vector<ForwardPlusBindlessDrawItem>, kRgMaxFramesInFlight>       m_frameBindlessDrawItems{};
     std::array<std::vector<ForwardPlusMeshShaderDispatchItem>, kRgMaxFramesInFlight> m_frameMeshDispatchItems{};
